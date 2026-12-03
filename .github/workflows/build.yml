@@ -1,0 +1,175 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: [README.md, CHANGELOG.md, LICENSE, .gitignore]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Looks for a successful PR check run from this repo that built exactly this
+  # tree. Found → release reuses its artifacts; not found → build below.
+  find-build:
+    runs-on: ubuntu-24.04   # pinned 2026-12-03
+    permissions:
+      actions: read
+      contents: read
+    outputs:
+      tree: ${{ steps.tree.outputs.tree }}
+      run-id: ${{ steps.lookup.outputs.run-id }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: tree
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - id: lookup
+        name: Find a reusable PR build
+        if: github.event_name == 'push'   # workflow_dispatch always builds
+        continue-on-error: true           # any API trouble → fall back to building
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TREE: ${{ steps.tree.outputs.tree }}
+          NEEDED: build-linux build-windows   # space-separated artifact prefixes the release needs
+        run: |
+          repo="repos/$GITHUB_REPOSITORY"
+          first="${NEEDED%% *}"
+          # Same-repo runs only: a fork PR's run lives in this repo but runs the
+          # fork's workflow file, so it could upload any artifact name.
+          runs=$(gh api "$repo/actions/artifacts?name=$first-$TREE&per_page=100" --jq \
+            '[.artifacts[] | select(.expired == false and .workflow_run.head_repository_id == .workflow_run.repository_id) | .workflow_run.id] | unique | reverse | .[]')
+          for id in $runs; do
+            ok=$(gh api "$repo/actions/runs/$id" --jq \
+              '.event == "pull_request" and .conclusion == "success" and (.path | startswith(".github/workflows/pr-check.yml")) and .head_repository.full_name == .repository.full_name')
+            [ "$ok" = true ] || continue
+            have=$(gh api "$repo/actions/runs/$id/artifacts?per_page=100" --jq '[.artifacts[] | select(.expired == false) | .name]')
+            complete=true
+            for n in $NEEDED; do
+              jq -e --arg n "$n-$TREE" 'any(.[]; . == $n)' <<<"$have" >/dev/null || complete=false
+            done
+            if [ "$complete" = true ]; then
+              echo "::notice::Reusing build from run $id ($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$id), tree $TREE"
+              echo "run-id=$id" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "::notice::No reusable PR build for tree $TREE; building"
+
+  build:
+    needs: find-build
+    if: needs.find-build.outputs.run-id == ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-build.yml
+    with:
+      save-cache: true
+
+  release:
+    needs: [find-build, build]
+    if: >-
+      ${{ !cancelled() && needs.find-build.result == 'success' &&
+          (needs.build.result == 'success' ||
+           (needs.build.result == 'skipped' && needs.find-build.outputs.run-id != '')) }}
+    runs-on: ubuntu-24.04   # pinned 2026-12-03
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+        with: { fetch-depth: 0 }
+
+      - name: Resolve version
+        id: version
+        run: echo "version=$(grep -m1 '^version' Cargo.toml | sed -E 's/version = \"(.*)\"/\1/')" >> "$GITHUB_OUTPUT"
+
+      - name: Check if this version is already released
+        id: tag
+        run: |
+          if git ls-remote --exit-code --tags origin "refs/tags/v${{ steps.version.outputs.version }}" >/dev/null 2>&1; then
+            echo "::notice::v${{ steps.version.outputs.version }} is already released; built/verified only. Bump Cargo.toml to publish a new version"
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download the PR build (linux)
+        if: steps.tag.outputs.exists == 'false' && needs.find-build.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: dist
+          run-id: ${{ needs.find-build.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download the PR build (windows)
+        if: steps.tag.outputs.exists == 'false' && needs.find-build.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-windows-${{ needs.find-build.outputs.tree }}
+          path: dist
+          run-id: ${{ needs.find-build.outputs.run-id }}
+          github-token: ${{ github.token }}
+
+      - name: Download this run's build (linux)
+        if: steps.tag.outputs.exists == 'false' && needs.find-build.outputs.run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-linux-${{ needs.find-build.outputs.tree }}
+          path: dist
+
+      - name: Download this run's build (windows)
+        if: steps.tag.outputs.exists == 'false' && needs.find-build.outputs.run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-windows-${{ needs.find-build.outputs.tree }}
+          path: dist
+
+      - name: Unpack the Windows zip
+        if: steps.tag.outputs.exists == 'false'
+        run: tar -xf "dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip.tar" -C dist
+
+      - name: Check the bundles are there
+        if: steps.tag.outputs.exists == 'false'
+        run: |
+          test -f "dist/fukidashi-server-v${{ steps.version.outputs.version }}-linux-x86_64.tar.gz"
+          test -f "dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip"
+
+      - name: Extract changelog section
+        if: steps.tag.outputs.exists == 'false'
+        run: |
+          scripts/release-notes.sh "${{ steps.version.outputs.version }}" > release-notes.md
+          test -s release-notes.md || { echo "no changelog section for ${{ steps.version.outputs.version }}"; exit 1; }
+          {
+            echo ""
+            echo "---"
+            echo "[Full changelog](${{ github.server_url }}/${{ github.repository }}/blob/main/CHANGELOG.md)"
+          } >> release-notes.md
+
+      # No signing step: the app has no self-update yet. It goes here (see the
+      # release-automation skill) once it gets one.
+      - name: Draft release
+        if: steps.tag.outputs.exists == 'false'
+        uses: softprops/action-gh-release@v3
+        with:
+          draft: true
+          tag_name: v${{ steps.version.outputs.version }}
+          name: ${{ steps.version.outputs.version }}
+          body_path: release-notes.md
+          files: |
+            dist/fukidashi-server-v${{ steps.version.outputs.version }}-linux-x86_64.tar.gz
+            dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip
+
+  # PRs only restore main's cache. When main reused a PR build it compiled
+  # nothing, so refresh the cache here, but only if its key is missing
+  # (Cargo.lock / toolchain changed). Not needed by release.
+  warm-cache:
+    needs: find-build
+    if: needs.find-build.outputs.run-id != ''
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ci-build.yml
+    with:
+      save-cache: true
+      upload: false
+      skip-if-cached: true

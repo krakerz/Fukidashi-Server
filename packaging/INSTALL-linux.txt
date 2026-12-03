@@ -1,0 +1,34 @@
+Fukidashi Server - Linux
+========================
+
+1. Unpack the archive anywhere:
+     tar xzf fukidashi-server-v*-linux-x86_64.tar.gz
+     cd fukidashi-server
+
+2. Run it:
+     ./fukidashi-server
+   Keep libwebgpu_dawn.so in the same folder as the binary; it is found
+   there automatically. A Vulkan driver (the system Vulkan loader) must be
+   installed for GPU use; without a working GPU, use --device cpu.
+
+   The first start downloads the models (about 555 MB) and checks them.
+   After that it listens on port 8790.
+
+3. Reach it from other machines on your network:
+   open TCP port 8790 in your firewall for the LAN only, for example
+     sudo ufw allow from 192.168.0.0/16 to any port 8790 proto tcp
+   The server refuses clients outside private network ranges unless started
+   with --allow-public. Do not expose it to the internet.
+
+Settings (optional)
+-------------------
+Copy config.example.toml to
+  ~/.config/fukidashi-server/config.toml
+(or $XDG_CONFIG_HOME/fukidashi-server/config.toml), uncomment what you want
+to change, or point at a file with --config PATH. Command-line flags
+override the file; see ./fukidashi-server --help.
+
+Models are stored in ~/.local/share/fukidashi-server/models and the result
+cache in ~/.cache/fukidashi-server.
+
+Project page: https://github.com/krakerz/Fukidashi-Server

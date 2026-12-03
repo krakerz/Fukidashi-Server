@@ -1,0 +1,153 @@
+name: CI build
+# Called by pr-check.yml (every PR push) and build.yml (fallback build and cache
+# warm-up on main): one definition, so a PR builds exactly what a release ships.
+on:
+  workflow_call:
+    inputs:
+      save-cache:
+        description: Save the dependency cache (main only; PRs never save)
+        type: boolean
+        default: false
+      upload:
+        description: Upload the unsigned bundles as build-<os>-<tree>
+        type: boolean
+        default: true
+      skip-if-cached:
+        description: Probe the cache keys first and skip everything on a hit (cache warm-up)
+        type: boolean
+        default: false
+
+# Runner images are pinned on purpose (checked 2026-12-03): a retired image
+# cancels the job with no log. Bump them by hand when GitHub retires one.
+jobs:
+  probe-linux:
+    if: inputs.skip-if-cached
+    runs-on: ubuntu-24.04
+    outputs:
+      cache-hit: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v7
+      # same toolchain and rust-cache key inputs as the linux job below
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-check
+          lookup-only: true
+          save-if: false
+
+  probe-windows:
+    if: inputs.skip-if-cached
+    runs-on: windows-2025
+    outputs:
+      cache-hit: ${{ steps.cache.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v7
+      # same toolchain and rust-cache key inputs as the windows job below
+      - uses: dtolnay/rust-toolchain@stable
+      - id: cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+          lookup-only: true
+          save-if: false
+
+  linux:
+    needs: probe-linux
+    # runs when probe is skipped (normal builds) or missed
+    if: ${{ !cancelled() && needs.probe-linux.outputs.cache-hit != 'true' }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      # tray deps added here (apt packages for the tray feature)
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with: { components: "rustfmt, clippy" }
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: pr-check
+          save-if: ${{ inputs.save-cache }}
+      - run: cargo fmt -- --check
+      - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+
+      # Unsigned: a tar keeps the binary's exec bit (artifact zips don't).
+      # Signing (when the app gets self-update) goes here, in build.yml's release job.
+      - name: Assemble release bundle
+        id: bundle
+        if: inputs.upload
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          bundle="fukidashi-server-v$version-linux-x86_64"
+          mkdir fukidashi-server
+          cp target/release/fukidashi-server fukidashi-server/
+          # target/release/libwebgpu_dawn.so is a symlink into the build cache
+          cp -L target/release/libwebgpu_dawn.so fukidashi-server/ || { echo "libwebgpu_dawn.so is missing"; exit 1; }
+          test -s fukidashi-server/libwebgpu_dawn.so
+          cp packaging/config.example.toml fukidashi-server/
+          cp packaging/INSTALL-linux.txt fukidashi-server/INSTALL.txt
+          cp LICENSE fukidashi-server/
+          cp assets/icon.svg fukidashi-server/icon.svg
+          tar -czf "$bundle.tar.gz" fukidashi-server
+          echo "file=$bundle.tar.gz" >> "$GITHUB_OUTPUT"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+
+      - if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-linux-${{ steps.bundle.outputs.tree }}
+          path: ${{ steps.bundle.outputs.file }}
+          retention-days: 7
+          if-no-files-found: error
+
+  windows:
+    needs: probe-windows
+    if: ${{ !cancelled() && needs.probe-windows.outputs.cache-hit != 'true' }}
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows
+          save-if: ${{ inputs.save-cache }}
+      # fmt and clippy run on the Linux job
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+
+      # The zip must reach the release as a .zip; it travels inside a tar.
+      - name: Assemble release bundle
+        id: bundle
+        if: inputs.upload
+        shell: bash
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          zip="fukidashi-server-v$version-windows-x86_64.zip"
+          mkdir fukidashi-server
+          cp target/release/fukidashi-server.exe fukidashi-server/
+          # ort puts its runtime DLLs next to the exe (copy-dylibs); may be symlinks
+          shopt -s nullglob
+          dlls=(target/release/*.dll)
+          [ "${#dlls[@]}" -gt 0 ] || { echo "no runtime DLLs in target/release"; exit 1; }
+          cp -L "${dlls[@]}" fukidashi-server/
+          cp packaging/config.example.toml fukidashi-server/
+          cp packaging/INSTALL-windows.txt fukidashi-server/INSTALL.txt
+          cp LICENSE fukidashi-server/
+          cp assets/icon.svg fukidashi-server/icon.svg
+          powershell -NoProfile -Command "Compress-Archive -Path fukidashi-server -DestinationPath '$zip'"
+          test -s "$zip"
+          tar -cf "$zip.tar" "$zip"
+          echo "file=$zip.tar" >> "$GITHUB_OUTPUT"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+
+      - if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-windows-${{ steps.bundle.outputs.tree }}
+          path: ${{ steps.bundle.outputs.file }}
+          retention-days: 7
+          if-no-files-found: error

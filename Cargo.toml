@@ -1,0 +1,53 @@
+[package]
+name = "fukidashi-server"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Manga OCR server (comic text detection + manga-ocr)"
+build = "build.rs"
+publish = false
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8.9", features = ["multipart"] }
+base64 = "0.23.1"
+clap = { version = "4", features = ["derive"] }
+directories = "6.0.0"
+futures-util = "0.3.34"
+hex = "0.4.3"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+ndarray = "0.17"
+ort = { version = "=2.0.0-rc.15", features = ["ndarray"] }
+reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_json = "1"
+sha2 = "0.11.0"
+thiserror = "2.0.21"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "fs", "sync", "time", "net"] }
+toml = "1.2.3"
+tower-http = { version = "0.7.1", features = ["trace", "limit"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+url = "2.5.9"
+
+[features]
+default = ["webgpu"]
+# WebGPU EP (Dawn -> Vulkan/D3D12/Metal). Needs `libwebgpu_dawn` next to the binary.
+webgpu = ["ort/webgpu"]
+# NVIDIA CUDA EP. Off by default and never picked by `--device auto`.
+cuda = ["ort/cuda"]
+
+# DirectML (Windows, any GPU vendor) is part of every Windows build.
+[target.'cfg(windows)'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+
+[dev-dependencies]
+http-body-util = "0.1.5"
+tempfile = "3.27.0"
+tower = { version = "0.5.3", features = ["util"] }

@@ -1,0 +1,52 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    
+    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B" />
+      <stop offset="100%" stop-color="#0F172A" />
+    </linearGradient>
+
+    
+    <linearGradient id="beamGrad" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </linearGradient>
+
+    
+    <linearGradient id="accentGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+  </defs>
+
+  
+  <rect x="16" y="16" width="224" height="224" rx="52" fill="url(#bgGrad)" stroke="#334155" stroke-width="2" />
+
+  
+  <g fill="none" stroke="#94A3B8" stroke-width="12" stroke-linecap="round" stroke-linejoin="round">
+    
+    <path d="M 64 92 L 64 68 Q 64 64 68 64 L 92 64" />
+    
+    <path d="M 164 64 L 188 64 Q 192 64 192 68 L 192 92" />
+    
+    <path d="M 64 164 L 64 188 Q 64 192 68 192 L 92 192" />
+    
+    <path d="M 164 192 L 188 192 Q 192 192 192 188 L 192 164" />
+  </g>
+
+  
+  <g fill="#E2E8F0">
+    
+    <rect x="86" y="88" width="84" height="12" rx="6" fill="#38BDF8" />
+    
+    <rect x="86" y="114" width="64" height="12" rx="6" opacity="0.85" />
+    
+    <rect x="86" y="156" width="76" height="12" rx="6" opacity="0.45" />
+  </g>
+
+  
+  <rect x="52" y="136" width="152" height="28" fill="url(#beamGrad)" />
+
+  
+  <rect x="44" y="132" width="168" height="8" rx="4" fill="url(#accentGrad)" />
+</svg>

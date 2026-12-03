@@ -1,0 +1,35 @@
+# Fukidashi Server settings. Every key is optional; the values shown are the
+# built-in defaults. Uncomment a line to change it. Command-line flags win over
+# this file. Unknown keys are an error.
+
+# Address and port to listen on.
+# listen = "0.0.0.0:8790"
+
+# Execution provider: "auto", "webgpu", "directml", "cpu" or "cuda".
+# "auto" tries WebGPU, then DirectML (Windows), then CPU. "cuda" is never
+# picked by "auto" and needs a build with the cuda feature.
+# device = "auto"
+
+# Where the ONNX models are stored (downloaded on first run, ~555 MB).
+# Default: the "models" folder inside the user data folder of fukidashi-server.
+# models_dir = "/path/to/models"
+
+# Where page results are cached.
+# Default: the user cache folder of fukidashi-server.
+# cache_dir = "/path/to/cache"
+
+# Size cap of the result cache in MB.
+# cache_max_mb = 2048
+
+# Accept clients outside the local network (private, loopback and link-local
+# ranges only by default).
+# allow_public = false
+
+# Pages downloaded from LANraragi at the same time (minimum 1).
+# fetch_concurrency = 3
+
+# Minutes without a request before a book job is dropped.
+# job_idle_minutes = 30
+
+# CPU threads for the CPU provider. Default: half the logical CPUs.
+# threads = 8
