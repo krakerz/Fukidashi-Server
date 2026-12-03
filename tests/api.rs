@@ -287,6 +287,7 @@ async fn clean_returns_patches_computed_once() {
     );
     let (_, health) = get_json(&t.app, "/v1/health").await;
     assert_eq!(health["inpaint"], true);
+    assert!(health["inpaint_version"].as_u64().is_some_and(|v| v > 0));
     let (_, book) = open(&t.app, &lrr, "arc1", 2, Value::Null).await;
     let job = book["job_id"].as_str().unwrap();
     let uri = format!("/v1/books/{job}/pages/2/clean?wait=10");
@@ -295,6 +296,7 @@ async fn clean_returns_patches_computed_once() {
     assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
     assert_eq!(a, b);
     assert_eq!(a["index"], 2);
+    assert_eq!(a["inpaint_version"], health["inpaint_version"]);
     assert_eq!(
         a["patches"],
         json!([{ "id": 1, "box": [0, 0, 1, 1], "png": "UE5H" }])

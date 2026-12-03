@@ -14,7 +14,7 @@ use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::{Level, info_span};
 
 use crate::engine::PageResult;
-use crate::engine::inpaint::Patch;
+use crate::engine::inpaint::{INPAINT_VERSION, Patch};
 use crate::jobs::{CleanError, CleanWait, ImageError, Jobs, JobsError, PageIntent, PageWait};
 use crate::lan;
 use crate::lrr::{ApiKey, LrrError, normalize_base};
@@ -176,6 +176,8 @@ struct HealthResponse {
     queue: usize,
     paused: bool,
     inpaint: bool,
+    /// Bumped whenever `/clean` patches change for the same page; clients key patch caches on it.
+    inpaint_version: u32,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -187,6 +189,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         queue: state.jobs.queue(),
         paused: state.jobs.is_paused(),
         inpaint: state.jobs.inpaint_enabled(),
+        inpaint_version: INPAINT_VERSION,
     })
 }
 
@@ -286,6 +289,7 @@ async fn get_page(
 #[derive(Serialize)]
 struct CleanResponse {
     index: usize,
+    inpaint_version: u32,
     patches: Vec<Patch>,
 }
 
@@ -300,7 +304,12 @@ async fn get_clean(
             .clean(&job_id, index, q.wait(), q.intent())
             .await?
         {
-            CleanWait::Ready(patches) => Json(CleanResponse { index, patches }).into_response(),
+            CleanWait::Ready(patches) => Json(CleanResponse {
+                index,
+                inpaint_version: INPAINT_VERSION,
+                patches,
+            })
+            .into_response(),
             CleanWait::Pending { position } => (
                 StatusCode::ACCEPTED,
                 Json(PendingPageResponse {
