@@ -1,0 +1,272 @@
+//! Command line and startup shared by the `fukidashi-server` and `fukidashi-tray` binaries.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::api::{self, AppState};
+use crate::cache::Cache;
+use crate::config::{Config, Device, Overrides};
+use crate::engine::device::Provider;
+use crate::engine::inpaint::{Inpainter, LamaInpainter};
+use crate::engine::{Engine, OCR_VERSION, PageRecognizer, default_threads};
+use crate::jobs::{Jobs, JobsConfig};
+use crate::lrr;
+use crate::models::{self, Fetch};
+use crate::settings::Settings;
+use anyhow::{Context, Result};
+use clap::{Args, Parser, Subcommand};
+use tokio::sync::Notify;
+use tracing::{info, warn};
+
+/// `fukidashi-server` arguments.
+#[derive(Debug, Parser)]
+#[command(name = "fukidashi-server", version, about = "Manga OCR server")]
+pub struct Cli {
+    #[command(flatten)]
+    pub options: Options,
+    #[command(subcommand)]
+    pub command: Option<Command>,
+}
+
+/// `fukidashi-tray` arguments: the options of `fukidashi-server tray`.
+#[derive(Debug, Parser)]
+#[command(
+    name = "fukidashi-tray",
+    version,
+    about = "Manga OCR server with a system tray icon"
+)]
+pub struct TrayCli {
+    #[command(flatten)]
+    pub options: Options,
+}
+
+/// Options shared by every command.
+#[derive(Debug, Args)]
+pub struct Options {
+    /// Execution provider: auto, webgpu, directml, cpu or cuda.
+    #[arg(long, global = true)]
+    device: Option<Device>,
+    /// Address to listen on (default 0.0.0.0:8790).
+    #[arg(long, global = true)]
+    listen: Option<SocketAddr>,
+    /// Where the ONNX models live.
+    #[arg(long, global = true)]
+    models_dir: Option<PathBuf>,
+    /// Where page results are cached.
+    #[arg(long, global = true)]
+    cache_dir: Option<PathBuf>,
+    /// Cache size cap in MB.
+    #[arg(long, global = true)]
+    cache_max_mb: Option<u64>,
+    /// Accept clients outside the local network.
+    #[arg(long, global = true)]
+    allow_public: bool,
+    /// CPU intra-op threads (default: half the logical CPUs).
+    #[arg(long, global = true)]
+    threads: Option<usize>,
+    /// Erase text over textured backgrounds (needs a GPU; downloads the LaMa model).
+    #[arg(long, global = true)]
+    inpaint: bool,
+    /// Never download models; fail when they are missing.
+    #[arg(long, global = true)]
+    offline: bool,
+    /// Path of a config.toml (default: the user config directory).
+    #[arg(long, global = true)]
+    config: Option<PathBuf>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Run the server (the default).
+    Serve,
+    /// Run the server with a system tray icon.
+    Tray,
+    /// Model management.
+    Models {
+        #[command(subcommand)]
+        action: ModelsAction,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ModelsAction {
+    /// Download missing models and verify checksums.
+    Fetch,
+}
+
+/// Runs `command` with the parsed `o`ptions; logging is already set up.
+///
+/// # Errors
+/// Config, model or startup failures.
+pub async fn run(o: Options, command: Command) -> Result<()> {
+    let config_path = o.config.clone().or_else(Config::default_file);
+    let overrides = Overrides {
+        listen: o.listen,
+        device: o.device,
+        models_dir: o.models_dir,
+        cache_dir: o.cache_dir,
+        cache_max_mb: o.cache_max_mb,
+        allow_public: o.allow_public,
+        threads: o.threads,
+        inpaint: o.inpaint,
+    };
+    let config = Config::load(config_path.as_deref(), overrides.clone())?;
+    let fetch = if o.offline {
+        Fetch::Offline
+    } else {
+        Fetch::Online
+    };
+    match command {
+        Command::Models {
+            action: ModelsAction::Fetch,
+        } => {
+            models::ensure(&config.models_dir, fetch, config.inpaint).await?;
+            info!(dir = %config.models_dir.display(), "models ready");
+            Ok(())
+        }
+        Command::Serve => serve(config, fetch, config_path, overrides, Ui::Headless).await,
+        Command::Tray => {
+            // Fail before loading models when the build has no tray.
+            if !cfg!(feature = "tray") {
+                anyhow::bail!("this build has no tray (Cargo feature `tray`)");
+            }
+            let ui = Ui::Tray {
+                config_arg: o.config,
+            };
+            serve(config, fetch, config_path, overrides, ui).await
+        }
+    }
+}
+
+/// Loads LaMa on the GPU provider of the OCR models; `None` (with a warning) on CPU
+/// or when the model does not load.
+async fn load_inpainter(config: &Config, provider: Provider) -> Option<Arc<dyn Inpainter>> {
+    if !provider.is_gpu() {
+        warn!(%provider, "inpaint needs a GPU device; it stays disabled");
+        return None;
+    }
+    let (dir, threads) = (
+        config.models_dir.clone(),
+        config.threads.unwrap_or_else(default_threads),
+    );
+    let loaded = tokio::task::spawn_blocking(move || LamaInpainter::load(&dir, provider, threads))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+    match loaded {
+        Ok(lama) => {
+            info!("inpainting ready");
+            Some(Arc::new(lama))
+        }
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "inpaint model did not load; it stays disabled");
+            None
+        }
+    }
+}
+
+/// How `serve` presents itself.
+enum Ui {
+    Headless,
+    /// `config_arg`: `--config` as given, for the autostart entry.
+    Tray {
+        config_arg: Option<PathBuf>,
+    },
+}
+
+async fn serve(
+    config: Config,
+    fetch: Fetch,
+    config_path: Option<PathBuf>,
+    overrides: Overrides,
+    ui: Ui,
+) -> Result<()> {
+    models::ensure(&config.models_dir, fetch, config.inpaint).await?;
+    let engine = {
+        let (dir, device, threads) = (config.models_dir.clone(), config.device, config.threads);
+        tokio::task::spawn_blocking(move || Engine::load(&dir, device, threads))
+            .await?
+            .context("loading models")?
+    };
+    info!(device = engine.device(), "engine ready");
+    let inpainter = if config.inpaint {
+        load_inpainter(&config, engine.provider()).await
+    } else {
+        None
+    };
+    let engine: Arc<dyn PageRecognizer> = Arc::new(engine);
+
+    let cache = Arc::new(Cache::new(
+        &config.cache_dir,
+        OCR_VERSION,
+        config.cache_max_mb,
+    ));
+    {
+        let cache = Arc::clone(&cache);
+        tokio::task::spawn_blocking(move || cache.enforce_cap()).await??;
+    }
+    let jobs = Arc::new(Jobs::with_inpainter(
+        engine,
+        inpainter,
+        Arc::clone(&cache),
+        JobsConfig {
+            fetch_concurrency: config.fetch_concurrency,
+            idle: Duration::from_secs(config.job_idle_minutes.max(1).saturating_mul(60)),
+            ..JobsConfig::default()
+        },
+        lrr::http_client()?,
+    ));
+    let settings = Arc::new(Settings::new(&config, config_path, overrides, cache));
+    let shutdown = Arc::new(Notify::new());
+    let app = api::router(AppState {
+        jobs: Arc::clone(&jobs),
+        settings: Arc::clone(&settings),
+    });
+    let listener = tokio::net::TcpListener::bind(config.listen)
+        .await
+        .with_context(|| format!("binding {}", config.listen))?;
+    if let Ok(addr) = listener.local_addr() {
+        settings.set_bound_addr(addr);
+    }
+    info!(listen = %config.listen, public = config.allow_public, "fukidashi-server {} listening", env!("CARGO_PKG_VERSION"));
+    info!(url = %settings.page_url(), "settings page");
+    if let Ui::Tray { config_arg } = ui {
+        start_tray(&jobs, &settings, &shutdown, config_arg)?;
+    }
+    axum::serve(
+        listener,
+        app.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = shutdown.notified() => {}
+        }
+        info!("shutting down");
+    })
+    .await?;
+    Ok(())
+}
+
+#[cfg(feature = "tray")]
+fn start_tray(
+    jobs: &Arc<Jobs>,
+    settings: &Arc<Settings>,
+    shutdown: &Arc<Notify>,
+    config_arg: Option<PathBuf>,
+) -> Result<()> {
+    crate::tray::spawn(crate::tray::TrayContext {
+        jobs: Arc::clone(jobs),
+        settings: Arc::clone(settings),
+        shutdown: Arc::clone(shutdown),
+        config_arg,
+    });
+    Ok(())
+}
+
+#[cfg(not(feature = "tray"))]
+fn start_tray(_: &Arc<Jobs>, _: &Arc<Settings>, _: &Arc<Notify>, _: Option<PathBuf>) -> Result<()> {
+    anyhow::bail!("this build has no tray (Cargo feature `tray`)")
+}

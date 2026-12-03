@@ -1,0 +1,602 @@
+//! Text removal over textured backgrounds with LaMa (manga weights, 512 px window).
+//!
+//! Flat light bubbles are left alone (the client fills them with a flat colour); every
+//! other region (hatching, screentone, art, dark or grey backgrounds) is inpainted.
+
+use std::path::Path;
+use std::sync::Mutex;
+
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::{ExtendedColorType, GrayImage, ImageEncoder, Luma, Rgb, RgbImage, imageops};
+use ort::session::Session;
+use ort::value::Tensor;
+use serde::{Deserialize, Serialize};
+use tracing::debug;
+
+use super::Region;
+use super::device::{self, Provider};
+use super::mask::dilate;
+use crate::models;
+
+/// Version of the model and the window/paste-back recipe; keys the clean-patch cache.
+pub const INPAINT_VERSION: u32 = 2;
+
+/// Model input side (fixed by the export).
+const SIDE: usize = 512;
+/// Window side = longest box side times this (30% context each side of the box).
+const CONTEXT: f32 = 1.6;
+/// Smallest window side in page pixels.
+const MIN_WINDOW: u32 = 160;
+/// Extra dilation of the region mask, in page pixels.
+const EXTRA_DILATE: usize = 2;
+/// Gaussian sigma of the paste-back feather.
+const FEATHER_SIGMA: f32 = 1.0;
+/// The background ring is sampled between these dilation radii around the mask.
+const RING: (usize, usize) = (2, 7);
+/// Fewest ring pixels that make the texture estimate meaningful.
+const MIN_RING_PIXELS: usize = 32;
+/// Luminance standard deviation (0..255) of the ring above which a region counts as
+/// textured. On the 6 spike pages flat bubbles measure up to 3.0 and textured ones
+/// (hat lines, hatching, shading) from 4.9 up.
+pub const TEXTURE_THRESHOLD: f32 = 4.0;
+/// Lowest ring mean luminance (0..255) of a flat bubble the client may fill: white and
+/// light grey paper measure 245+ on the spike pages, a dark or mid-grey flat region
+/// gets a patch instead.
+pub const FLAT_LIGHT_MIN: f32 = 200.0;
+/// The client (`region_style.dart`) calls a region textured when under 0.6 of the ring
+/// just outside its box lies within [`CLIENT_DELTA`] (RGB distance) of the ring's median
+/// colour. The bound here is a little higher, so every region the client would not
+/// mask-erase gets a patch even though it samples a downscaled page.
+const CLIENT_SHARE: f32 = 0.65;
+const CLIENT_DELTA: f32 = 40.0;
+/// Client ring width in pixels of its 768-wide sample.
+const CLIENT_RING: f32 = 3.0;
+const CLIENT_WIDTH: f32 = 768.0;
+
+/// The model as a callable: CHW RGB 0..1 image plus 0/1 mask in, CHW RGB 0..1 out.
+pub type RunModel<'a> = &'a mut dyn FnMut(&[f32], &[f32]) -> Result<Vec<f32>>;
+
+/// The inpainted pixels of one region's box.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Patch {
+    /// Region id the patch belongs to.
+    pub id: usize,
+    /// `[l, t, r, b]` in page pixels, clamped to the page.
+    #[serde(rename = "box")]
+    pub bbox: [i32; 4],
+    /// Base64 of an RGB PNG of exactly `bbox`.
+    pub png: String,
+}
+
+/// Anything that can clean the textured regions of a page (LaMa, or a fake in tests).
+pub trait Inpainter: Send + Sync {
+    /// One patch per textured region that has a mask; plain bubbles give none.
+    ///
+    /// # Errors
+    /// Inference or PNG encoding failed.
+    fn clean(&self, page: &RgbImage, regions: &[Region]) -> Result<Vec<Patch>>;
+}
+
+/// The LaMa session; one page at a time.
+pub struct LamaInpainter {
+    session: Mutex<Session>,
+}
+
+impl LamaInpainter {
+    /// Opens the model on the GPU provider that runs the OCR models.
+    ///
+    /// # Errors
+    /// `provider` is the CPU, or the model is missing or does not load.
+    pub fn load(models_dir: &Path, provider: Provider, threads: usize) -> Result<Self> {
+        if !provider.is_gpu() {
+            bail!("inpainting needs a GPU provider, not {provider}");
+        }
+        let env = device::environment()?;
+        let session = device::open(&env, provider, threads, &models_dir.join(models::LAMA))
+            .context("loading LaMa")?;
+        Ok(Self {
+            session: Mutex::new(session),
+        })
+    }
+
+    /// `img` is CHW RGB 0..1, `mask` 0/1, both `SIDE` squared. Returns CHW RGB 0..1.
+    fn run(&self, img: &[f32], mask: &[f32]) -> Result<Vec<f32>> {
+        let plane = SIDE * SIDE;
+        // The export takes the masked image and the mask as one 4-channel input.
+        let mut data = Vec::with_capacity(4 * plane);
+        for c in 0..3 {
+            data.extend((0..plane).map(|k| img[c * plane + k] * (1.0 - mask[k])));
+        }
+        data.extend_from_slice(mask);
+        let input = Tensor::from_array(([1usize, 4, SIDE, SIDE], data))?;
+        let mut session = self.session.lock().expect("lama lock poisoned");
+        let outputs = session.run(ort::inputs!["input" => input])?;
+        let (_, out) = outputs["output"].try_extract_tensor::<f32>()?;
+        Ok(out.to_vec())
+    }
+}
+
+impl Inpainter for LamaInpainter {
+    fn clean(&self, page: &RgbImage, regions: &[Region]) -> Result<Vec<Patch>> {
+        clean_page(page, regions, &mut |img, mask| self.run(img, mask))
+    }
+}
+
+/// A region's text mask at its box size, with the box it sits at.
+#[derive(Clone)]
+struct BoxMask {
+    bbox: [i32; 4],
+    gray: GrayImage,
+}
+
+impl BoxMask {
+    fn new(region: &Region) -> Option<Self> {
+        let gray = region.mask.as_ref()?.to_gray().ok()?;
+        let (w, h) = box_size(region.bbox);
+        Some(Self {
+            bbox: region.bbox,
+            gray: imageops::resize(&gray, w, h, imageops::FilterType::Triangle),
+        })
+    }
+
+    /// Sets this mask's pixels in `dst`, whose top-left sits at `origin` in page pixels.
+    fn paste_into(&self, dst: &mut GrayImage, origin: (i32, i32)) {
+        for (x, y, p) in self.gray.enumerate_pixels() {
+            if p[0] <= 127 {
+                continue;
+            }
+            let dx = self.bbox[0] + x as i32 - origin.0;
+            let dy = self.bbox[1] + y as i32 - origin.1;
+            if dx >= 0 && dy >= 0 && (dx as u32) < dst.width() && (dy as u32) < dst.height() {
+                dst.put_pixel(dx as u32, dy as u32, Luma([255]));
+            }
+        }
+    }
+
+    fn overlaps(&self, win: Window) -> bool {
+        let (l, t) = (win.x as i32, win.y as i32);
+        let (r, b) = (l + win.s as i32, t + win.s as i32);
+        self.bbox[0] < r && self.bbox[2] > l && self.bbox[1] < b && self.bbox[3] > t
+    }
+}
+
+fn box_size(b: [i32; 4]) -> (u32, u32) {
+    (
+        (b[2] - b[0]).max(1).unsigned_abs(),
+        (b[3] - b[1]).max(1).unsigned_abs(),
+    )
+}
+
+/// Square crop window around a box, in page pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Window {
+    x: u32,
+    y: u32,
+    s: u32,
+}
+
+/// The window around `bbox`: longest side times [`CONTEXT`], at least [`MIN_WINDOW`],
+/// clamped to the page. The page must not be empty.
+fn window(bbox: [i32; 4], page_w: u32, page_h: u32) -> Window {
+    let (bw, bh) = box_size(bbox);
+    let max_s = page_w.min(page_h);
+    let s = ((bw.max(bh) as f32 * CONTEXT).ceil() as u32).clamp(MIN_WINDOW.min(max_s), max_s);
+    let (cx, cy) = ((bbox[0] + bbox[2]) / 2, (bbox[1] + bbox[3]) / 2);
+    let half = (s / 2) as i32;
+    Window {
+        x: (cx - half).clamp(0, (page_w - s) as i32) as u32,
+        y: (cy - half).clamp(0, (page_h - s) as i32) as u32,
+        s,
+    }
+}
+
+/// `bbox` clamped to the page; `None` when nothing is left.
+fn clamp_box(bbox: [i32; 4], page_w: u32, page_h: u32) -> Option<[i32; 4]> {
+    let b = [
+        bbox[0].max(0),
+        bbox[1].max(0),
+        bbox[2].min(page_w as i32),
+        bbox[3].min(page_h as i32),
+    ];
+    (b[2] > b[0] && b[3] > b[1]).then_some(b)
+}
+
+fn dilated(m: &GrayImage, r: usize) -> GrayImage {
+    let mut out = m.clone();
+    let (w, h) = out.dimensions();
+    dilate(&mut out, w as usize, h as usize, r);
+    out
+}
+
+fn luma(p: &Rgb<u8>) -> f32 {
+    0.299 * f32::from(p[0]) + 0.587 * f32::from(p[1]) + 0.114 * f32::from(p[2])
+}
+
+/// Luminance statistics (0..255) of a background ring.
+#[derive(Debug, Clone, Copy)]
+struct RingStats {
+    mean: f32,
+    std_dev: f32,
+}
+
+/// Luminance statistics of the ring just outside region `own`, inside its box and away
+/// from every mask. `None` when the ring is too small to tell.
+fn ring_stats(page: &RgbImage, own: &BoxMask, all: &[BoxMask]) -> Option<RingStats> {
+    let b = own.bbox;
+    let (w, h) = box_size(b);
+    let mut mine = GrayImage::new(w, h);
+    own.paste_into(&mut mine, (b[0], b[1]));
+    let mut every = GrayImage::new(w, h);
+    for m in all {
+        m.paste_into(&mut every, (b[0], b[1]));
+    }
+    let core = dilated(&mine, EXTRA_DILATE);
+    let outer = dilated(&core, RING.1);
+    let inner = dilated(&core, RING.0);
+    let blocked = dilated(&every, RING.0);
+    let (mut n, mut sum, mut sum_sq) = (0usize, 0f64, 0f64);
+    for (x, y, o) in outer.enumerate_pixels() {
+        if o[0] == 0 || inner.get_pixel(x, y)[0] != 0 || blocked.get_pixel(x, y)[0] != 0 {
+            continue;
+        }
+        let (px, py) = (b[0] + x as i32, b[1] + y as i32);
+        if px < 0 || py < 0 || px as u32 >= page.width() || py as u32 >= page.height() {
+            continue;
+        }
+        let l = f64::from(luma(page.get_pixel(px as u32, py as u32)));
+        n += 1;
+        sum += l;
+        sum_sq += l * l;
+    }
+    if n < MIN_RING_PIXELS {
+        return None;
+    }
+    let mean = sum / n as f64;
+    Some(RingStats {
+        mean: mean as f32,
+        std_dev: ((sum_sq / n as f64 - mean * mean).max(0.0)).sqrt() as f32,
+    })
+}
+
+/// The client's texture test on the ring just outside `bbox` (page pixels), with the
+/// ring scaled from its 768-wide sample to the page. An empty ring counts as plain.
+fn client_textured(page: &RgbImage, bbox: [i32; 4]) -> bool {
+    let ring = (CLIENT_RING * page.width() as f32 / CLIENT_WIDTH)
+        .round()
+        .max(CLIENT_RING) as i32;
+    let (w, h) = (page.width() as i32, page.height() as i32);
+    let mut px = Vec::new();
+    for y in (bbox[1] - ring).max(0)..(bbox[3] + ring).min(h) {
+        for x in (bbox[0] - ring).max(0)..(bbox[2] + ring).min(w) {
+            if x < bbox[0] || x >= bbox[2] || y < bbox[1] || y >= bbox[3] {
+                px.push(page.get_pixel(x as u32, y as u32).0);
+            }
+        }
+    }
+    if px.is_empty() {
+        return false;
+    }
+    let median = [0, 1, 2].map(|c| {
+        let mut v: Vec<u8> = px.iter().map(|p| p[c]).collect();
+        v.sort_unstable();
+        f32::from(v[v.len() / 2])
+    });
+    let near = px
+        .iter()
+        .filter(|p| {
+            let d2: f32 = (0..3).map(|c| (f32::from(p[c]) - median[c]).powi(2)).sum();
+            d2.sqrt() <= CLIENT_DELTA
+        })
+        .count();
+    (near as f32 / px.len() as f32) < CLIENT_SHARE
+}
+
+/// Whether the region needs a patch: everything except a flat light background, which
+/// the client fills itself. A ring that cannot be measured counts as needing one.
+fn needs_patch(page: &RgbImage, own: &BoxMask, all: &[BoxMask]) -> bool {
+    let flat_light = ring_stats(page, own, all)
+        .is_some_and(|s| s.std_dev <= TEXTURE_THRESHOLD && s.mean >= FLAT_LIGHT_MIN);
+    !flat_light || client_textured(page, own.bbox)
+}
+
+/// Inpaints one region. `run` is the model: CHW RGB 0..1 image plus 0/1 mask in, CHW out.
+fn inpaint_region(
+    page: &RgbImage,
+    clamped: [i32; 4],
+    own: &BoxMask,
+    all: &[BoxMask],
+    run: RunModel<'_>,
+) -> Result<RgbImage> {
+    let win = window(own.bbox, page.width(), page.height());
+    let origin = (win.x as i32, win.y as i32);
+    let mut every = GrayImage::new(win.s, win.s);
+    for m in all.iter().filter(|m| m.overlaps(win)) {
+        m.paste_into(&mut every, origin);
+    }
+    let mut mine = GrayImage::new(win.s, win.s);
+    own.paste_into(&mut mine, origin);
+
+    let crop = imageops::crop_imm(page, win.x, win.y, win.s, win.s).to_image();
+    let side = SIDE as u32;
+    let small = imageops::resize(&crop, side, side, imageops::FilterType::Lanczos3);
+    let mask_small = imageops::resize(
+        &dilated(&every, EXTRA_DILATE),
+        side,
+        side,
+        imageops::FilterType::Nearest,
+    );
+    let plane = SIDE * SIDE;
+    let mut img = vec![0f32; 3 * plane];
+    for (x, y, p) in small.enumerate_pixels() {
+        let k = y as usize * SIDE + x as usize;
+        for c in 0..3 {
+            img[c * plane + k] = f32::from(p[c]) / 255.0;
+        }
+    }
+    let mask: Vec<f32> = mask_small.pixels().map(|p| f32::from(p[0] > 127)).collect();
+    let out = run(&img, &mask)?;
+    if out.len() < 3 * plane {
+        bail!(
+            "model output has {} values, expected {}",
+            out.len(),
+            3 * plane
+        );
+    }
+    let mut res = RgbImage::new(side, side);
+    for (x, y, p) in res.enumerate_pixels_mut() {
+        let k = y as usize * SIDE + x as usize;
+        *p = Rgb([0, 1, 2].map(|c| (out[c * plane + k] * 255.0).round().clamp(0.0, 255.0) as u8));
+    }
+    let inpainted = imageops::resize(&res, win.s, win.s, imageops::FilterType::Lanczos3);
+
+    // Paste back only this region's own mask, with a feathered edge. Blurring a
+    // further-dilated mask keeps the alpha at 1 over the whole core.
+    let core = dilated(&mine, EXTRA_DILATE);
+    let alpha = imageops::blur(&dilated(&core, 2), FEATHER_SIGMA);
+    let [l, t, r, b] = clamped;
+    let mut patch =
+        imageops::crop_imm(page, l as u32, t as u32, (r - l) as u32, (b - t) as u32).to_image();
+    for (x, y, a) in alpha.enumerate_pixels() {
+        if a[0] == 0 {
+            continue;
+        }
+        let (px, py) = (origin.0 + x as i32, origin.1 + y as i32);
+        if px < l || px >= r || py < t || py >= b {
+            continue;
+        }
+        let a = f32::from(a[0]) / 255.0;
+        let src = inpainted.get_pixel(x, y);
+        let dst = patch.get_pixel_mut((px - l) as u32, (py - t) as u32);
+        for c in 0..3 {
+            dst[c] = (f32::from(src[c]) * a + f32::from(dst[c]) * (1.0 - a)).round() as u8;
+        }
+    }
+    Ok(patch)
+}
+
+fn encode_png(img: &RgbImage) -> Result<String> {
+    let mut out = Vec::new();
+    PngEncoder::new_with_quality(&mut out, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            ExtendedColorType::Rgb8,
+        )?;
+    Ok(STANDARD.encode(out))
+}
+
+/// Patches for every textured region of `page`; `run` is the model (see [`inpaint_region`]).
+///
+/// # Errors
+/// The model failed or a patch cannot be encoded.
+pub fn clean_page(page: &RgbImage, regions: &[Region], run: RunModel<'_>) -> Result<Vec<Patch>> {
+    if page.width() == 0 || page.height() == 0 {
+        return Ok(Vec::new());
+    }
+    let masks: Vec<Option<BoxMask>> = regions.iter().map(BoxMask::new).collect();
+    let all: Vec<BoxMask> = masks.iter().flatten().cloned().collect();
+    let mut patches = Vec::new();
+    for (region, own) in regions.iter().zip(&masks) {
+        let Some(own) = own else { continue };
+        let Some(clamped) = clamp_box(region.bbox, page.width(), page.height()) else {
+            continue;
+        };
+        if !needs_patch(page, own, &all) {
+            debug!(region = region.id, "flat light background, not inpainted");
+            continue;
+        }
+        let patch = inpaint_region(page, clamped, own, &all, run)?;
+        patches.push(Patch {
+            id: region.id,
+            bbox: clamped,
+            png: encode_png(&patch)?,
+        });
+    }
+    Ok(patches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::mask::Mask;
+
+    fn region_with_mask(id: usize, bbox: [i32; 4], mask: &GrayImage) -> Region {
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(
+                mask.as_raw(),
+                mask.width(),
+                mask.height(),
+                ExtendedColorType::L8,
+            )
+            .unwrap();
+        Region {
+            id,
+            bbox,
+            vertical: true,
+            text: "x".into(),
+            conf: 1.0,
+            lines: Vec::new(),
+            mask: Some(Mask {
+                w: mask.width(),
+                h: mask.height(),
+                png: STANDARD.encode(png),
+            }),
+        }
+    }
+
+    /// 20x20 box mask with a 4x4 text blob in the middle.
+    fn blob_mask() -> GrayImage {
+        let mut m = GrayImage::new(20, 20);
+        for y in 8..12 {
+            for x in 8..12 {
+                m.put_pixel(x, y, Luma([255]));
+            }
+        }
+        m
+    }
+
+    fn striped_page() -> RgbImage {
+        RgbImage::from_fn(200, 200, |_, y| {
+            if y % 4 < 2 {
+                Rgb([20, 20, 20])
+            } else {
+                Rgb([235, 235, 235])
+            }
+        })
+    }
+
+    fn grey_model(_: &[f32], _: &[f32]) -> Result<Vec<f32>> {
+        Ok(vec![0.5; 3 * SIDE * SIDE])
+    }
+
+    #[test]
+    fn window_is_square_padded_and_clamped_to_the_page() {
+        // 100 px box: 160 px window centred on it.
+        let w = window([400, 400, 500, 500], 1000, 1500);
+        assert_eq!((w.s, w.x, w.y), (160, 370, 370));
+        // Small box: minimum window.
+        assert_eq!(window([400, 400, 420, 420], 1000, 1500).s, 160);
+        // Near the corner: pushed inside the page.
+        let w = window([0, 0, 100, 100], 1000, 1500);
+        assert_eq!((w.x, w.y), (0, 0));
+        let w = window([950, 1450, 1000, 1500], 1000, 1500);
+        assert_eq!((w.x + w.s, w.y + w.s), (1000, 1500));
+        // Page smaller than the minimum window.
+        assert_eq!(window([0, 0, 10, 10], 100, 120).s, 100);
+    }
+
+    #[test]
+    fn box_is_clamped_to_the_page() {
+        assert_eq!(
+            clamp_box([-5, 10, 50, 300], 100, 200),
+            Some([0, 10, 50, 200])
+        );
+        assert_eq!(clamp_box([120, 0, 150, 10], 100, 200), None);
+    }
+
+    #[test]
+    fn only_a_flat_light_ring_is_left_to_the_client() {
+        let m = blob_mask();
+        let region = region_with_mask(1, [90, 90, 110, 110], &m);
+        let own = BoxMask::new(&region).unwrap();
+        let all = std::slice::from_ref(&own);
+        let flat = RgbImage::from_pixel(200, 200, Rgb([250, 250, 250]));
+        assert!(!needs_patch(&flat, &own, all));
+        assert!(ring_stats(&flat, &own, all).unwrap().std_dev < 1.0);
+        assert!(needs_patch(&striped_page(), &own, all));
+        // Flat but dark or mid-grey: the client's own check passes, the server still patches.
+        for grey in [20, 120, 190] {
+            let page = RgbImage::from_pixel(200, 200, Rgb([grey; 3]));
+            assert!(needs_patch(&page, &own, all), "grey {grey}");
+        }
+    }
+
+    #[test]
+    fn region_the_client_calls_textured_gets_a_patch() {
+        // Flat inside the box, but the thin ring just outside it is mostly art.
+        let mut page = RgbImage::from_pixel(200, 200, Rgb([250, 250, 250]));
+        for y in 85..115 {
+            for x in 85..115 {
+                if (x + y) % 2 == 0 && (!(90..110).contains(&x) || !(90..110).contains(&y)) {
+                    page.put_pixel(x, y, Rgb([30, 30, 30]));
+                }
+            }
+        }
+        let region = region_with_mask(1, [90, 90, 110, 110], &blob_mask());
+        let own = BoxMask::new(&region).unwrap();
+        assert!(client_textured(&page, own.bbox));
+        assert!(needs_patch(&page, &own, std::slice::from_ref(&own)));
+    }
+
+    #[test]
+    fn unmeasurable_ring_gets_a_patch() {
+        // The mask fills the whole box: no ring left to prove the background is flat.
+        let full = GrayImage::from_pixel(20, 20, Luma([255]));
+        let region = region_with_mask(1, [90, 90, 110, 110], &full);
+        let own = BoxMask::new(&region).unwrap();
+        let flat = RgbImage::from_pixel(200, 200, Rgb([250, 250, 250]));
+        assert!(ring_stats(&flat, &own, std::slice::from_ref(&own)).is_none());
+        assert!(needs_patch(&flat, &own, std::slice::from_ref(&own)));
+    }
+
+    #[test]
+    fn patch_covers_exactly_the_box_and_only_repaints_the_text() {
+        let page = striped_page();
+        let bbox = [90, 90, 110, 110];
+        let regions = [region_with_mask(7, bbox, &blob_mask())];
+        let patches = clean_page(&page, &regions, &mut grey_model).unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!((patches[0].id, patches[0].bbox), (7, bbox));
+        let bytes = STANDARD.decode(&patches[0].png).unwrap();
+        let img = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+            .unwrap()
+            .to_rgb8();
+        assert_eq!(img.dimensions(), (20, 20));
+        // Text centre: replaced by the model's grey.
+        assert_eq!(img.get_pixel(10, 10), &Rgb([128, 128, 128]));
+        // Box corner is outside mask + dilation + feather: the page pixel.
+        assert_eq!(img.get_pixel(0, 0), page.get_pixel(90, 90));
+        assert_eq!(img.get_pixel(19, 19), page.get_pixel(109, 109));
+    }
+
+    #[test]
+    fn plain_page_and_maskless_regions_give_no_patches() {
+        let flat = RgbImage::from_pixel(200, 200, Rgb([250, 250, 250]));
+        let bbox = [90, 90, 110, 110];
+        let mut calls = 0;
+        let mut counting = |_: &[f32], _: &[f32]| {
+            calls += 1;
+            grey_model(&[], &[])
+        };
+        let regions = [region_with_mask(1, bbox, &blob_mask())];
+        assert!(
+            clean_page(&flat, &regions, &mut counting)
+                .unwrap()
+                .is_empty()
+        );
+        let mut none = region_with_mask(2, bbox, &blob_mask());
+        none.mask = None;
+        assert!(
+            clean_page(&striped_page(), &[none], &mut counting)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn box_poking_out_of_the_page_is_clamped() {
+        let page = striped_page();
+        let regions = [region_with_mask(1, [-4, 190, 16, 210], &blob_mask())];
+        let patches = clean_page(&page, &regions, &mut grey_model).unwrap();
+        let bytes = STANDARD.decode(&patches[0].png).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(patches[0].bbox, [0, 190, 16, 200]);
+        assert_eq!(img.dimensions(), (16, 10));
+    }
+}

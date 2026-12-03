@@ -7,6 +7,7 @@
 //!     --models <dir with ctd/ and mocr/> --pages <dir of pages> --out <dir>
 //! ```
 
+mod detectors;
 mod sampler;
 
 use std::fs;
@@ -16,10 +17,11 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::Parser;
 use fukidashi_server::config::Device;
-use fukidashi_server::engine::{Pipeline, default_threads};
+use fukidashi_server::engine::{CropHook, PageResult, Pipeline, Stats, default_threads};
 use image::RgbImage;
 use serde::Serialize;
 
+use detectors::{Diag, Kind, Options, OrtLog, Spike};
 use sampler::GpuSampler;
 
 #[derive(Debug, Parser)]
@@ -30,6 +32,21 @@ struct Args {
     /// Directory holding `ctd/comic-text-detector.onnx` and `mocr/{encoder_model,decoder_model}.onnx`, `mocr/vocab.txt`.
     #[arg(long)]
     models: PathBuf,
+    /// Block detector feeding manga-ocr (spike); `ctd` is the production engine.
+    #[arg(long, value_enum, default_value = "ctd")]
+    detector: Kind,
+    /// Directory of the spike block models (`ogkalu/`, `hon-lu/`, `koharu/`, `ysg/`).
+    #[arg(long)]
+    det_models: Option<PathBuf>,
+    /// Koharu: also treat onomatopoeia as OCR blocks.
+    #[arg(long)]
+    sfx: bool,
+    /// Write the ORT verbose session log (node placements) to this file.
+    #[arg(long)]
+    ort_log: Option<PathBuf>,
+    /// Print inputs/outputs of these ONNX files and exit (spike).
+    #[arg(long)]
+    inspect: Vec<PathBuf>,
     /// Page images or directories of images (one level deep).
     #[arg(long, required = true)]
     pages: Vec<PathBuf>,
@@ -71,6 +88,13 @@ struct CropRecord {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if !args.inspect.is_empty() {
+        let env = fukidashi_server::engine::device::environment()?;
+        for m in &args.inspect {
+            detectors::inspect(&env, m)?;
+        }
+        return Ok(());
+    }
     let files = collect_pages(&args.pages)?;
     if files.is_empty() {
         bail!("no page images found");
@@ -82,7 +106,25 @@ fn main() -> Result<()> {
     let threads = args.threads.unwrap_or_else(default_threads);
 
     let load_start = Instant::now();
-    let (mut pipeline, provider) = Pipeline::load(&args.models, args.device, threads, args.beams)?;
+    let ort_log = args.ort_log.as_deref().map(OrtLog::create).transpose()?;
+    let (mut pipeline, provider) = if args.detector == Kind::Ctd && ort_log.is_none() {
+        let (p, provider) = Pipeline::load(&args.models, args.device, threads, args.beams)?;
+        (Runner::Prod(p), provider)
+    } else {
+        let det_models = args
+            .det_models
+            .clone()
+            .context("--det-models is required for this detector")?;
+        let opts = Options {
+            kind: args.detector,
+            device: args.device,
+            threads,
+            beams: args.beams,
+            include_sfx: args.sfx,
+        };
+        let (p, provider) = Spike::load(&opts, &args.models, &det_models, ort_log.as_ref())?;
+        (Runner::Spike(p), provider)
+    };
     let load_ms = ms(load_start);
 
     // The first page is run once before timing: it pays for shader/graph setup.
@@ -117,13 +159,20 @@ fn main() -> Result<()> {
             }
             Ok(())
         };
-        let (result, stats) = pipeline.process(&img, n % files.len(), Some(&mut dump_crop))?;
+        let (result, stats, diag) =
+            pipeline.process(&img, n % files.len(), Some(&mut dump_crop))?;
         let total_ms = ms(t0);
         if n < files.len() {
             fs::write(
                 args.out.join(format!("{name}.json")),
                 serde_json::to_string_pretty(&result)?,
             )?;
+            if let Some(diag) = diag {
+                fs::write(
+                    args.out.join(format!("{name}.det.json")),
+                    serde_json::to_string(&diag)?,
+                )?;
+            }
         }
         timings.push(Timing {
             page: name,
@@ -139,6 +188,9 @@ fn main() -> Result<()> {
 
     let mut totals: Vec<f64> = timings.iter().map(|t| t.total_ms).collect();
     totals.sort_by(f64::total_cmp);
+    let mut dets: Vec<f64> = timings.iter().map(|t| t.detect_ms).collect();
+    dets.sort_by(f64::total_cmp);
+    let median_detect_ms = dets[(dets.len() - 1) / 2];
     let pick = |q: f64| totals[((totals.len() - 1) as f64 * q).round() as usize];
     let summary = serde_json::json!({
         "device": provider.as_str(),
@@ -147,6 +199,8 @@ fn main() -> Result<()> {
         "first_page_ms": first_run_ms,
         "pages": timings.len(),
         "wall_s": wall_s,
+        "detector": format!("{:?}", args.detector),
+        "median_detect_ms": median_detect_ms,
         "median_ms": pick(0.5),
         "p95_ms": pick(0.95),
         "max_ms": pick(1.0),
@@ -177,6 +231,28 @@ fn main() -> Result<()> {
         gpu.peak_busy
     );
     Ok(())
+}
+
+/// The production pipeline, or a spike detector with the same manga-ocr.
+enum Runner {
+    Prod(Pipeline),
+    Spike(Spike),
+}
+
+impl Runner {
+    fn process(
+        &mut self,
+        img: &RgbImage,
+        index: usize,
+        on_crop: Option<CropHook<'_>>,
+    ) -> Result<(PageResult, Stats, Option<Diag>)> {
+        match self {
+            Self::Prod(p) => p.process(img, index, on_crop).map(|(r, s)| (r, s, None)),
+            Self::Spike(p) => p
+                .process(img, index, on_crop)
+                .map(|(r, s, d)| (r, s, Some(d))),
+        }
+    }
 }
 
 fn collect_pages(inputs: &[PathBuf]) -> Result<Vec<PathBuf>> {

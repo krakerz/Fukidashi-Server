@@ -6,6 +6,7 @@ use ort::session::Session;
 use ort::value::Tensor;
 
 use super::geom::{BBox, Cand, components, drop_contained, nms};
+use super::mask::SegMap;
 
 /// Network input side (square, letterboxed).
 const INPUT: usize = 1024;
@@ -30,6 +31,8 @@ const LINE_MIN_SIDE: usize = 3;
 pub struct Detection {
     pub blocks: Vec<Cand>,
     pub lines: Vec<BBox>,
+    /// Text-pixel map for per-region masks; `None` when the model has no `seg` output.
+    pub seg: Option<SegMap>,
 }
 
 /// Runs comic-text-detector on a page.
@@ -54,6 +57,10 @@ impl Detector {
         let outputs = self.session.run(ort::inputs!["images" => tensor])?;
         let (blk_shape, blk) = outputs["blk"].try_extract_tensor::<f32>()?;
         let (_, det) = outputs["det"].try_extract_tensor::<f32>()?;
+        let seg = outputs
+            .get("seg")
+            .map(|v| v.try_extract_tensor::<f32>())
+            .transpose()?;
         if blk_shape.len() != 3 || blk_shape[2] != 7 {
             bail!("unexpected blk shape {blk_shape:?}");
         }
@@ -62,7 +69,7 @@ impl Detector {
         }
 
         let mut cands = Vec::new();
-        for row in blk.chunks_exact(7) {
+        for row in blk.as_chunks::<7>().0 {
             let obj = row[4];
             if obj <= BLOCK_CONF {
                 continue;
@@ -83,7 +90,14 @@ impl Detector {
         let blocks = drop_contained(nms(cands, BLOCK_NMS_IOU), BLOCK_CONTAINED);
 
         // Channel 0 of the DB output is the text probability map.
-        let prob = &det[..INPUT * INPUT];
+        let plane = INPUT * INPUT;
+        if det.len() < plane {
+            bail!(
+                "unexpected det length {}, expected at least {plane}",
+                det.len()
+            );
+        }
+        let prob = &det[..plane];
         let lines = components(prob, INPUT, nw, nh, LINE_THRESH)
             .into_iter()
             .filter(|c| {
@@ -93,7 +107,11 @@ impl Detector {
             })
             .map(|c| unclip(c.bounds, scale, w, h))
             .collect();
-        Ok(Detection { blocks, lines })
+        // Same letterbox as the other outputs: text probability, 1 channel.
+        let seg = seg
+            .filter(|(_, s)| s.len() >= plane)
+            .map(|(_, s)| SegMap::new(s[..plane].to_vec(), INPUT, scale, nw, nh));
+        Ok(Detection { blocks, lines, seg })
     }
 }
 

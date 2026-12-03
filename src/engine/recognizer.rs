@@ -95,7 +95,17 @@ impl Recognizer {
             ort::inputs!["pixel_values" => Tensor::from_array(([1usize, 3, SIDE, SIDE], pixels))?],
         )?;
         let (shape, hidden) = enc_out["last_hidden_state"].try_extract_tensor::<f32>()?;
+        if shape.len() < 3 || shape[1] < 0 || shape[2] < 0 {
+            bail!("unexpected encoder hidden state shape {shape:?}");
+        }
         let hidden_shape = [1usize, shape[1] as usize, shape[2] as usize];
+        let expected_hidden = hidden_shape[1].saturating_mul(hidden_shape[2]);
+        if hidden.len() < expected_hidden {
+            bail!(
+                "unexpected encoder hidden state length {}, expected at least {expected_hidden}",
+                hidden.len()
+            );
+        }
         let hidden = hidden.to_vec();
         drop(enc_out);
 
@@ -122,8 +132,15 @@ impl Recognizer {
                 "encoder_hidden_states" => enc_states,
             ])?;
             let (lshape, logits) = out["logits"].try_extract_tensor::<f32>()?;
+            if lshape.len() < 3 || lshape[2] <= 0 {
+                bail!("unexpected decoder logits shape {lshape:?}");
+            }
             let vocab = lshape[2] as usize;
-            let last = &logits[(ids.len() - 1) * vocab..ids.len() * vocab];
+            let start = (ids.len() - 1).saturating_mul(vocab);
+            let end = ids.len().saturating_mul(vocab);
+            let last = logits.get(start..end).ok_or_else(|| {
+                anyhow::anyhow!("decoder logits out of bounds: len {}", logits.len())
+            })?;
             if last.iter().any(|v| !v.is_finite()) {
                 bail!("non-finite decoder logits");
             }
@@ -173,12 +190,18 @@ impl Recognizer {
                 "encoder_hidden_states" => enc_states,
             ])?;
             let (lshape, logits) = out["logits"].try_extract_tensor::<f32>()?;
+            if lshape.len() < 3 || lshape[2] <= 0 {
+                bail!("unexpected decoder logits shape {lshape:?}");
+            }
             let vocab = lshape[2] as usize;
             // All (beam, token) continuations with accumulated log-probs.
             let mut all: Vec<(f32, usize, usize)> = Vec::with_capacity(n * vocab);
             for (b, hyp) in running.iter().enumerate() {
-                let row =
-                    &logits[(b * cur_len + cur_len - 1) * vocab..(b * cur_len + cur_len) * vocab];
+                let start = (b * cur_len + cur_len - 1).saturating_mul(vocab);
+                let end = (b * cur_len + cur_len).saturating_mul(vocab);
+                let row = logits.get(start..end).ok_or_else(|| {
+                    anyhow::anyhow!("decoder logits out of bounds: len {}", logits.len())
+                })?;
                 if row.iter().any(|v| !v.is_finite()) {
                     bail!("non-finite decoder logits");
                 }
