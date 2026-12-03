@@ -19,7 +19,7 @@
 - Tray mode writes a daily-rotated log file (last 7 kept, panics included); tray menu Open log folder; the settings page shows the log path.
 - Release downloads: Linux tar.gz (WebGPU) and Windows zip (DirectML), each with an example config and install notes.
 - Each region carries an optional `mask`: a small PNG of its text pixels, cut from the detector's text map; region boxes grow to take in glyph strokes the detector clipped.
-- Opt-in inpainting (`inpaint`, `--inpaint`, settings page; GPU only): `GET /v1/books/{job_id}/pages/{index}/clean` returns text-erased patches for every region except flat light bubbles (dark, grey and textured backgrounds are inpainted), and `health` reports `inpaint`.
+- Opt-in inpainting (`inpaint`, `--inpaint`, settings page; GPU only): `GET /v1/books/{job_id}/pages/{index}/clean` returns text-erased patches for every region except flat light bubbles (dark, grey and textured backgrounds are inpainted), and `health` reports `inpaint` and `inpaint_version` (also in each `/clean` answer) for client patch caches.
 - `examples/bench` benchmark and `bench/score.py` accuracy scoring.
 
 ### Fixed
