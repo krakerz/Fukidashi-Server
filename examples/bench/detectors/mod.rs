@@ -107,6 +107,8 @@ fn open(
     let builder = Session::builder(env).map_err(|e| anyhow!("{e}"))?;
     let builder = match provider {
         Provider::Cpu => builder.with_execution_providers([ep::CPU::default().build()]),
+        // Windows release builds have no WebGPU EP (DirectML only).
+        #[cfg(feature = "webgpu")]
         Provider::WebGpu => {
             builder.with_execution_providers([ep::WebGPU::default().build().error_on_failure()])
         }
