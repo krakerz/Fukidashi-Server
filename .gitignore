@@ -3,3 +3,7 @@
 /TODO.md
 /CLAUDE.md
 __pycache__/
+
+# Local spikes, not part of the server
+/examples/inpaint/
+/bench/spike_matrix.py

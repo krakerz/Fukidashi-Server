@@ -60,7 +60,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
-      # tray deps added here (apt packages for the tray feature)
+      # The tray needs no system packages (ksni is pure D-Bus); pkg-config for -sys crates.
       - run: sudo apt-get update && sudo apt-get install -y pkg-config
       - uses: dtolnay/rust-toolchain@stable
         with: { components: "rustfmt, clippy" }
@@ -70,6 +70,7 @@ jobs:
           save-if: ${{ inputs.save-cache }}
       - run: cargo fmt -- --check
       - run: cargo clippy --release --locked --all-targets -- -D warnings
+      - run: cargo clippy --release --locked --all-targets --no-default-features --features webgpu -- -D warnings
       - run: cargo build --release --locked
       - run: cargo test --release --locked
 
@@ -82,7 +83,7 @@ jobs:
           version=$(grep -m1 '^version' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
           bundle="fukidashi-server-v$version-linux-x86_64"
           mkdir fukidashi-server
-          cp target/release/fukidashi-server fukidashi-server/
+          cp target/release/fukidashi-server target/release/fukidashi-tray fukidashi-server/
           # target/release/libwebgpu_dawn.so is a symlink into the build cache
           cp -L target/release/libwebgpu_dawn.so fukidashi-server/ || { echo "libwebgpu_dawn.so is missing"; exit 1; }
           test -s fukidashi-server/libwebgpu_dawn.so
@@ -114,9 +115,9 @@ jobs:
         with:
           shared-key: windows
           save-if: ${{ inputs.save-cache }}
-      # fmt and clippy run on the Linux job
-      - run: cargo build --release --locked
-      - run: cargo test --release --locked
+      # fmt and clippy run on the Linux job. DirectML only: ort has no Windows dist with both webgpu and directml.
+      - run: cargo build --release --locked --no-default-features --features tray
+      - run: cargo test --release --locked --no-default-features --features tray
 
       # The zip must reach the release as a .zip; it travels inside a tar.
       - name: Assemble release bundle
@@ -127,7 +128,7 @@ jobs:
           version=$(grep -m1 '^version' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
           zip="fukidashi-server-v$version-windows-x86_64.zip"
           mkdir fukidashi-server
-          cp target/release/fukidashi-server.exe fukidashi-server/
+          cp target/release/fukidashi-server.exe target/release/fukidashi-tray.exe fukidashi-server/
           # ort puts its runtime DLLs next to the exe (copy-dylibs); may be symlinks
           shopt -s nullglob
           dlls=(target/release/*.dll)
