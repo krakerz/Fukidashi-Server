@@ -17,6 +17,9 @@ pub const DECODER: &str = "mocr/decoder_model.onnx";
 /// Path of the manga-ocr vocabulary below the models directory.
 pub const VOCAB: &str = "mocr/vocab.txt";
 
+/// Path of the optional LaMa inpainting model below the models directory.
+pub const LAMA: &str = "lama/lama-manga_fp16.onnx";
+
 /// A downloadable model file pinned by checksum.
 #[derive(Debug, Clone, Copy)]
 pub struct ModelFile {
@@ -50,6 +53,13 @@ pub const MODEL_FILES: [ModelFile; 4] = [
     },
 ];
 
+/// Fetched only when inpainting is enabled (weights: Liiesl lama-manga, fp16).
+pub const OPTIONAL_MODEL_FILES: [ModelFile; 1] = [ModelFile {
+    name: LAMA,
+    url: "https://huggingface.co/Liiesl/lama-manga-onnx-quant/resolve/main/lama-manga_fp16.onnx",
+    sha256: "043946afd8c66db5680a76266a4fd5269149a7a91f6d45357b63fb429e340e1e",
+}];
+
 /// Whether to hit the network for missing files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fetch {
@@ -79,14 +89,15 @@ fn is_valid(path: &Path, file: &ModelFile) -> bool {
     path.is_file() && file_sha256(path).is_ok_and(|h| h == file.sha256)
 }
 
-/// Makes sure every model file is present and matches its checksum, downloading
-/// missing or corrupt ones.
+/// Makes sure every model file (plus the optional inpainting one when `inpaint`)
+/// is present and matches its checksum, downloading missing or corrupt ones.
 ///
 /// # Errors
 /// Offline with files missing, a failed download, or a checksum mismatch after download.
-pub async fn ensure(models_dir: &Path, fetch: Fetch) -> Result<()> {
+pub async fn ensure(models_dir: &Path, fetch: Fetch, inpaint: bool) -> Result<()> {
+    let optional: &[ModelFile] = if inpaint { &OPTIONAL_MODEL_FILES } else { &[] };
     let mut missing = Vec::new();
-    for file in &MODEL_FILES {
+    for file in MODEL_FILES.iter().chain(optional) {
         let path = models_dir.join(file.name);
         let ok = {
             let path = path.clone();
@@ -189,7 +200,10 @@ mod tests {
     #[tokio::test]
     async fn offline_lists_missing_files() {
         let dir = tempfile::tempdir().unwrap();
-        let err = ensure(dir.path(), Fetch::Offline).await.unwrap_err();
+        let err = ensure(dir.path(), Fetch::Offline, false).await.unwrap_err();
         assert!(err.to_string().contains("comic-text-detector.onnx"));
+        assert!(!err.to_string().contains("lama"));
+        let err = ensure(dir.path(), Fetch::Offline, true).await.unwrap_err();
+        assert!(err.to_string().contains("lama-manga_fp16.onnx"));
     }
 }

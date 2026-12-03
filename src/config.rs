@@ -9,6 +9,8 @@ use anyhow::{Context, Result, anyhow};
 use directories::ProjectDirs;
 use serde::Deserialize;
 
+use crate::lrr;
+
 /// Port the server listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 8790;
 
@@ -77,6 +79,10 @@ pub struct Config {
     pub job_idle_minutes: u64,
     /// Intra-op threads of the CPU EP; `None` = half the logical CPUs.
     pub threads: Option<usize>,
+    /// Normalised LANraragi base URLs books may come from; empty = any.
+    pub allowed_lrr_servers: Vec<String>,
+    /// Erase text over textured backgrounds (LaMa model, GPU only).
+    pub inpaint: bool,
 }
 
 impl Default for Config {
@@ -98,23 +104,64 @@ impl Default for Config {
             fetch_concurrency: 3,
             job_idle_minutes: 30,
             threads: None,
+            allowed_lrr_servers: Vec::new(),
+            inpaint: false,
         }
     }
 }
 
 /// Every key of `config.toml`; all optional.
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Default, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FileConfig {
-    listen: Option<SocketAddr>,
-    device: Option<Device>,
-    models_dir: Option<PathBuf>,
-    cache_dir: Option<PathBuf>,
-    cache_max_mb: Option<u64>,
-    allow_public: Option<bool>,
-    fetch_concurrency: Option<usize>,
-    job_idle_minutes: Option<u64>,
-    threads: Option<usize>,
+    pub(crate) listen: Option<SocketAddr>,
+    pub(crate) device: Option<Device>,
+    pub(crate) models_dir: Option<PathBuf>,
+    pub(crate) cache_dir: Option<PathBuf>,
+    pub(crate) cache_max_mb: Option<u64>,
+    pub(crate) allow_public: Option<bool>,
+    pub(crate) fetch_concurrency: Option<usize>,
+    pub(crate) job_idle_minutes: Option<u64>,
+    pub(crate) threads: Option<usize>,
+    pub(crate) allowed_lrr_servers: Option<Vec<String>>,
+    pub(crate) inpaint: Option<bool>,
+}
+
+impl FileConfig {
+    /// Parses `path`; `Ok(None)` when no file exists there.
+    ///
+    /// # Errors
+    /// The file exists but cannot be read or parsed (unknown keys included).
+    pub(crate) fn read(path: &Path) -> Result<Option<Self>> {
+        if !path.is_file() {
+            return Ok(None);
+        }
+        let text =
+            std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+        Self::parse(&text)
+            .with_context(|| format!("parsing {}", path.display()))
+            .map(Some)
+    }
+
+    pub(crate) fn parse(text: &str) -> Result<Self> {
+        Ok(toml::from_str(text)?)
+    }
+}
+
+/// Normalises and de-duplicates `allowed_lrr_servers` entries (order kept).
+///
+/// # Errors
+/// An entry is not an http(s) URL.
+pub fn normalize_lrr_list(raw: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let base = lrr::normalize_base(entry)
+            .with_context(|| format!("allowed_lrr_servers: `{entry}`"))?;
+        if !out.contains(&base) {
+            out.push(base);
+        }
+    }
+    Ok(out)
 }
 
 /// Command-line overrides.
@@ -127,6 +174,7 @@ pub struct Overrides {
     pub cache_max_mb: Option<u64>,
     pub allow_public: bool,
     pub threads: Option<usize>,
+    pub inpaint: bool,
 }
 
 impl Config {
@@ -141,19 +189,21 @@ impl Config {
     /// The file exists but cannot be read or parsed.
     pub fn load(path: Option<&Path>, overrides: Overrides) -> Result<Self> {
         let mut config = Self::default();
-        if let Some(path) = path.filter(|p| p.is_file()) {
-            let text = std::fs::read_to_string(path)
-                .with_context(|| format!("reading {}", path.display()))?;
-            let file: FileConfig =
-                toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-            config.apply_file(file);
+        if let Some(path) = path
+            && let Some(file) = FileConfig::read(path)?
+        {
+            config
+                .apply_file(file)
+                .with_context(|| format!("parsing {}", path.display()))?;
         }
         config.apply_overrides(overrides);
         config.fetch_concurrency = config.fetch_concurrency.max(1);
         Ok(config)
     }
 
-    fn apply_file(&mut self, f: FileConfig) {
+    /// # Errors
+    /// An `allowed_lrr_servers` entry is not an http(s) URL.
+    pub(crate) fn apply_file(&mut self, f: FileConfig) -> Result<()> {
         self.listen = f.listen.unwrap_or(self.listen);
         self.device = f.device.unwrap_or(self.device);
         self.models_dir = f.models_dir.unwrap_or_else(|| self.models_dir.clone());
@@ -163,6 +213,11 @@ impl Config {
         self.fetch_concurrency = f.fetch_concurrency.unwrap_or(self.fetch_concurrency);
         self.job_idle_minutes = f.job_idle_minutes.unwrap_or(self.job_idle_minutes);
         self.threads = f.threads.or(self.threads);
+        self.inpaint = f.inpaint.unwrap_or(self.inpaint);
+        if let Some(list) = f.allowed_lrr_servers {
+            self.allowed_lrr_servers = normalize_lrr_list(&list)?;
+        }
+        Ok(())
     }
 
     fn apply_overrides(&mut self, o: Overrides) {
@@ -173,6 +228,7 @@ impl Config {
         self.cache_max_mb = o.cache_max_mb.unwrap_or(self.cache_max_mb);
         self.allow_public |= o.allow_public;
         self.threads = o.threads.or(self.threads);
+        self.inpaint |= o.inpaint;
     }
 }
 
@@ -204,6 +260,13 @@ mod tests {
         assert_eq!(c.cache_max_mb, 20);
         assert_eq!(c.listen.port(), 9000);
         assert_eq!(c.fetch_concurrency, 3);
+        assert!(!c.inpaint);
+        std::fs::write(&path, "inpaint = true\n").unwrap();
+        assert!(
+            Config::load(Some(&path), Overrides::default())
+                .unwrap()
+                .inpaint
+        );
     }
 
     #[test]
@@ -211,6 +274,21 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         std::fs::write(&path, "bogus = 1\n").unwrap();
+        assert!(Config::load(Some(&path), Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn allowed_lrr_servers_are_normalised() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "allowed_lrr_servers = [\"http://LRR.local:3000/\", \"http://lrr.local:3000\"]\n",
+        )
+        .unwrap();
+        let c = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert_eq!(c.allowed_lrr_servers, ["http://lrr.local:3000"]);
+        std::fs::write(&path, "allowed_lrr_servers = [\"ftp://x\"]\n").unwrap();
         assert!(Config::load(Some(&path), Overrides::default()).is_err());
     }
 }

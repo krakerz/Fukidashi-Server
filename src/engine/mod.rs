@@ -3,6 +3,8 @@
 pub mod detector;
 pub mod device;
 pub mod geom;
+pub mod inpaint;
+pub mod mask;
 pub mod order;
 pub mod recognizer;
 pub mod text;
@@ -18,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use self::detector::Detector;
 use self::device::Provider;
 use self::geom::BBox;
+use self::mask::Mask;
 use self::order::{is_vertical, lines_in, reading_order};
 use self::recognizer::Recognizer;
 use crate::config::Device;
@@ -25,7 +28,7 @@ use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 2;
+pub const OCR_VERSION: u32 = 5;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;
@@ -44,6 +47,9 @@ pub struct Region {
     pub text: String,
     pub conf: f32,
     pub lines: Vec<[i32; 4]>,
+    /// Text pixels inside `bbox`; absent when none were found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mask: Option<Mask>,
 }
 
 /// Result of one page, exactly as the HTTP API returns it.
@@ -158,13 +164,22 @@ impl Pipeline {
                 continue;
             }
             let lines = lines_in(&detection, &block.bbox);
+            // Glyphs the block box clips would stay under the mask erase.
+            let bbox = round_box(&block.bbox);
+            let bbox = detection.seg.as_ref().map_or(bbox, |seg| seg.fit_box(bbox));
+            // The mask covers the rounded box the client sees.
+            let mask = detection
+                .seg
+                .as_ref()
+                .and_then(|seg| seg.region_mask(&bbox.map(|v| v as f32)));
             regions.push(Region {
                 id: regions.len() + 1,
-                bbox: round_box(&block.bbox),
+                bbox,
                 vertical: is_vertical(&block.bbox, &lines),
                 text: rec.text,
                 conf: rec.conf,
                 lines: lines.iter().map(round_box).collect(),
+                mask,
             });
         }
         let stats = Stats {
@@ -206,6 +221,13 @@ impl Engine {
     }
 }
 
+impl Engine {
+    /// The execution provider the models run on.
+    pub fn provider(&self) -> Provider {
+        self.provider
+    }
+}
+
 impl PageRecognizer for Engine {
     fn recognize(&self, img: &DynamicImage) -> Result<PageResult> {
         let rgb = img.to_rgb8();
@@ -231,13 +253,19 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-fn crop_block(img: &RgbImage, b: &BBox) -> RgbImage {
-    let (bw, bh) = (b[2] - b[0], b[3] - b[1]);
-    let l = (b[0] - bw * CROP_PAD).max(0.0) as u32;
-    let t = (b[1] - bh * CROP_PAD).max(0.0) as u32;
-    let r = ((b[2] + bw * CROP_PAD).ceil() as u32).min(img.width());
-    let btm = ((b[3] + bh * CROP_PAD).ceil() as u32).min(img.height());
-    imageops::crop_imm(img, l, t, (r - l).max(1), (btm - t).max(1)).to_image()
+pub fn crop_block(img: &RgbImage, b: &BBox) -> RgbImage {
+    let (w, h) = (img.width(), img.height());
+    if w == 0 || h == 0 {
+        return RgbImage::new(0, 0);
+    }
+    let (bw, bh) = ((b[2] - b[0]).max(0.0), (b[3] - b[1]).max(0.0));
+    let l = ((b[0] - bw * CROP_PAD).max(0.0) as u32).min(w - 1);
+    let t = ((b[1] - bh * CROP_PAD).max(0.0) as u32).min(h - 1);
+    let r = ((b[2] + bw * CROP_PAD).ceil().max(0.0) as u32).min(w);
+    let btm = ((b[3] + bh * CROP_PAD).ceil().max(0.0) as u32).min(h);
+    let cw = r.saturating_sub(l).max(1).min(w - l);
+    let ch = btm.saturating_sub(t).max(1).min(h - t);
+    imageops::crop_imm(img, l, t, cw, ch).to_image()
 }
 
 fn round_box(b: &BBox) -> [i32; 4] {
@@ -258,6 +286,23 @@ mod tests {
     }
 
     #[test]
+    fn crop_handles_empty_and_degenerate_boxes() {
+        let empty = RgbImage::new(0, 0);
+        let c = crop_block(&empty, &[0.0, 0.0, 10.0, 10.0]);
+        assert_eq!((c.width(), c.height()), (0, 0));
+
+        let img = RgbImage::new(100, 100);
+        let oob = crop_block(&img, &[200.0, 200.0, 300.0, 300.0]);
+        assert_eq!((oob.width(), oob.height()), (1, 1));
+
+        let neg = crop_block(&img, &[-20.0, -10.0, -5.0, -2.0]);
+        assert_eq!((neg.width(), neg.height()), (1, 1));
+
+        let inverted = crop_block(&img, &[50.0, 50.0, 10.0, 10.0]);
+        assert_eq!((inverted.width(), inverted.height()), (1, 1));
+    }
+
+    #[test]
     fn page_result_json_shape() {
         let r = PageResult::failed(3, "unsupported_image");
         let v = serde_json::to_value(&r).unwrap();
@@ -271,7 +316,10 @@ mod tests {
             text: "あ".into(),
             conf: 0.5,
             lines: vec![],
+            mask: None,
         };
-        assert_eq!(serde_json::to_value(&region).unwrap()["box"][3], 4);
+        let v = serde_json::to_value(&region).unwrap();
+        assert_eq!(v["box"][3], 4);
+        assert!(v.get("mask").is_none());
     }
 }

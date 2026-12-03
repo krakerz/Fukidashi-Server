@@ -1,19 +1,21 @@
 //! On-disk cache of page results.
 //!
 //! Layout: `<cache_dir>/v<ocr_version>/<book key>/<index>.json` plus `pages.json`
-//! (the LANraragi page list) per book, and `img/<sha256>.json` for uploads.
+//! (the LANraragi page list) and `<index>.clean<inpaint_version>.json` (inpainted
+//! patches) per book, and `img/<sha256>.json` for uploads.
 //! The book key is a hash of the normalised LANraragi URL and the archive id,
 //! so neither is readable on disk and the API key never takes part.
 
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
 
 use crate::engine::PageResult;
+use crate::engine::inpaint::{INPAINT_VERSION, Patch};
 
 /// Writes between two size-cap checks.
 const CAP_CHECK_EVERY: usize = 100;
@@ -43,8 +45,9 @@ impl BookKey {
 #[derive(Debug)]
 pub struct Cache {
     root: PathBuf,
-    max_bytes: u64,
+    max_bytes: AtomicU64,
     writes: AtomicUsize,
+    cap_due: AtomicBool,
 }
 
 impl Cache {
@@ -52,8 +55,9 @@ impl Cache {
     pub fn new(cache_dir: &Path, ocr_version: u32, max_mb: u64) -> Self {
         Self {
             root: cache_dir.join(format!("v{ocr_version}")),
-            max_bytes: max_mb.saturating_mul(1 << 20),
+            max_bytes: AtomicU64::new(max_mb.saturating_mul(1 << 20)),
             writes: AtomicUsize::new(0),
+            cap_due: AtomicBool::new(false),
         }
     }
 
@@ -79,7 +83,31 @@ impl Cache {
             return Ok(());
         }
         write_result(&self.page_path(key, result.index), result)?;
-        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.record_write();
+        Ok(())
+    }
+
+    fn clean_path(&self, key: &BookKey, index: usize) -> PathBuf {
+        self.book_dir(key)
+            .join(format!("{index}.clean{INPAINT_VERSION}.json"))
+    }
+
+    /// The cached inpainted patches of a page, `None` when absent or unreadable.
+    pub fn get_clean(&self, key: &BookKey, index: usize) -> Option<Vec<Patch>> {
+        serde_json::from_slice(&fs::read(self.clean_path(key, index)).ok()?).ok()
+    }
+
+    /// Stores the inpainted patches of a page (an empty list too: "nothing to clean").
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_clean(&self, key: &BookKey, index: usize, patches: &[Patch]) -> io::Result<()> {
+        let path = self.clean_path(key, index);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        crate::fs_util::write_atomic(&path, &serde_json::to_vec(patches)?)?;
+        self.record_write();
         Ok(())
     }
 
@@ -100,7 +128,7 @@ impl Cache {
             fs::remove_dir_all(&dir)?;
         }
         fs::create_dir_all(&dir)?;
-        write_atomic(&list_path, &serde_json::to_vec(urls)?)?;
+        crate::fs_util::write_atomic(&list_path, &serde_json::to_vec(urls)?)?;
         Ok(invalidated)
     }
 
@@ -118,7 +146,7 @@ impl Cache {
             return Ok(());
         }
         write_result(&self.image_path(sha256), result)?;
-        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.record_write();
         Ok(())
     }
 
@@ -126,10 +154,57 @@ impl Cache {
         self.root.join(IMAGE_DIR).join(format!("{sha256}.json"))
     }
 
+    /// Size cap in MiB.
+    pub fn max_mb(&self) -> u64 {
+        self.max_bytes.load(Ordering::Relaxed) / (1 << 20)
+    }
+
+    /// Changes the size cap; the caller runs [`Cache::enforce_cap`] afterwards.
+    pub fn set_max_mb(&self, mb: u64) {
+        self.max_bytes
+            .store(mb.saturating_mul(1 << 20), Ordering::Relaxed);
+    }
+
+    /// Bytes on disk (walks the cache directory: blocking).
+    pub fn size_bytes(&self) -> u64 {
+        dir_size(&self.root)
+    }
+
+    /// Removes every cached result and returns the bytes freed. Running jobs keep
+    /// their in-memory results; later writes recreate the directories.
+    ///
+    /// # Errors
+    /// An entry cannot be removed.
+    pub fn clear(&self) -> io::Result<u64> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Ok(0);
+        };
+        let mut freed = 0;
+        for entry in entries {
+            let path = entry?.path();
+            if path.is_dir() {
+                let size = dir_size(&path);
+                fs::remove_dir_all(&path)?;
+                freed += size;
+            } else {
+                let size = fs::metadata(&path).map_or(0, |m| m.len());
+                fs::remove_file(&path)?;
+                freed += size;
+            }
+        }
+        Ok(freed)
+    }
+
+    fn record_write(&self) {
+        let prev = self.writes.fetch_add(1, Ordering::Relaxed);
+        if (prev + 1).is_multiple_of(CAP_CHECK_EVERY) {
+            self.cap_due.store(true, Ordering::Release);
+        }
+    }
+
     /// True every [`CAP_CHECK_EVERY`] writes: time to run [`Cache::enforce_cap`].
     pub fn cap_check_due(&self) -> bool {
-        let n = self.writes.load(Ordering::Relaxed);
-        n > 0 && n % CAP_CHECK_EVERY == 0
+        self.cap_due.swap(false, Ordering::AcqRel)
     }
 
     /// Deletes the least recently modified book directories until the cache fits
@@ -156,7 +231,7 @@ impl Cache {
         dirs.sort_by_key(|d| d.0);
         let mut removed = 0;
         for (_, size, path) in dirs {
-            if total <= self.max_bytes {
+            if total <= self.max_bytes.load(Ordering::Relaxed) {
                 break;
             }
             if fs::remove_dir_all(&path).is_ok() {
@@ -189,14 +264,7 @@ fn write_result(path: &Path, result: &PageResult) -> io::Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    write_atomic(path, &serde_json::to_vec(result)?)
-}
-
-/// Writes through a temporary file so readers never see a half-written file.
-fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)
+    crate::fs_util::write_atomic(path, &serde_json::to_vec(result)?)
 }
 
 #[cfg(test)]
@@ -255,6 +323,24 @@ mod tests {
         assert!(cache.get_page(&key, 0).is_none());
     }
 
+    /// A directory handle whose times can be set. Windows only opens a directory with
+    /// FILE_FLAG_BACKUP_SEMANTICS, and setting times needs FILE_WRITE_ATTRIBUTES.
+    fn open_dir(dir: &Path) -> File {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        File::open(dir).unwrap()
+    }
+
     #[test]
     fn cap_evicts_oldest_book_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -270,10 +356,7 @@ mod tests {
             fs::write(dir.join("0.json"), vec![b'x'; 600_000]).unwrap();
         }
         let aged = SystemTime::now() - Duration::from_secs(3600);
-        File::open(cache.book_dir(&old))
-            .unwrap()
-            .set_modified(aged)
-            .unwrap();
+        open_dir(&cache.book_dir(&old)).set_modified(aged).unwrap();
         assert_eq!(cache.enforce_cap().unwrap(), 1);
         assert!(!cache.book_dir(&old).exists());
         assert!(cache.book_dir(&new).exists());
@@ -286,5 +369,47 @@ mod tests {
         let cache = Cache::new(dir.path(), 1, 100);
         cache.put_image("abc", &page(0)).unwrap();
         assert_eq!(cache.get_image("abc"), Some(page(0)));
+    }
+
+    #[test]
+    fn live_cap_evicts_everything_at_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1, 100);
+        let key = BookKey::new("http://x", "a");
+        cache.put_page(&key, &page(0)).unwrap();
+        assert_eq!(cache.max_mb(), 100);
+        cache.set_max_mb(0);
+        assert_eq!(cache.max_mb(), 0);
+        assert_eq!(cache.enforce_cap().unwrap(), 1);
+        assert!(cache.get_page(&key, 0).is_none());
+    }
+
+    #[test]
+    fn clear_frees_space_and_cache_keeps_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1, 100);
+        let key = BookKey::new("http://x", "a");
+        cache.put_page(&key, &page(0)).unwrap();
+        cache.put_image("abc", &page(1)).unwrap();
+        assert!(cache.size_bytes() > 0);
+        assert!(cache.clear().unwrap() > 0);
+        assert_eq!(cache.size_bytes(), 0);
+        cache.put_page(&key, &page(0)).unwrap();
+        assert_eq!(cache.get_page(&key, 0), Some(page(0)));
+    }
+
+    #[test]
+    fn cap_check_due_triggers_every_100_writes_and_resets() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1, 100);
+        let key = BookKey::new("http://x", "a");
+        assert!(!cache.cap_check_due());
+        for i in 0..99 {
+            cache.put_page(&key, &page(i)).unwrap();
+            assert!(!cache.cap_check_due());
+        }
+        cache.put_page(&key, &page(99)).unwrap();
+        assert!(cache.cap_check_due());
+        assert!(!cache.cap_check_due());
     }
 }

@@ -1,0 +1,266 @@
+//! Win32 tray (tray-icon) pumped by a winit event loop on a thread of its own.
+
+use std::sync::{Arc, Mutex};
+
+use tracing::warn;
+use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use winit::application::ApplicationHandler;
+use winit::event::{StartCause, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::platform::windows::EventLoopBuilderExtWindows;
+use winit::window::WindowId;
+
+use super::{Action, IconSize, REFRESH, Status, TrayContext, perform};
+
+#[derive(Debug)]
+enum UserEvent {
+    Menu(MenuEvent),
+    Click,
+    Status(Status),
+    Shutdown,
+}
+
+pub(super) fn spawn(ctx: TrayContext) {
+    let jobs = Arc::clone(&ctx.jobs);
+    let shutdown = Arc::clone(&ctx.shutdown);
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let spawned = std::thread::Builder::new()
+        .name("tray".into())
+        .spawn(move || {
+            // The event loop, the icon and the menu items are !Send: they live on this thread.
+            let event_loop = match EventLoop::<UserEvent>::with_user_event()
+                .with_any_thread(true)
+                .build()
+            {
+                Ok(event_loop) => event_loop,
+                Err(e) => {
+                    warn!(error = %e, "tray unavailable; running without it");
+                    return;
+                }
+            };
+            let proxy = event_loop.create_proxy();
+            if tx.send(proxy.clone()).is_err() {
+                return;
+            }
+            // The proxy is `Send` but not `Sync`; the handlers must be both.
+            let menu_proxy = Mutex::new(proxy.clone());
+            let click_proxy = Mutex::new(proxy);
+            MenuEvent::set_event_handler(Some(Arc::new(move |e| {
+                if let Ok(proxy) = menu_proxy.lock() {
+                    let _ = proxy.send_event(UserEvent::Menu(e));
+                }
+            })));
+            TrayIconEvent::set_event_handler(Some(move |e| {
+                if let TrayIconEvent::Click {
+                    button: MouseButton::Left,
+                    button_state: MouseButtonState::Up,
+                    ..
+                } = e
+                    && let Ok(proxy) = click_proxy.lock()
+                {
+                    let _ = proxy.send_event(UserEvent::Click);
+                }
+            }));
+            let mut app = App::new(ctx);
+            if let Err(e) = event_loop.run_app(&mut app) {
+                warn!(error = %e, "tray event loop failed");
+            }
+        });
+    if let Err(e) = spawned {
+        warn!(error = %e, "tray unavailable; running without it");
+        return;
+    }
+    tokio::spawn(async move {
+        let Ok(proxy) = rx.await else {
+            return; // the thread gave up and already logged why
+        };
+        tokio::select! {
+            () = refresh(jobs, proxy.clone()) => {}
+            () = shutdown.notified() => {
+                let _ = proxy.send_event(UserEvent::Shutdown);
+            }
+        }
+    });
+}
+
+/// Feeds the tray thread the server state until its event loop is gone.
+async fn refresh(jobs: Arc<crate::jobs::Jobs>, proxy: EventLoopProxy<UserEvent>) {
+    let mut ticker = tokio::time::interval(REFRESH);
+    loop {
+        ticker.tick().await;
+        let status = Status::read_async(&jobs).await;
+        if proxy.send_event(UserEvent::Status(status)).is_err() {
+            break;
+        }
+    }
+}
+
+/// Menu items and the icon, built once the event loop runs.
+struct Ui {
+    icon: TrayIcon,
+    queue: MenuItem,
+    pause: MenuItem,
+    autostart: CheckMenuItem,
+    ids: Ids,
+}
+
+struct Ids {
+    settings: MenuId,
+    logs: MenuId,
+    pause: MenuId,
+    autostart: MenuId,
+    quit: MenuId,
+}
+
+impl Ids {
+    fn action(&self, id: &MenuId) -> Option<Action> {
+        if *id == self.settings {
+            Some(Action::OpenSettings)
+        } else if *id == self.logs {
+            Some(Action::OpenLogs)
+        } else if *id == self.pause {
+            Some(Action::TogglePause)
+        } else if *id == self.autostart {
+            Some(Action::ToggleAutostart)
+        } else if *id == self.quit {
+            Some(Action::Quit)
+        } else {
+            None
+        }
+    }
+}
+
+struct App {
+    ctx: TrayContext,
+    ui: Option<Ui>,
+    shown: Option<Status>,
+}
+
+impl App {
+    fn new(ctx: TrayContext) -> Self {
+        Self {
+            ctx,
+            ui: None,
+            shown: None,
+        }
+    }
+
+    fn build(status: &Status) -> Result<Ui, Box<dyn std::error::Error>> {
+        let queue = MenuItem::new(status.queue_line(), false, None);
+        let pause = MenuItem::new(status.pause_label(), true, None);
+        let settings = MenuItem::new("Open settings", true, None);
+        let logs = MenuItem::new("Open log folder", true, None);
+        let autostart = CheckMenuItem::new("Start with system", true, status.autostart, None);
+        let quit = MenuItem::new("Quit", true, None);
+        let menu = Menu::new();
+        menu.append_items(&[
+            &MenuItem::new(Status::version_line(), false, None),
+            &MenuItem::new(status.device_line(), false, None),
+            &queue,
+            &PredefinedMenuItem::separator(),
+            &settings,
+            &logs,
+            &pause,
+            &autostart,
+            &PredefinedMenuItem::separator(),
+            &quit,
+        ])?;
+        let icon = TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
+            .with_tooltip(status.tooltip())
+            .with_icon(icon_of(status)?)
+            .build()?;
+        let ids = Ids {
+            settings: settings.id().clone(),
+            logs: logs.id().clone(),
+            pause: pause.id().clone(),
+            autostart: autostart.id().clone(),
+            quit: quit.id().clone(),
+        };
+        Ok(Ui {
+            icon,
+            queue,
+            pause,
+            autostart,
+            ids,
+        })
+    }
+
+    fn show(&mut self, status: Status) {
+        let Some(ui) = &self.ui else { return };
+        if self.shown.as_ref() == Some(&status) {
+            return;
+        }
+        ui.queue.set_text(status.queue_line());
+        ui.pause.set_text(status.pause_label());
+        ui.autostart.set_checked(status.autostart);
+        if let Err(e) = ui.icon.set_tooltip(Some(status.tooltip())) {
+            warn!(error = %e, "cannot update the tray tooltip");
+        }
+        if self
+            .shown
+            .as_ref()
+            .is_none_or(|s| s.paused != status.paused)
+        {
+            match icon_of(&status) {
+                Ok(icon) => {
+                    if let Err(e) = ui.icon.set_icon(Some(icon)) {
+                        warn!(error = %e, "cannot update the tray icon");
+                    }
+                }
+                Err(e) => warn!(error = %e, "cannot build the tray icon"),
+            }
+        }
+        self.shown = Some(status);
+    }
+}
+
+fn icon_of(status: &Status) -> Result<Icon, tray_icon::BadIcon> {
+    let img = status.icon(IconSize::Small);
+    let (width, height) = img.dimensions();
+    Icon::from_rgba(img.as_raw().clone(), width, height)
+}
+
+impl ApplicationHandler<UserEvent> for App {
+    fn new_events(&mut self, event_loop: &ActiveEventLoop, cause: StartCause) {
+        if cause != StartCause::Init {
+            return;
+        }
+        event_loop.set_control_flow(ControlFlow::Wait);
+        let status = Status::read(&self.ctx.jobs);
+        match Self::build(&status) {
+            Ok(ui) => {
+                self.ui = Some(ui);
+                self.shown = Some(status);
+            }
+            Err(e) => {
+                warn!(error = %e, "tray unavailable; running without it");
+                event_loop.exit();
+            }
+        }
+    }
+
+    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+
+    fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
+
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
+        match event {
+            UserEvent::Menu(e) => {
+                let action = self.ui.as_ref().and_then(|ui| ui.ids.action(&e.id));
+                if let Some(action) = action {
+                    perform(&self.ctx, action);
+                    self.show(Status::read(&self.ctx.jobs));
+                }
+            }
+            UserEvent::Click => perform(&self.ctx, Action::OpenSettings),
+            UserEvent::Status(status) => self.show(status),
+            UserEvent::Shutdown => {
+                self.ui = None;
+                event_loop.exit();
+            }
+        }
+    }
+}

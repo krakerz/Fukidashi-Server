@@ -9,6 +9,11 @@ Fukidashi Server - Windows
    DirectML or WebGPU (Direct3D 12); without a working GPU, use
    --device cpu.
 
+   Or double-click fukidashi-tray.exe to run with a tray icon and no
+   console window. Its log is written to
+     %LOCALAPPDATA%\fukidashi-server\data\logs
+   (the tray menu has Open log folder).
+
    The first start downloads the models (about 555 MB) and checks them.
    After that it listens on port 8790.
 
