@@ -1,0 +1,14 @@
+name: PR check
+on:
+  pull_request:
+    paths-ignore: [README.md, CHANGELOG.md, LICENSE, .gitignore]
+concurrency:
+  group: pr-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  # Full release build + fmt/clippy/tests; uploads build-<os>-<tree> for
+  # build.yml to reuse after the merge.
+  check:
+    uses: ./.github/workflows/ci-build.yml

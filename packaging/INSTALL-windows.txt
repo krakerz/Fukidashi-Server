@@ -1,0 +1,31 @@
+Fukidashi Server - Windows
+==========================
+
+1. Extract the zip anywhere (right-click, Extract All).
+
+2. Run it: open a terminal (PowerShell) in the extracted folder and start
+     .\fukidashi-server.exe
+   Keep the .dll files in the same folder as the exe. The GPU runs through
+   DirectML or WebGPU (Direct3D 12); without a working GPU, use
+   --device cpu.
+
+   The first start downloads the models (about 555 MB) and checks them.
+   After that it listens on port 8790.
+
+3. Reach it from other machines on your network:
+   allow the program or TCP port 8790 through Windows Firewall for Private
+   networks only (accept the prompt on first start, or add an inbound
+   rule). The server refuses clients outside private network ranges unless
+   started with --allow-public. Do not expose it to the internet.
+
+Settings (optional)
+-------------------
+Copy config.example.toml to
+  %APPDATA%\fukidashi-server\config\config.toml
+uncomment what you want to change, or point at a file with --config PATH.
+Command-line flags override the file; see .\fukidashi-server.exe --help.
+
+Models are stored in %APPDATA%\fukidashi-server\data\models and the result
+cache in %LOCALAPPDATA%\fukidashi-server\cache.
+
+Project page: https://github.com/krakerz/Fukidashi-Server

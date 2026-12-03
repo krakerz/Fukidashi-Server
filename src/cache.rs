@@ -1,0 +1,290 @@
+//! On-disk cache of page results.
+//!
+//! Layout: `<cache_dir>/v<ocr_version>/<book key>/<index>.json` plus `pages.json`
+//! (the LANraragi page list) per book, and `img/<sha256>.json` for uploads.
+//! The book key is a hash of the normalised LANraragi URL and the archive id,
+//! so neither is readable on disk and the API key never takes part.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::SystemTime;
+
+use sha2::{Digest, Sha256};
+
+use crate::engine::PageResult;
+
+/// Writes between two size-cap checks.
+const CAP_CHECK_EVERY: usize = 100;
+/// Directory (below the version directory) holding results of uploaded images.
+const IMAGE_DIR: &str = "img";
+
+/// Identifies one book (LANraragi server + archive) in the cache.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BookKey(String);
+
+impl BookKey {
+    /// Hash of `url` (trailing slashes ignored) and `archive_id`.
+    pub fn new(url: &str, archive_id: &str) -> Self {
+        let mut hasher = Sha256::new();
+        hasher.update(url.trim_end_matches('/').as_bytes());
+        hasher.update(b"\n");
+        hasher.update(archive_id.as_bytes());
+        Self(hex::encode(hasher.finalize())[..32].to_owned())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Result cache for one `ocr_version`.
+#[derive(Debug)]
+pub struct Cache {
+    root: PathBuf,
+    max_bytes: u64,
+    writes: AtomicUsize,
+}
+
+impl Cache {
+    /// Results live below `<cache_dir>/v<ocr_version>`.
+    pub fn new(cache_dir: &Path, ocr_version: u32, max_mb: u64) -> Self {
+        Self {
+            root: cache_dir.join(format!("v{ocr_version}")),
+            max_bytes: max_mb.saturating_mul(1 << 20),
+            writes: AtomicUsize::new(0),
+        }
+    }
+
+    pub fn book_dir(&self, key: &BookKey) -> PathBuf {
+        self.root.join(key.as_str())
+    }
+
+    fn page_path(&self, key: &BookKey, index: usize) -> PathBuf {
+        self.book_dir(key).join(format!("{index}.json"))
+    }
+
+    /// A cached page, `None` when absent or unreadable.
+    pub fn get_page(&self, key: &BookKey, index: usize) -> Option<PageResult> {
+        read_result(&self.page_path(key, index))
+    }
+
+    /// Stores a finished page. Failed pages are not cached.
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_page(&self, key: &BookKey, result: &PageResult) -> io::Result<()> {
+        if result.error.is_some() {
+            return Ok(());
+        }
+        write_result(&self.page_path(key, result.index), result)?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Records the current page list. When a list is already stored and its length
+    /// differs, the book's cached pages are dropped first. Returns whether they were.
+    ///
+    /// # Errors
+    /// The list cannot be read back or written.
+    pub fn sync_page_list(&self, key: &BookKey, urls: &[String]) -> io::Result<bool> {
+        let dir = self.book_dir(key);
+        let list_path = dir.join("pages.json");
+        let old_len = fs::read(&list_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Vec<String>>(&b).ok())
+            .map(|l| l.len());
+        let invalidated = old_len.is_some_and(|n| n != urls.len());
+        if invalidated {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        write_atomic(&list_path, &serde_json::to_vec(urls)?)?;
+        Ok(invalidated)
+    }
+
+    /// A cached result of an uploaded image, by the sha256 of its bytes.
+    pub fn get_image(&self, sha256: &str) -> Option<PageResult> {
+        read_result(&self.image_path(sha256))
+    }
+
+    /// Stores the result of an uploaded image.
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_image(&self, sha256: &str, result: &PageResult) -> io::Result<()> {
+        if result.error.is_some() {
+            return Ok(());
+        }
+        write_result(&self.image_path(sha256), result)?;
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    fn image_path(&self, sha256: &str) -> PathBuf {
+        self.root.join(IMAGE_DIR).join(format!("{sha256}.json"))
+    }
+
+    /// True every [`CAP_CHECK_EVERY`] writes: time to run [`Cache::enforce_cap`].
+    pub fn cap_check_due(&self) -> bool {
+        let n = self.writes.load(Ordering::Relaxed);
+        n > 0 && n % CAP_CHECK_EVERY == 0
+    }
+
+    /// Deletes the least recently modified book directories until the cache fits
+    /// the size cap. Returns how many directories were removed.
+    ///
+    /// # Errors
+    /// The cache directory cannot be listed.
+    pub fn enforce_cap(&self) -> io::Result<usize> {
+        let Ok(entries) = fs::read_dir(&self.root) else {
+            return Ok(0);
+        };
+        let mut dirs: Vec<(SystemTime, u64, PathBuf)> = entries
+            .filter_map(Result::ok)
+            .filter(|e| e.path().is_dir())
+            .map(|e| {
+                let modified = e
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                (modified, dir_size(&e.path()), e.path())
+            })
+            .collect();
+        let mut total: u64 = dirs.iter().map(|d| d.1).sum();
+        dirs.sort_by_key(|d| d.0);
+        let mut removed = 0;
+        for (_, size, path) in dirs {
+            if total <= self.max_bytes {
+                break;
+            }
+            if fs::remove_dir_all(&path).is_ok() {
+                total = total.saturating_sub(size);
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .map(|e| match e.metadata() {
+            Ok(m) if m.is_dir() => dir_size(&e.path()),
+            Ok(m) => m.len(),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+fn read_result(path: &Path) -> Option<PageResult> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn write_result(path: &Path, result: &PageResult) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    write_atomic(path, &serde_json::to_vec(result)?)
+}
+
+/// Writes through a temporary file so readers never see a half-written file.
+fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let tmp = path.with_extension("tmp");
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::File;
+    use std::time::Duration;
+
+    use super::*;
+
+    fn page(index: usize) -> PageResult {
+        PageResult {
+            index,
+            w: 10,
+            h: 20,
+            ocr_version: 1,
+            ms: 5,
+            regions: Vec::new(),
+            error: None,
+        }
+    }
+
+    #[test]
+    fn key_ignores_trailing_slash_and_differs_per_archive() {
+        let a = BookKey::new("http://lrr:3000/", "abc");
+        assert_eq!(a, BookKey::new("http://lrr:3000", "abc"));
+        assert_ne!(a, BookKey::new("http://lrr:3000", "abd"));
+        assert_eq!(a.as_str().len(), 32);
+        assert!(!a.as_str().contains("lrr"));
+    }
+
+    #[test]
+    fn page_round_trip_and_errors_not_cached() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1, 100);
+        let key = BookKey::new("http://x", "a");
+        cache.put_page(&key, &page(4)).unwrap();
+        assert_eq!(cache.get_page(&key, 4), Some(page(4)));
+        assert_eq!(cache.get_page(&key, 5), None);
+        cache
+            .put_page(&key, &PageResult::failed(6, "unsupported_image"))
+            .unwrap();
+        assert_eq!(cache.get_page(&key, 6), None);
+    }
+
+    #[test]
+    fn page_list_length_change_drops_the_book() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1, 100);
+        let key = BookKey::new("http://x", "a");
+        let urls: Vec<String> = (0..3).map(|i| format!("u{i}")).collect();
+        assert!(!cache.sync_page_list(&key, &urls).unwrap());
+        cache.put_page(&key, &page(0)).unwrap();
+        assert!(!cache.sync_page_list(&key, &urls).unwrap());
+        assert!(cache.get_page(&key, 0).is_some());
+        assert!(cache.sync_page_list(&key, &urls[..2]).unwrap());
+        assert!(cache.get_page(&key, 0).is_none());
+    }
+
+    #[test]
+    fn cap_evicts_oldest_book_first() {
+        let dir = tempfile::tempdir().unwrap();
+        // Cap 1 MB; two books of ~0.6 MB each.
+        let cache = Cache::new(dir.path(), 1, 1);
+        let (old, new) = (
+            BookKey::new("http://x", "old"),
+            BookKey::new("http://x", "new"),
+        );
+        for key in [&old, &new] {
+            let dir = cache.book_dir(key);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("0.json"), vec![b'x'; 600_000]).unwrap();
+        }
+        let aged = SystemTime::now() - Duration::from_secs(3600);
+        File::open(cache.book_dir(&old))
+            .unwrap()
+            .set_modified(aged)
+            .unwrap();
+        assert_eq!(cache.enforce_cap().unwrap(), 1);
+        assert!(!cache.book_dir(&old).exists());
+        assert!(cache.book_dir(&new).exists());
+        assert_eq!(cache.enforce_cap().unwrap(), 0);
+    }
+
+    #[test]
+    fn upload_cache_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1, 100);
+        cache.put_image("abc", &page(0)).unwrap();
+        assert_eq!(cache.get_image("abc"), Some(page(0)));
+    }
+}
