@@ -323,6 +323,24 @@ mod tests {
         assert!(cache.get_page(&key, 0).is_none());
     }
 
+    /// A directory handle whose times can be set. Windows only opens a directory with
+    /// FILE_FLAG_BACKUP_SEMANTICS, and setting times needs FILE_WRITE_ATTRIBUTES.
+    fn open_dir(dir: &Path) -> File {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x100;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(dir)
+                .unwrap()
+        }
+        #[cfg(not(windows))]
+        File::open(dir).unwrap()
+    }
+
     #[test]
     fn cap_evicts_oldest_book_first() {
         let dir = tempfile::tempdir().unwrap();
@@ -338,10 +356,7 @@ mod tests {
             fs::write(dir.join("0.json"), vec![b'x'; 600_000]).unwrap();
         }
         let aged = SystemTime::now() - Duration::from_secs(3600);
-        File::open(cache.book_dir(&old))
-            .unwrap()
-            .set_modified(aged)
-            .unwrap();
+        open_dir(&cache.book_dir(&old)).set_modified(aged).unwrap();
         assert_eq!(cache.enforce_cap().unwrap(), 1);
         assert!(!cache.book_dir(&old).exists());
         assert!(cache.book_dir(&new).exists());
