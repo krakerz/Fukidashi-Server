@@ -9,6 +9,9 @@ use base64::engine::general_purpose::STANDARD;
 use reqwest::{Client, StatusCode};
 use url::Url;
 
+/// Maximum response body size read from LANraragi (32 MiB).
+const MAX_LRR_BODY: usize = 32 * 1024 * 1024;
+
 /// LANraragi API key. Its `Debug` output never shows the key.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ApiKey(String);
@@ -95,7 +98,7 @@ impl LrrSource {
     fn get(&self, url: &str) -> reqwest::RequestBuilder {
         let request = self.client.get(url);
         // The key only goes to the LANraragi server itself, never to other hosts.
-        match (&self.api_key, url.starts_with(&self.base)) {
+        match (&self.api_key, same_origin(&self.base, url)) {
             (Some(key), true) => request.header("Authorization", key.header()),
             _ => request,
         }
@@ -121,11 +124,9 @@ impl LrrSource {
     /// [`LrrError`] when the list cannot be fetched or parsed.
     pub async fn page_urls(&self, arcid: &str) -> Result<Vec<String>, LrrError> {
         let url = format!("{}/api/archives/{arcid}/files", self.base);
-        let body: serde_json::Value = self
-            .checked(&url)
-            .await?
-            .json()
-            .await
+        let response = self.checked(&url).await?;
+        let bytes = read_body_capped(response, MAX_LRR_BODY).await?;
+        let body: serde_json::Value = serde_json::from_slice(&bytes)
             .map_err(|e| LrrError::Unreachable(format!("bad file list: {e}")))?;
         let pages = body.get("pages").unwrap_or(&body);
         let list = pages
@@ -146,12 +147,42 @@ impl LrrSource {
     /// [`LrrError`] on any failure.
     pub async fn fetch(&self, url: &str) -> Result<Vec<u8>, LrrError> {
         let response = self.checked(url).await?;
-        response
-            .bytes()
-            .await
-            .map(|b| b.to_vec())
-            .map_err(|e| LrrError::Unreachable(e.without_url().to_string()))
+        read_body_capped(response, MAX_LRR_BODY).await
     }
+}
+
+fn same_origin(base: &str, url: &str) -> bool {
+    let (Ok(base), Ok(target)) = (Url::parse(base), Url::parse(url)) else {
+        return false;
+    };
+    base.origin() == target.origin()
+}
+
+async fn read_body_capped(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, LrrError> {
+    if let Some(len) = response.content_length()
+        && len > max_bytes as u64
+    {
+        return Err(LrrError::Unreachable(format!(
+            "response too large ({len} bytes)"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| LrrError::Unreachable(e.without_url().to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(LrrError::Unreachable(format!(
+                "response exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
 }
 
 /// Resolves a page path like `LrrClient.getArchiveFiles`: absolute URLs stay,
@@ -206,5 +237,15 @@ mod tests {
         assert!(!format!("{key:?}").contains("secret"));
         assert_eq!(key.header(), "Bearer c2VjcmV0");
         assert!(ApiKey::new("  ").is_none());
+    }
+
+    #[test]
+    fn same_origin_checks_scheme_host_and_port() {
+        let base = "http://lrr:3000";
+        assert!(same_origin(base, "http://lrr:3000/api/archives/1/files"));
+        assert!(!same_origin(base, "http://lrr:3000.evil.com/api/a"));
+        assert!(!same_origin(base, "https://lrr:3000/api/a"));
+        assert!(!same_origin(base, "http://lrr:3001/api/a"));
+        assert!(!same_origin(base, "not a url"));
     }
 }

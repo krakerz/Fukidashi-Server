@@ -11,6 +11,11 @@ Fukidashi Server - Linux
    there automatically. A Vulkan driver (the system Vulkan loader) must be
    installed for GPU use; without a working GPU, use --device cpu.
 
+   Or ./fukidashi-tray to run with a tray icon (needs a StatusNotifierItem
+   host; see the README). Its log is written to
+     ~/.local/share/fukidashi-server/logs
+   (or $XDG_DATA_HOME/fukidashi-server/logs); the tray menu has Open log folder.
+
    The first start downloads the models (about 555 MB) and checks them.
    After that it listens on port 8790.
 

@@ -2,6 +2,7 @@
 
 use std::io::Cursor;
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,15 +10,19 @@ use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::extract::{Path, State};
 use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::get;
 use axum::{Json, Router};
 use fukidashi_server::api::{AppState, router};
 use fukidashi_server::cache::Cache;
+use fukidashi_server::config::{Config, Overrides};
+use fukidashi_server::engine::inpaint::{Inpainter, Patch};
+use fukidashi_server::engine::mask::Mask;
 use fukidashi_server::engine::{OCR_VERSION, PageRecognizer, PageResult, Region};
 use fukidashi_server::jobs::{Jobs, JobsConfig};
 use fukidashi_server::lrr::http_client;
+use fukidashi_server::settings::Settings;
 use http_body_util::BodyExt;
 use image::{DynamicImage, ImageFormat, RgbImage};
 use serde_json::{Value, json};
@@ -48,6 +53,11 @@ impl PageRecognizer for FakeEngine {
                 text: format!("w{}", img.width()),
                 conf: 1.0,
                 lines: Vec::new(),
+                mask: Some(Mask {
+                    w: 2,
+                    h: 1,
+                    png: "iVBORw0KGgo=".into(),
+                }),
             }],
             error: None,
         })
@@ -59,6 +69,27 @@ impl PageRecognizer for FakeEngine {
 
     fn device(&self) -> &str {
         "cpu"
+    }
+}
+
+/// One patch per region; counts the pages it was asked to clean.
+#[derive(Default)]
+struct FakeInpainter {
+    calls: Mutex<Vec<(u32, u32)>>,
+}
+
+impl Inpainter for FakeInpainter {
+    fn clean(&self, page: &RgbImage, regions: &[Region]) -> anyhow::Result<Vec<Patch>> {
+        self.calls.lock().unwrap().push(page.dimensions());
+        std::thread::sleep(Duration::from_millis(50));
+        Ok(regions
+            .iter()
+            .map(|r| Patch {
+                id: r.id,
+                bbox: r.bbox,
+                png: "UE5H".into(),
+            })
+            .collect())
     }
 }
 
@@ -124,36 +155,59 @@ struct TestApp {
     app: Router,
     engine: Arc<FakeEngine>,
     _jobs: Arc<Jobs>,
+    state: AppState,
+    config_file: PathBuf,
     _dir: tempfile::TempDir,
 }
 
 fn test_app(peer: &str) -> TestApp {
+    test_app_with(peer, None)
+}
+
+fn test_app_with(peer: &str, inpainter: Option<Arc<dyn Inpainter>>) -> TestApp {
     let dir = tempfile::tempdir().unwrap();
     let engine = Arc::new(FakeEngine::default());
     let cache = Arc::new(Cache::new(dir.path(), OCR_VERSION, 100));
-    let jobs = Arc::new(Jobs::new(
+    let jobs = Arc::new(Jobs::with_inpainter(
         Arc::clone(&engine) as Arc<dyn PageRecognizer>,
-        cache,
+        inpainter,
+        Arc::clone(&cache),
         JobsConfig {
             fetch_concurrency: 1,
             ..JobsConfig::default()
         },
         http_client().unwrap(),
     ));
-    let peer: SocketAddr = peer.parse().unwrap();
-    let app = router(
-        AppState {
-            jobs: Arc::clone(&jobs),
-        },
-        false,
-    )
-    .layer(MockConnectInfo(peer));
+    let config_file = dir.path().join("config.toml");
+    let config = Config {
+        cache_dir: dir.path().to_path_buf(),
+        cache_max_mb: 100,
+        ..Config::default()
+    };
+    let settings = Arc::new(Settings::new(
+        &config,
+        Some(config_file.clone()),
+        Overrides::default(),
+        cache,
+    ));
+    let state = AppState {
+        jobs: Arc::clone(&jobs),
+        settings,
+    };
+    let app = app_for(&state, peer);
     TestApp {
         app,
         engine,
         _jobs: jobs,
+        state,
+        config_file,
         _dir: dir,
     }
+}
+
+fn app_for(state: &AppState, peer: &str) -> Router {
+    let peer: SocketAddr = peer.parse().unwrap();
+    router(state.clone()).layer(MockConnectInfo(peer))
 }
 
 async fn send(app: &Router, request: Request<Body>) -> (StatusCode, Value) {
@@ -198,12 +252,84 @@ async fn open_book_then_wait_for_page() {
     assert_eq!(page["index"], 3);
     assert_eq!(page["regions"][0]["text"], "w13");
     assert_eq!(page["regions"][0]["box"], json!([0, 0, 1, 1]));
+    assert_eq!(
+        page["regions"][0]["mask"],
+        json!({"w": 2, "h": 1, "png": "iVBORw0KGgo="})
+    );
     assert!(page["error"].is_null());
 
     let (status, health) = get_json(&t.app, "/v1/health").await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(health["name"], "fukidashi-server");
     assert_eq!(health["device"], "cpu");
+}
+
+#[tokio::test]
+async fn clean_is_404_while_inpaint_is_disabled() {
+    let (lrr, _) = start_lrr().await;
+    let t = test_app("127.0.0.1:5000");
+    let (_, health) = get_json(&t.app, "/v1/health").await;
+    assert_eq!(health["inpaint"], false);
+    let (_, book) = open(&t.app, &lrr, "arc1", 0, Value::Null).await;
+    let job = book["job_id"].as_str().unwrap();
+    let (status, body) = get_json(&t.app, &format!("/v1/books/{job}/pages/0/clean?wait=5")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"], "inpaint_disabled");
+}
+
+#[tokio::test]
+async fn clean_returns_patches_computed_once() {
+    let (lrr, _) = start_lrr().await;
+    let fake = Arc::new(FakeInpainter::default());
+    let t = test_app_with(
+        "127.0.0.1:5000",
+        Some(Arc::clone(&fake) as Arc<dyn Inpainter>),
+    );
+    let (_, health) = get_json(&t.app, "/v1/health").await;
+    assert_eq!(health["inpaint"], true);
+    let (_, book) = open(&t.app, &lrr, "arc1", 2, Value::Null).await;
+    let job = book["job_id"].as_str().unwrap();
+    let uri = format!("/v1/books/{job}/pages/2/clean?wait=10");
+    // Two concurrent requests for the same page share one computation.
+    let ((s1, a), (s2, b)) = tokio::join!(get_json(&t.app, &uri), get_json(&t.app, &uri));
+    assert_eq!((s1, s2), (StatusCode::OK, StatusCode::OK));
+    assert_eq!(a, b);
+    assert_eq!(a["index"], 2);
+    assert_eq!(
+        a["patches"],
+        json!([{ "id": 1, "box": [0, 0, 1, 1], "png": "UE5H" }])
+    );
+    // A later request is served from the disk cache.
+    let (_, c) = get_json(&t.app, &uri).await;
+    assert_eq!(a, c);
+    assert_eq!(fake.calls.lock().unwrap().as_slice(), [(12, 4)]);
+}
+
+#[tokio::test]
+async fn clean_of_an_unread_page_is_pending_like_the_page_itself() {
+    let (lrr, _) = start_lrr().await;
+    let fake = Arc::new(FakeInpainter::default());
+    let t = test_app_with("127.0.0.1:5000", Some(fake as Arc<dyn Inpainter>));
+    let (_, book) = open(&t.app, &lrr, "arc1", 0, Value::Null).await;
+    let job = book["job_id"].as_str().unwrap();
+    let (status, body) = get_json(&t.app, &format!("/v1/books/{job}/pages/9/clean")).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(body["status"], "pending");
+    assert!(body["position"].is_u64());
+    let (status, _) = get_json(&t.app, &format!("/v1/books/{job}/pages/99/clean")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = get_json(&t.app, "/v1/books/nojob/pages/0/clean").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn clean_is_refused_outside_the_lan() {
+    let t = test_app_with(
+        "8.8.8.8:5000",
+        Some(Arc::new(FakeInpainter::default()) as Arc<dyn Inpainter>),
+    );
+    let (status, _) = get_json(&t.app, "/v1/books/x/pages/0/clean").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
@@ -356,4 +482,217 @@ async fn api_key_is_forwarded_as_bearer_only_when_set() {
         auth.iter().all(|a| a.as_deref() == Some("Bearer c2VjcmV0")),
         "{auth:?}"
     );
+}
+
+/// Sends `body` as JSON; `headers` replace or add to the defaults.
+async fn send_json(
+    app: &Router,
+    method: Method,
+    uri: &str,
+    body: Value,
+    headers: &[(&str, &str)],
+) -> (StatusCode, Value) {
+    let mut request = Request::builder().method(method).uri(uri);
+    if !headers
+        .iter()
+        .any(|(k, _)| k.eq_ignore_ascii_case("content-type"))
+    {
+        request = request.header(CONTENT_TYPE, "application/json");
+    }
+    for (k, v) in headers {
+        if !v.is_empty() {
+            request = request.header(*k, *v);
+        }
+    }
+    send(app, request.body(Body::from(body.to_string())).unwrap()).await
+}
+
+async fn put_settings(app: &Router, body: Value) -> (StatusCode, Value) {
+    send_json(app, Method::PUT, "/v1/settings", body, &[]).await
+}
+
+#[tokio::test]
+async fn settings_are_loopback_only() {
+    let t = test_app("127.0.0.1:5000");
+    let (status, view) = get_json(&t.app, "/v1/settings").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(view["fields"]["cache_max_mb"]["value"], 100);
+
+    let lan = app_for(&t.state, "192.168.1.20:5000");
+    for uri in ["/v1/settings", "/settings"] {
+        let (status, body) = get_json(&lan, uri).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{uri}");
+        assert_eq!(body["error"], "not_local");
+    }
+
+    let page = t
+        .app
+        .clone()
+        .oneshot(Request::get("/settings").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(page.status(), StatusCode::OK);
+    assert!(page.headers().contains_key("content-security-policy"));
+}
+
+#[tokio::test]
+async fn settings_write_needs_json_and_same_origin() {
+    let t = test_app("127.0.0.1:5000");
+    let body = json!({ "cache_max_mb": 60 });
+    let (status, _) = send_json(
+        &t.app,
+        Method::PUT,
+        "/v1/settings",
+        body.clone(),
+        &[("content-type", "text/plain")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, _) = send_json(
+        &t.app,
+        Method::PUT,
+        "/v1/settings",
+        body.clone(),
+        &[("host", "evil.example:8790")],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_json(
+        &t.app,
+        Method::PUT,
+        "/v1/settings",
+        body.clone(),
+        &[
+            ("host", "127.0.0.1:8790"),
+            ("origin", "http://evil.example"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = send_json(
+        &t.app,
+        Method::PUT,
+        "/v1/settings",
+        body,
+        &[
+            ("host", "127.0.0.1:8790"),
+            ("origin", "http://127.0.0.1:8790"),
+        ],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn settings_put_persists_and_applies_live() {
+    let (lrr, _) = start_lrr().await;
+    let t = test_app("127.0.0.1:5000");
+    std::fs::write(&t.config_file, "# keep me\nthreads = 2\n").unwrap();
+    let (status, view) = put_settings(
+        &t.app,
+        json!({ "cache_max_mb": 50, "allowed_lrr_servers": [lrr], "listen": "127.0.0.1:9999" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{view}");
+    let text = std::fs::read_to_string(&t.config_file).unwrap();
+    assert!(
+        text.contains("# keep me") && text.contains("threads = 2"),
+        "{text}"
+    );
+    let config = Config::load(Some(&t.config_file), Overrides::default()).unwrap();
+    assert_eq!(config.cache_max_mb, 50);
+    assert_eq!(config.listen.port(), 9999);
+    assert_eq!(view["fields"]["cache_max_mb"]["value"], 50);
+    assert_eq!(view["fields"]["listen"]["value"], "0.0.0.0:8790");
+    assert_eq!(view["fields"]["listen"]["saved"], "127.0.0.1:9999");
+    assert_eq!(view["fields"]["listen"]["restart_pending"], true);
+
+    let (status, body) = put_settings(&t.app, json!({ "cache_max_mb": 0 })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["error"], "bad_request");
+    let (status, _) = put_settings(&t.app, json!({ "bogus": 1 })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn allowed_lrr_servers_are_enforced() {
+    let (first, _) = start_lrr().await;
+    let (second, _) = start_lrr().await;
+    let t = test_app("127.0.0.1:5000");
+    let (status, _) = put_settings(&t.app, json!({ "allowed_lrr_servers": [first] })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = open(&t.app, &second, "arc1", 0, Value::Null).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "lrr_not_allowed");
+    let (status, _) = open(&t.app, &first, "arc1", 0, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = put_settings(&t.app, json!({ "allowed_lrr_servers": [] })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = open(&t.app, &second, "arc1", 0, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn allow_public_applies_live() {
+    let t = test_app("127.0.0.1:5000");
+    let public = app_for(&t.state, "8.8.8.8:5000");
+    let (status, _) = get_json(&public, "/v1/health").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _) = put_settings(&t.app, json!({ "allow_public": true })).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = get_json(&public, "/v1/health").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _) = get_json(&public, "/v1/settings").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn pause_holds_new_pages() {
+    let (lrr, _) = start_lrr().await;
+    let t = test_app("127.0.0.1:5000");
+    let pause = |paused: bool| {
+        send_json(
+            &t.app,
+            Method::POST,
+            "/v1/settings/pause",
+            json!({ "paused": paused }),
+            &[],
+        )
+    };
+    let (status, body) = pause(true).await;
+    assert_eq!((status, &body["paused"]), (StatusCode::OK, &json!(true)));
+    let (_, health) = get_json(&t.app, "/v1/health").await;
+    assert_eq!(health["paused"], true);
+
+    let (_, book) = open(&t.app, &lrr, "arc1", 0, Value::Null).await;
+    let job = book["job_id"].as_str().unwrap();
+    let (status, _) = get_json(&t.app, &format!("/v1/books/{job}/pages/0?wait=0.5")).await;
+    assert_eq!(status, StatusCode::ACCEPTED);
+    let (status, body) = send(&t.app, multipart(&png(42))).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body["error"], "paused");
+
+    pause(false).await;
+    let (status, _) = get_json(&t.app, &format!("/v1/books/{job}/pages/0?wait=5")).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn clear_cache_frees_space() {
+    let (lrr, _) = start_lrr().await;
+    let t = test_app("127.0.0.1:5000");
+    let (_, book) = open(&t.app, &lrr, "arc1", 0, Value::Null).await;
+    let job = book["job_id"].as_str().unwrap();
+    let (status, _) = get_json(&t.app, &format!("/v1/books/{job}/pages/0?wait=10")).await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = send_json(
+        &t.app,
+        Method::POST,
+        "/v1/settings/clear-cache",
+        json!({}),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body["freed_bytes"].as_u64().unwrap() > 0, "{body}");
 }

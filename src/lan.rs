@@ -1,6 +1,7 @@
 //! LAN-only guard: refuses peers outside private address ranges.
 
 use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 
 use axum::extract::rejection::ExtensionRejection;
 use axum::extract::{ConnectInfo, Request, State};
@@ -8,6 +9,7 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 use crate::api::ApiError;
+use crate::settings::Settings;
 
 /// Loopback, RFC 1918, link-local, CGNAT (100.64.0.0/10) and IPv6 ULA / link-local.
 pub fn is_lan(ip: IpAddr) -> bool {
@@ -26,14 +28,14 @@ pub fn is_lan(ip: IpAddr) -> bool {
     }
 }
 
-/// Middleware: 403 for peers that are not on the LAN unless `allow_public`.
+/// Middleware: 403 for peers that are not on the LAN unless `allow_public` is set (live).
 pub async fn guard(
-    State(allow_public): State<bool>,
+    State(settings): State<Arc<Settings>>,
     peer: Result<ConnectInfo<SocketAddr>, ExtensionRejection>,
     request: Request,
     next: Next,
 ) -> Response {
-    let allowed = allow_public || peer.is_ok_and(|ConnectInfo(addr)| is_lan(addr.ip()));
+    let allowed = settings.allow_public() || peer.is_ok_and(|ConnectInfo(addr)| is_lan(addr.ip()));
     if allowed {
         next.run(request).await
     } else {

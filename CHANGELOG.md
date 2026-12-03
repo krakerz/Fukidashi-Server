@@ -10,8 +10,19 @@
 - Disk cache of results keyed by LANraragi URL, archive and OCR version, with a size cap.
 - Models are downloaded on first run and verified by sha256.
 - LAN-only guard (private ranges, loopback, link-local, CGNAT, IPv6 ULA); `--allow-public` to lift it.
+- Settings page at /settings (this computer only): listen address, device, models folder, cache cap and usage with a Clear cache button, LAN guard, allowed LANraragi servers; saved to config.toml.
+- allowed_lrr_servers config key limits which LANraragi servers books can come from.
+- Pause/resume OCR without stopping the server.
+- System tray (fukidashi-server tray): status, Open settings, Pause/Resume, Start with system, Quit.
+- App and tray icon.
+- `fukidashi-tray` program (same as `fukidashi-server tray`) that opens no console window on Windows; Start with system uses it.
+- Tray mode writes a daily-rotated log file (last 7 kept, panics included); tray menu Open log folder; the settings page shows the log path.
+- Release downloads: Linux tar.gz (WebGPU) and Windows zip (DirectML), each with an example config and install notes.
+- Each region carries an optional `mask`: a small PNG of its text pixels, cut from the detector's text map; region boxes grow to take in glyph strokes the detector clipped.
+- Opt-in inpainting (`inpaint`, `--inpaint`, settings page; GPU only): `GET /v1/books/{job_id}/pages/{index}/clean` returns text-erased patches for every region except flat light bubbles (dark, grey and textured backgrounds are inpainted), and `health` reports `inpaint`.
 - `examples/bench` benchmark and `bench/score.py` accuracy scoring.
 
 ### Fixed
 - Text blocks lying 80% or more inside a larger block are dropped before recognition, so one bubble no longer comes back as two overlapping regions with repeated text.
 - The newest page request wins: when the reader jumps (page slider scrub), only its latest request or book focus is read first; earlier still-queued requests fall back to ordinary read-ahead around the new page, and a waiting request whose client disconnected loses its priority. `GET …/pages/{i}?prefetch=1` marks a speculative request (next-page prefetch) that never demotes the page the reader is on.
+- Text boxes now grow further at the end of their text (below a vertical column, right of a horizontal line: up to 24 seg px, was 12) to take in a trailing ♥, … or ！, so it is masked and inpainted with the text. OCR_VERSION is 5: cached results are redone.

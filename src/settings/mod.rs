@@ -1,0 +1,375 @@
+//! Settings page: live settings, `config.toml` writes, loopback-only routes.
+
+mod guard;
+mod routes;
+mod store;
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
+use serde::Serialize;
+use tokio::sync::Mutex;
+use tokio::task::spawn_blocking;
+use tracing::{info, warn};
+
+use crate::api::ApiError;
+use crate::cache::Cache;
+use crate::config::{Config, FileConfig, Overrides};
+use crate::jobs::Jobs;
+use crate::logging;
+
+pub use routes::routes;
+use store::SettingsUpdate;
+
+const LIVE: &str = "live";
+const RESTART: &str = "restart";
+
+/// Settings that can change while the server runs, plus the `config.toml` they persist to.
+#[derive(Debug)]
+pub struct Settings {
+    /// `config.toml` to write.
+    file: Option<PathBuf>,
+    /// Command-line flags; they win over the file and are shown as such.
+    overrides: Overrides,
+    /// Config at start: restart-needed comparison, source of the restart fields.
+    started: Config,
+    /// Actual bound socket address (updated once the listener binds).
+    bound_addr: RwLock<SocketAddr>,
+    cache: Arc<Cache>,
+    allow_public: AtomicBool,
+    /// Normalised base URLs; empty = any server.
+    allowed_lrr: RwLock<Vec<String>>,
+    /// Serialises `config.toml` writes together with in-memory live updates.
+    apply_lock: Mutex<()>,
+}
+
+impl Settings {
+    /// Creates live settings from the startup [`Config`], optional config path, and CLI [`Overrides`].
+    pub fn new(
+        config: &Config,
+        file: Option<PathBuf>,
+        overrides: Overrides,
+        cache: Arc<Cache>,
+    ) -> Self {
+        Self {
+            file,
+            overrides,
+            started: config.clone(),
+            bound_addr: RwLock::new(config.listen),
+            cache,
+            allow_public: AtomicBool::new(config.allow_public),
+            allowed_lrr: RwLock::new(config.allowed_lrr_servers.clone()),
+            apply_lock: Mutex::new(()),
+        }
+    }
+
+    /// Updates the bound socket address after the listener binds (e.g. when port `0` is used).
+    pub fn set_bound_addr(&self, addr: SocketAddr) {
+        *self.bound_addr.write().expect("lock poisoned") = addr;
+    }
+
+    /// Bound IP when it is neither unspecified nor loopback.
+    fn bound_ip(&self) -> Option<IpAddr> {
+        let ip = self
+            .bound_addr
+            .read()
+            .expect("lock poisoned")
+            .ip()
+            .to_canonical();
+        (!ip.is_unspecified() && !ip.is_loopback()).then_some(ip)
+    }
+
+    /// Whether peers outside the LAN ranges are accepted.
+    pub fn allow_public(&self) -> bool {
+        self.allow_public.load(Ordering::Relaxed)
+    }
+
+    /// `base` is normalised; an empty list allows every server.
+    pub fn lrr_allowed(&self, base: &str) -> bool {
+        let list = self.allowed_lrr.read().expect("lock poisoned");
+        list.is_empty() || list.iter().any(|b| b == base)
+    }
+
+    /// Loopback, or the address the server is bound to (same host).
+    pub fn is_local(&self, ip: IpAddr) -> bool {
+        let ip = ip.to_canonical();
+        ip.is_loopback() || Some(ip) == self.bound_ip()
+    }
+
+    /// URL of the settings page as seen from this computer.
+    pub fn page_url(&self) -> String {
+        let bound = *self.bound_addr.read().expect("lock poisoned");
+        let port = bound.port();
+        let ip = match self.bound_ip() {
+            Some(ip) => ip,
+            None if bound.is_ipv6() => IpAddr::V6(Ipv6Addr::LOCALHOST),
+            None => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        };
+        let addr = SocketAddr::new(ip, port);
+        format!("http://{addr}/settings")
+    }
+
+    /// The file as saved now (hand edits included) and the error when it cannot be read.
+    fn read_saved(&self) -> (Option<FileConfig>, Option<String>) {
+        let Some(path) = &self.file else {
+            return (None, None);
+        };
+        match FileConfig::read(path) {
+            Ok(file) => (file, None),
+            Err(e) => (None, Some(format!("{e:#}"))),
+        }
+    }
+
+    fn view(
+        &self,
+        jobs: &Jobs,
+        saved: Option<&FileConfig>,
+        file_error: Option<String>,
+        cache_bytes: u64,
+    ) -> SettingsView {
+        let default = Config::default();
+        let started = &self.started;
+        let o = &self.overrides;
+        let pending = |flag: Option<&str>, differs: bool| flag.is_none() && differs;
+
+        let listen_flag = o.listen.map(|_| "--listen");
+        let saved_listen = saved.and_then(|f| f.listen);
+        let device_flag = o.device.map(|_| "--device");
+        let saved_device = saved.and_then(|f| f.device);
+        let models_flag = o.models_dir.as_ref().map(|_| "--models-dir");
+        let saved_models = saved.and_then(|f| f.models_dir.clone());
+        let cache_flag = o.cache_max_mb.map(|_| "--cache-max-mb");
+        let public_flag = o.allow_public.then_some("--allow-public");
+        let inpaint_flag = o.inpaint.then_some("--inpaint");
+        let saved_inpaint = saved.and_then(|f| f.inpaint);
+        let allowed = self.allowed_lrr.read().expect("lock poisoned").clone();
+
+        let fields = SettingsFields {
+            listen: FieldView {
+                value: started.listen.to_string(),
+                saved: saved_listen.map(|v| v.to_string()),
+                default: default.listen.to_string(),
+                flag: listen_flag,
+                apply: RESTART,
+                restart_pending: pending(
+                    listen_flag,
+                    saved_listen.unwrap_or(default.listen) != started.listen,
+                ),
+            },
+            device: FieldView {
+                value: started.device.as_str(),
+                saved: saved_device.map(|v| v.as_str()),
+                default: default.device.as_str(),
+                flag: device_flag,
+                apply: RESTART,
+                restart_pending: pending(
+                    device_flag,
+                    saved_device.unwrap_or(default.device) != started.device,
+                ),
+            },
+            models_dir: FieldView {
+                value: started.models_dir.to_string_lossy().into_owned(),
+                saved: saved_models
+                    .as_ref()
+                    .map(|v| v.to_string_lossy().into_owned()),
+                default: default.models_dir.to_string_lossy().into_owned(),
+                flag: models_flag,
+                apply: RESTART,
+                restart_pending: pending(
+                    models_flag,
+                    saved_models.as_ref().unwrap_or(&default.models_dir) != &started.models_dir,
+                ),
+            },
+            inpaint: FieldView {
+                value: started.inpaint,
+                saved: saved_inpaint,
+                default: default.inpaint,
+                flag: inpaint_flag,
+                apply: RESTART,
+                restart_pending: pending(
+                    inpaint_flag,
+                    saved_inpaint.unwrap_or(default.inpaint) != started.inpaint,
+                ),
+            },
+            cache_max_mb: FieldView {
+                value: self.cache.max_mb(),
+                saved: saved.and_then(|f| f.cache_max_mb),
+                default: default.cache_max_mb,
+                flag: cache_flag,
+                apply: LIVE,
+                restart_pending: false,
+            },
+            allow_public: FieldView {
+                value: self.allow_public(),
+                saved: saved.and_then(|f| f.allow_public),
+                default: default.allow_public,
+                flag: public_flag,
+                apply: LIVE,
+                restart_pending: false,
+            },
+            allowed_lrr_servers: FieldView {
+                value: allowed,
+                saved: saved.and_then(|f| f.allowed_lrr_servers.clone()),
+                default: default.allowed_lrr_servers,
+                flag: None,
+                apply: LIVE,
+                restart_pending: false,
+            },
+        };
+
+        SettingsView {
+            config_file: self.file.as_ref().map(|p| p.display().to_string()),
+            log_file: logging::log_pattern(),
+            file_error,
+            fields,
+            status: SettingsStatus {
+                version: env!("CARGO_PKG_VERSION"),
+                device: jobs.device().to_owned(),
+                queue: jobs.queue(),
+                pages_read: jobs.pages_read(),
+                paused: jobs.is_paused(),
+                cache_bytes,
+                cache_max_mb: self.cache.max_mb(),
+            },
+        }
+    }
+
+    /// Validates `update`, merges it into `config.toml` and applies the live fields.
+    async fn apply(self: Arc<Self>, mut update: SettingsUpdate) -> Result<(), ApiError> {
+        update
+            .validate()
+            .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        let Some(file) = self.file.clone() else {
+            return Err(ApiError::ConfigFile(
+                "no config file location; start with --config".into(),
+            ));
+        };
+
+        let mut changed = Vec::new();
+        let mut lowered_cache_cap = false;
+        {
+            // Keep disk write and in-memory updates in one transaction so concurrent PUTs cannot reorder them.
+            let _guard = self.apply_lock.lock().await;
+            let written = update.clone();
+            spawn_blocking(move || store::write_file(&file, &written))
+                .await
+                .map_err(|_| ApiError::Internal)??;
+
+            if let Some(mb) = update.cache_max_mb {
+                changed.push("cache_max_mb");
+                if self.overrides.cache_max_mb.is_none() {
+                    let prev = self.cache.max_mb();
+                    self.cache.set_max_mb(mb);
+                    if mb < prev {
+                        lowered_cache_cap = true;
+                    }
+                }
+            }
+            if let Some(public) = update.allow_public {
+                changed.push("allow_public");
+                if !self.overrides.allow_public {
+                    self.allow_public.store(public, Ordering::Relaxed);
+                }
+            }
+            if let Some(list) = update.allowed_lrr_servers {
+                changed.push("allowed_lrr_servers");
+                *self.allowed_lrr.write().expect("lock poisoned") = list;
+            }
+            for (set, key) in [
+                (update.listen.is_some(), "listen"),
+                (update.device.is_some(), "device"),
+                (update.models_dir.is_some(), "models_dir"),
+                (update.inpaint.is_some(), "inpaint"),
+            ] {
+                if set {
+                    changed.push(key);
+                }
+            }
+        }
+
+        if lowered_cache_cap {
+            let cache = Arc::clone(&self.cache);
+            match spawn_blocking(move || cache.enforce_cap()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => warn!(error = %e, "cannot enforce the new cache cap"),
+                Err(e) => warn!(error = %e, "cache cap task failed"),
+            }
+        }
+        info!(keys = ?changed, "settings saved");
+        Ok(())
+    }
+}
+
+#[derive(Debug, Serialize)]
+struct SettingsView {
+    config_file: Option<String>,
+    /// Log file name pattern; `None` when file logging is off.
+    log_file: Option<String>,
+    file_error: Option<String>,
+    fields: SettingsFields,
+    status: SettingsStatus,
+}
+
+#[derive(Debug, Serialize)]
+struct SettingsFields {
+    listen: FieldView<String>,
+    device: FieldView<&'static str>,
+    models_dir: FieldView<String>,
+    inpaint: FieldView<bool>,
+    cache_max_mb: FieldView<u64>,
+    allow_public: FieldView<bool>,
+    allowed_lrr_servers: FieldView<Vec<String>>,
+}
+
+#[derive(Debug, Serialize)]
+struct FieldView<T> {
+    value: T,
+    saved: Option<T>,
+    default: T,
+    flag: Option<&'static str>,
+    apply: &'static str,
+    restart_pending: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct SettingsStatus {
+    version: &'static str,
+    device: String,
+    queue: usize,
+    pages_read: u64,
+    paused: bool,
+    cache_bytes: u64,
+    cache_max_mb: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path(), 1, 1));
+        Settings::new(&Config::default(), None, Overrides::default(), cache)
+    }
+
+    #[test]
+    fn mapped_loopback_is_local() {
+        let ip: IpAddr = "::ffff:127.0.0.1".parse().unwrap();
+        assert!(settings().is_local(ip));
+        assert!(!settings().is_local(IpAddr::from([8, 8, 8, 8])));
+    }
+
+    #[test]
+    fn set_bound_addr_updates_page_url_and_is_local() {
+        let s = settings();
+        s.set_bound_addr("0.0.0.0:54321".parse().unwrap());
+        assert_eq!(s.page_url(), "http://127.0.0.1:54321/settings");
+
+        let bound: SocketAddr = "192.168.1.42:40000".parse().unwrap();
+        s.set_bound_addr(bound);
+        assert_eq!(s.page_url(), "http://192.168.1.42:40000/settings");
+        assert!(s.is_local(bound.ip()));
+    }
+}

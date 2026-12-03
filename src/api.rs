@@ -8,15 +8,17 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
-use serde::Deserialize;
-use serde_json::json;
+use serde::{Deserialize, Serialize};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::{Level, info_span};
 
-use crate::jobs::{ImageError, Jobs, JobsError, PageIntent, PageWait};
+use crate::engine::PageResult;
+use crate::engine::inpaint::Patch;
+use crate::jobs::{CleanError, CleanWait, ImageError, Jobs, JobsError, PageIntent, PageWait};
 use crate::lan;
 use crate::lrr::{ApiKey, LrrError, normalize_base};
+use crate::settings::{self, Settings};
 
 /// Largest accepted request body (uploads).
 const MAX_BODY: usize = 25 * 1024 * 1024;
@@ -27,6 +29,7 @@ const MAX_WAIT: f64 = 30.0;
 #[derive(Clone)]
 pub struct AppState {
     pub jobs: Arc<Jobs>,
+    pub settings: Arc<Settings>,
 }
 
 /// An error answered as JSON with an HTTP status.
@@ -44,12 +47,20 @@ pub enum ApiError {
     LrrUnauthorized,
     #[error("unsupported image")]
     UnsupportedImage,
-    #[error("server busy")]
-    Busy,
     #[error("internal error")]
     Internal,
     #[error("peer is outside the local network")]
     Forbidden,
+    #[error("this LANraragi server is not in the allowed list")]
+    LrrNotAllowed,
+    #[error("OCR is paused on the server")]
+    Paused,
+    #[error("settings are only available on this computer")]
+    NotLocal,
+    #[error("{0}")]
+    ConfigFile(String),
+    #[error("inpainting is not enabled on this server")]
+    InpaintDisabled,
 }
 
 impl ApiError {
@@ -61,17 +72,30 @@ impl ApiError {
             Self::LrrUnreachable(_) => (StatusCode::BAD_GATEWAY, "lrr_unreachable"),
             Self::LrrUnauthorized => (StatusCode::UNAUTHORIZED, "lrr_unauthorized"),
             Self::UnsupportedImage => (StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_image"),
-            Self::Busy => (StatusCode::SERVICE_UNAVAILABLE, "busy"),
             Self::Internal => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
             Self::Forbidden => (StatusCode::FORBIDDEN, "forbidden"),
+            Self::LrrNotAllowed => (StatusCode::FORBIDDEN, "lrr_not_allowed"),
+            Self::Paused => (StatusCode::SERVICE_UNAVAILABLE, "paused"),
+            Self::NotLocal => (StatusCode::FORBIDDEN, "not_local"),
+            Self::ConfigFile(_) => (StatusCode::INTERNAL_SERVER_ERROR, "config_file"),
+            Self::InpaintDisabled => (StatusCode::NOT_FOUND, "inpaint_disabled"),
         }
     }
+}
+
+#[derive(Serialize)]
+struct ErrorBody {
+    error: &'static str,
+    message: String,
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.parts();
-        let body = json!({ "error": code, "message": self.to_string() });
+        let body = ErrorBody {
+            error: code,
+            message: self.to_string(),
+        };
         (status, Json(body)).into_response()
     }
 }
@@ -104,35 +128,66 @@ impl From<ImageError> for ApiError {
     }
 }
 
-/// Builds the router. `allow_public` switches the LAN guard off.
-pub fn router(state: AppState, allow_public: bool) -> Router {
+impl From<CleanError> for ApiError {
+    fn from(e: CleanError) -> Self {
+        match e {
+            CleanError::Disabled => Self::InpaintDisabled,
+            CleanError::Jobs(e) => e.into(),
+            CleanError::Download(e) => e.into(),
+            CleanError::Unsupported => Self::UnsupportedImage,
+            CleanError::Inference => Self::Internal,
+        }
+    }
+}
+
+/// Builds the router; the LAN guard follows the live `allow_public` setting.
+pub fn router(state: AppState) -> Router {
     let trace = TraceLayer::new_for_http()
         // Method and path only: query strings are never logged.
         .make_span_with(|req: &axum::http::Request<_>| {
             info_span!("http", method = %req.method(), path = %req.uri().path())
         })
         .on_response(DefaultOnResponse::new().level(Level::INFO));
-    Router::new()
+    let ocr_routes = Router::new()
         .route("/v1/health", get(health))
         .route("/v1/books", post(open_book))
         .route("/v1/books/{job_id}/pages/{index}", get(get_page))
+        .route("/v1/books/{job_id}/pages/{index}/clean", get(get_clean))
         .route("/v1/books/{job_id}/pages", get(pages_since))
         .route("/v1/ocr/image", post(ocr_image))
+        .route_layer(middleware::from_fn_with_state(
+            Arc::clone(&state.settings),
+            lan::guard,
+        ));
+    ocr_routes
+        .merge(settings::routes(Arc::clone(&state.settings)))
         .layer(DefaultBodyLimit::max(MAX_BODY))
         .layer(RequestBodyLimitLayer::new(MAX_BODY))
         .layer(trace)
-        .layer(middleware::from_fn_with_state(allow_public, lan::guard))
         .with_state(state)
 }
 
-async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
-    Json(json!({
-        "name": "fukidashi-server",
-        "version": env!("CARGO_PKG_VERSION"),
-        "ocr_version": state.jobs.ocr_version(),
-        "device": state.jobs.device(),
-        "queue": state.jobs.queue(),
-    }))
+#[derive(Serialize)]
+struct HealthResponse {
+    name: &'static str,
+    version: &'static str,
+    ocr_version: u32,
+    device: String,
+    queue: usize,
+    paused: bool,
+    inpaint: bool,
+}
+
+async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
+    Json(HealthResponse {
+        name: "fukidashi-server",
+        version: env!("CARGO_PKG_VERSION"),
+        ocr_version: state.jobs.ocr_version(),
+        device: state.jobs.device().to_owned(),
+        queue: state.jobs.queue(),
+        paused: state.jobs.is_paused(),
+        inpaint: state.jobs.inpaint_enabled(),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -145,12 +200,23 @@ struct OpenBook {
     api_key: Option<String>,
 }
 
+#[derive(Serialize)]
+struct OpenBookResponse {
+    job_id: String,
+    pages: usize,
+    ocr_version: u32,
+    done: usize,
+}
+
 async fn open_book(
     State(state): State<AppState>,
     Json(body): Json<OpenBook>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<OpenBookResponse>, ApiError> {
     let base =
         normalize_base(&body.lrr_url).map_err(|e| ApiError::BadRequest(format!("lrr_url: {e}")))?;
+    if !state.settings.lrr_allowed(&base) {
+        return Err(ApiError::LrrNotAllowed);
+    }
     let id = body.archive_id.trim();
     if id.is_empty()
         || !id
@@ -161,12 +227,12 @@ async fn open_book(
     }
     let key = body.api_key.as_deref().and_then(ApiKey::new);
     let info = state.jobs.open_book(&base, id, body.page, key).await?;
-    Ok(Json(json!({
-        "job_id": info.job_id,
-        "pages": info.pages,
-        "ocr_version": state.jobs.ocr_version(),
-        "done": info.done,
-    })))
+    Ok(Json(OpenBookResponse {
+        job_id: info.job_id,
+        pages: info.pages,
+        ocr_version: state.jobs.ocr_version(),
+        done: info.done,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -192,6 +258,12 @@ impl WaitQuery {
     }
 }
 
+#[derive(Serialize)]
+struct PendingPageResponse {
+    status: &'static str,
+    position: usize,
+}
+
 async fn get_page(
     State(state): State<AppState>,
     Path((job_id, index)): Path<(String, usize)>,
@@ -202,33 +274,77 @@ async fn get_page(
         PageWait::Ready(result) => Json(result).into_response(),
         PageWait::Pending { position } => (
             StatusCode::ACCEPTED,
-            Json(json!({ "status": "pending", "position": position })),
+            Json(PendingPageResponse {
+                status: "pending",
+                position,
+            }),
         )
             .into_response(),
     })
+}
+
+#[derive(Serialize)]
+struct CleanResponse {
+    index: usize,
+    patches: Vec<Patch>,
+}
+
+async fn get_clean(
+    State(state): State<AppState>,
+    Path((job_id, index)): Path<(String, usize)>,
+    Query(q): Query<WaitQuery>,
+) -> Result<Response, ApiError> {
+    Ok(
+        match state
+            .jobs
+            .clean(&job_id, index, q.wait(), q.intent())
+            .await?
+        {
+            CleanWait::Ready(patches) => Json(CleanResponse { index, patches }).into_response(),
+            CleanWait::Pending { position } => (
+                StatusCode::ACCEPTED,
+                Json(PendingPageResponse {
+                    status: "pending",
+                    position,
+                }),
+            )
+                .into_response(),
+        },
+    )
+}
+
+#[derive(Serialize)]
+struct PagesSinceResponse {
+    seq: u64,
+    done: usize,
+    total: usize,
+    pages: Vec<Arc<PageResult>>,
 }
 
 async fn pages_since(
     State(state): State<AppState>,
     Path(job_id): Path<String>,
     Query(q): Query<WaitQuery>,
-) -> Result<Json<serde_json::Value>, ApiError> {
+) -> Result<Json<PagesSinceResponse>, ApiError> {
     let batch = state
         .jobs
         .pages_since(&job_id, q.since.unwrap_or(0), q.wait())
         .await?;
-    Ok(Json(json!({
-        "seq": batch.seq,
-        "done": batch.done,
-        "total": batch.total,
-        "pages": batch.pages,
-    })))
+    Ok(Json(PagesSinceResponse {
+        seq: batch.seq,
+        done: batch.done,
+        total: batch.total,
+        pages: batch.pages,
+    }))
 }
 
 async fn ocr_image(
     State(state): State<AppState>,
     mut form: Multipart,
 ) -> Result<Response, ApiError> {
+    if state.jobs.is_paused() {
+        return Err(ApiError::Paused);
+    }
     let bad = |e: axum::extract::multipart::MultipartError| ApiError::BadRequest(e.to_string());
     while let Some(field) = form.next_field().await.map_err(bad)? {
         if field.name() == Some("image") {

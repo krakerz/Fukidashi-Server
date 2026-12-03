@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::path::Path;
+use std::sync::Mutex;
 
 use anyhow::{Result, anyhow, bail};
 use ort::environment::Environment;
@@ -21,6 +22,11 @@ pub enum Provider {
 }
 
 impl Provider {
+    /// Whether the provider runs on a GPU.
+    pub fn is_gpu(self) -> bool {
+        !matches!(self, Self::Cpu)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::WebGpu => "webgpu",
@@ -58,15 +64,22 @@ fn candidates(device: Device) -> Vec<Provider> {
     }
 }
 
-/// Creates the shared ONNX Runtime environment.
+/// Returns the process-wide ONNX Runtime environment, creating it on first use
+/// (ORT allows only one per process).
 ///
 /// # Errors
 /// ONNX Runtime fails to initialise.
 pub fn environment() -> Result<Environment> {
-    ort::environment::init()
+    static ENV: Mutex<Option<Environment>> = Mutex::new(None);
+    let mut slot = ENV.lock().expect("environment lock poisoned");
+    if let Some(env) = slot.as_ref() {
+        return Ok(env.clone());
+    }
+    let env = ort::environment::init()
         .with_name("fukidashi-server")
         .build()
-        .map_err(|e| anyhow!("{e}"))
+        .map_err(|e| anyhow!("{e}"))?;
+    Ok(slot.insert(env).clone())
 }
 
 /// Opens `model` on exactly `provider`; a provider that cannot register is an error,

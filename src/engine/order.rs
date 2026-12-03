@@ -57,6 +57,7 @@ mod tests {
                 .map(|&bbox| Cand { bbox, conf: 0.9 })
                 .collect(),
             lines: Vec::new(),
+            seg: None,
         }
     }
 
