@@ -69,6 +69,9 @@ pub struct Options {
     /// Erase text over textured backgrounds (needs a GPU; downloads the LaMa model).
     #[arg(long, global = true)]
     inpaint: bool,
+    /// Extra dilation around detected text masks when inpainting (0-16 px, default 5).
+    #[arg(long, global = true)]
+    inpaint_dilate: Option<usize>,
     /// Never download models; fail when they are missing.
     #[arg(long, global = true)]
     offline: bool,
@@ -111,6 +114,7 @@ pub async fn run(o: Options, command: Command) -> Result<()> {
         allow_public: o.allow_public,
         threads: o.threads,
         inpaint: o.inpaint,
+        inpaint_dilate: o.inpaint_dilate,
     };
     let config = Config::load(config_path.as_deref(), overrides.clone())?;
     let fetch = if o.offline {
@@ -207,18 +211,24 @@ async fn serve(
         let cache = Arc::clone(&cache);
         tokio::task::spawn_blocking(move || cache.enforce_cap()).await??;
     }
+    let settings = Arc::new(Settings::new(
+        &config,
+        config_path,
+        overrides,
+        Arc::clone(&cache),
+    ));
     let jobs = Arc::new(Jobs::with_inpainter(
         engine,
         inpainter,
-        Arc::clone(&cache),
+        cache,
         JobsConfig {
             fetch_concurrency: config.fetch_concurrency,
             idle: Duration::from_secs(config.job_idle_minutes.max(1).saturating_mul(60)),
+            inpaint_dilate: settings.inpaint_dilate_shared(),
             ..JobsConfig::default()
         },
         lrr::http_client()?,
     ));
-    let settings = Arc::new(Settings::new(&config, config_path, overrides, cache));
     let shutdown = Arc::new(Notify::new());
     let app = api::router(AppState {
         jobs: Arc::clone(&jobs),

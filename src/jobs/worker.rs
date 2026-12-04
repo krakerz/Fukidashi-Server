@@ -285,12 +285,14 @@ impl Inner {
         source: LrrSource,
         url: &str,
     ) -> Result<Vec<Patch>, CleanError> {
+        let dilate = self.cfg.inpaint_dilate.load(Ordering::Relaxed);
         let cache = Arc::clone(&self.cache);
         let cached_key = key.clone();
-        let cached = tokio::task::spawn_blocking(move || cache.get_clean(&cached_key, index))
-            .await
-            .ok()
-            .flatten();
+        let cached =
+            tokio::task::spawn_blocking(move || cache.get_clean(&cached_key, index, dilate))
+                .await
+                .ok()
+                .flatten();
         if let Some(patches) = cached {
             return Ok(patches);
         }
@@ -305,7 +307,7 @@ impl Inner {
                     CleanError::Unsupported
                 })?
                 .to_rgb8();
-            let patches = inpainter.clean(&img, &page.regions).map_err(|e| {
+            let patches = inpainter.clean(&img, &page.regions, dilate).map_err(|e| {
                 warn!(error = %e, "inpainting failed");
                 CleanError::Inference
             })?;
@@ -315,7 +317,7 @@ impl Inner {
                 patches = patches.len(),
                 "page cleaned"
             );
-            if let Err(e) = cache.put_clean(&key, index, &patches) {
+            if let Err(e) = cache.put_clean(&key, index, dilate, &patches) {
                 warn!(error = %e, "cannot cache patches");
             }
             if cache.cap_check_due()

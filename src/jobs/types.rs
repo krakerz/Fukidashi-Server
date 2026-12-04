@@ -1,9 +1,10 @@
 //! Public types for the job scheduler.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use crate::engine::PageResult;
-use crate::engine::inpaint::Patch;
+use crate::engine::inpaint::{DEFAULT_EXTRA_DILATE, Patch};
 use crate::lrr::LrrError;
 
 /// Tunables of the job scheduler.
@@ -15,6 +16,8 @@ pub struct JobsConfig {
     pub idle: std::time::Duration,
     /// Live jobs; the least recently touched one is evicted beyond this.
     pub max_jobs: usize,
+    /// Extra dilation around detected text masks when inpainting, in page pixels.
+    pub inpaint_dilate: Arc<AtomicUsize>,
 }
 
 impl Default for JobsConfig {
@@ -23,6 +26,7 @@ impl Default for JobsConfig {
             fetch_concurrency: 3,
             idle: std::time::Duration::from_secs(30 * 60),
             max_jobs: 4,
+            inpaint_dilate: Arc::new(AtomicUsize::new(DEFAULT_EXTRA_DILATE)),
         }
     }
 }

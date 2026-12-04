@@ -9,6 +9,7 @@ use anyhow::{Context, Result, anyhow};
 use directories::ProjectDirs;
 use serde::Deserialize;
 
+use crate::engine::inpaint::{DEFAULT_EXTRA_DILATE, MAX_EXTRA_DILATE};
 use crate::lrr;
 
 /// Port the server listens on unless told otherwise.
@@ -83,6 +84,8 @@ pub struct Config {
     pub allowed_lrr_servers: Vec<String>,
     /// Erase text over textured backgrounds (LaMa model, GPU only).
     pub inpaint: bool,
+    /// Extra dilation around detected text masks when inpainting, in page pixels.
+    pub inpaint_dilate: usize,
 }
 
 impl Default for Config {
@@ -106,6 +109,7 @@ impl Default for Config {
             threads: None,
             allowed_lrr_servers: Vec::new(),
             inpaint: false,
+            inpaint_dilate: DEFAULT_EXTRA_DILATE,
         }
     }
 }
@@ -125,6 +129,7 @@ pub struct FileConfig {
     pub(crate) threads: Option<usize>,
     pub(crate) allowed_lrr_servers: Option<Vec<String>>,
     pub(crate) inpaint: Option<bool>,
+    pub(crate) inpaint_dilate: Option<usize>,
 }
 
 impl FileConfig {
@@ -175,6 +180,7 @@ pub struct Overrides {
     pub allow_public: bool,
     pub threads: Option<usize>,
     pub inpaint: bool,
+    pub inpaint_dilate: Option<usize>,
 }
 
 impl Config {
@@ -198,6 +204,7 @@ impl Config {
         }
         config.apply_overrides(overrides);
         config.fetch_concurrency = config.fetch_concurrency.max(1);
+        config.inpaint_dilate = config.inpaint_dilate.min(MAX_EXTRA_DILATE);
         Ok(config)
     }
 
@@ -214,6 +221,7 @@ impl Config {
         self.job_idle_minutes = f.job_idle_minutes.unwrap_or(self.job_idle_minutes);
         self.threads = f.threads.or(self.threads);
         self.inpaint = f.inpaint.unwrap_or(self.inpaint);
+        self.inpaint_dilate = f.inpaint_dilate.unwrap_or(self.inpaint_dilate);
         if let Some(list) = f.allowed_lrr_servers {
             self.allowed_lrr_servers = normalize_lrr_list(&list)?;
         }
@@ -229,6 +237,7 @@ impl Config {
         self.allow_public |= o.allow_public;
         self.threads = o.threads.or(self.threads);
         self.inpaint |= o.inpaint;
+        self.inpaint_dilate = o.inpaint_dilate.unwrap_or(self.inpaint_dilate);
     }
 }
 
@@ -261,12 +270,20 @@ mod tests {
         assert_eq!(c.listen.port(), 9000);
         assert_eq!(c.fetch_concurrency, 3);
         assert!(!c.inpaint);
-        std::fs::write(&path, "inpaint = true\n").unwrap();
-        assert!(
-            Config::load(Some(&path), Overrides::default())
-                .unwrap()
-                .inpaint
-        );
+        assert_eq!(c.inpaint_dilate, DEFAULT_EXTRA_DILATE);
+        std::fs::write(&path, "inpaint = true\ninpaint_dilate = 99\n").unwrap();
+        let loaded = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert!(loaded.inpaint);
+        assert_eq!(loaded.inpaint_dilate, MAX_EXTRA_DILATE);
+        let overridden = Config::load(
+            Some(&path),
+            Overrides {
+                inpaint_dilate: Some(8),
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(overridden.inpaint_dilate, 8);
     }
 
     #[test]

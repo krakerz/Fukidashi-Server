@@ -9,6 +9,7 @@ use toml_edit::{Array, DocumentMut};
 
 use crate::api::ApiError;
 use crate::config::{Config, Device, FileConfig, normalize_lrr_list};
+use crate::engine::inpaint::MAX_EXTRA_DILATE;
 use crate::fs_util;
 
 /// Largest accepted `cache_max_mb` (1 PiB).
@@ -25,6 +26,7 @@ pub(super) struct SettingsUpdate {
     pub(super) allow_public: Option<bool>,
     pub(super) allowed_lrr_servers: Option<Vec<String>>,
     pub(super) inpaint: Option<bool>,
+    pub(super) inpaint_dilate: Option<usize>,
 }
 
 impl SettingsUpdate {
@@ -34,6 +36,11 @@ impl SettingsUpdate {
             && !(1..=MAX_CACHE_MB).contains(&mb)
         {
             bail!("cache_max_mb must be between 1 and {MAX_CACHE_MB}");
+        }
+        if let Some(dilate) = self.inpaint_dilate
+            && dilate > MAX_EXTRA_DILATE
+        {
+            bail!("inpaint_dilate must be at most {MAX_EXTRA_DILATE}");
         }
         if let Some(dir) = &self.models_dir
             && dir.to_str().is_none_or(|s| s.trim().is_empty())
@@ -94,6 +101,9 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(v) = update.inpaint {
         doc["inpaint"] = toml_edit::value(v);
     }
+    if let Some(v) = update.inpaint_dilate {
+        doc["inpaint_dilate"] = toml_edit::value(i64::try_from(v)?);
+    }
     if let Some(list) = &update.allowed_lrr_servers {
         let array: Array = list.iter().map(String::as_str).collect();
         doc["allowed_lrr_servers"] = toml_edit::value(array);
@@ -117,6 +127,7 @@ mod tests {
             allow_public: None,
             allowed_lrr_servers: Some(vec!["http://a:3000".into()]),
             inpaint: None,
+            inpaint_dilate: None,
         }
     }
 
@@ -148,6 +159,9 @@ mod tests {
         assert!(u.validate().is_err());
         let mut u = update();
         u.models_dir = Some(PathBuf::new());
+        assert!(u.validate().is_err());
+        let mut u = update();
+        u.inpaint_dilate = Some(MAX_EXTRA_DILATE + 1);
         assert!(u.validate().is_err());
     }
 }
