@@ -189,6 +189,19 @@
                 </div>
                 <p class="note" id="note-inpaint"></p>
               </div>
+
+              <div class="field field-full" id="field-inpaint_dilate">
+                <div class="field-head">
+                  <label for="inpaint_dilate">Erase dilation</label>
+                  <span class="badge live" id="badge-inpaint_dilate"></span>
+                </div>
+                <div class="input-unit">
+                  <input type="number" id="inpaint_dilate" min="0" max="16" step="1" inputmode="numeric">
+                  <span class="unit-tag" aria-hidden="true">px</span>
+                </div>
+                <p class="hint">Extra pixels around detected text when erasing (0–16, default 5).</p>
+                <p class="note" id="note-inpaint_dilate"></p>
+              </div>
             </div>
           </section>
 

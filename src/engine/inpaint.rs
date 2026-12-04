@@ -30,8 +30,10 @@ const SIDE: usize = 512;
 const CONTEXT: f32 = 1.6;
 /// Smallest window side in page pixels.
 const MIN_WINDOW: u32 = 160;
-/// Extra dilation of the region mask, in page pixels.
-const EXTRA_DILATE: usize = 2;
+/// Default extra dilation of the region mask, in page pixels.
+pub const DEFAULT_EXTRA_DILATE: usize = 5;
+/// Largest accepted extra dilation of the region mask, in page pixels.
+pub const MAX_EXTRA_DILATE: usize = 16;
 /// Gaussian sigma of the paste-back feather.
 const FEATHER_SIGMA: f32 = 1.0;
 /// The background ring is sampled between these dilation radii around the mask.
@@ -77,7 +79,8 @@ pub trait Inpainter: Send + Sync {
     ///
     /// # Errors
     /// Inference or PNG encoding failed.
-    fn clean(&self, page: &RgbImage, regions: &[Region]) -> Result<Vec<Patch>>;
+    fn clean(&self, page: &RgbImage, regions: &[Region], extra_dilate: usize)
+    -> Result<Vec<Patch>>;
 }
 
 /// The LaMa session; one page at a time.
@@ -120,8 +123,15 @@ impl LamaInpainter {
 }
 
 impl Inpainter for LamaInpainter {
-    fn clean(&self, page: &RgbImage, regions: &[Region]) -> Result<Vec<Patch>> {
-        clean_page(page, regions, &mut |img, mask| self.run(img, mask))
+    fn clean(
+        &self,
+        page: &RgbImage,
+        regions: &[Region],
+        extra_dilate: usize,
+    ) -> Result<Vec<Patch>> {
+        clean_page(page, regions, extra_dilate, &mut |img, mask| {
+            self.run(img, mask)
+        })
     }
 }
 
@@ -224,7 +234,12 @@ struct RingStats {
 
 /// Luminance statistics of the ring just outside region `own`, inside its box and away
 /// from every mask. `None` when the ring is too small to tell.
-fn ring_stats(page: &RgbImage, own: &BoxMask, all: &[BoxMask]) -> Option<RingStats> {
+fn ring_stats(
+    page: &RgbImage,
+    own: &BoxMask,
+    all: &[BoxMask],
+    extra_dilate: usize,
+) -> Option<RingStats> {
     let b = own.bbox;
     let (w, h) = box_size(b);
     let mut mine = GrayImage::new(w, h);
@@ -233,7 +248,7 @@ fn ring_stats(page: &RgbImage, own: &BoxMask, all: &[BoxMask]) -> Option<RingSta
     for m in all {
         m.paste_into(&mut every, (b[0], b[1]));
     }
-    let core = dilated(&mine, EXTRA_DILATE);
+    let core = dilated(&mine, extra_dilate);
     let outer = dilated(&core, RING.1);
     let inner = dilated(&core, RING.0);
     let blocked = dilated(&every, RING.0);
@@ -296,8 +311,8 @@ fn client_textured(page: &RgbImage, bbox: [i32; 4]) -> bool {
 
 /// Whether the region needs a patch: everything except a flat light background, which
 /// the client fills itself. A ring that cannot be measured counts as needing one.
-fn needs_patch(page: &RgbImage, own: &BoxMask, all: &[BoxMask]) -> bool {
-    let flat_light = ring_stats(page, own, all)
+fn needs_patch(page: &RgbImage, own: &BoxMask, all: &[BoxMask], extra_dilate: usize) -> bool {
+    let flat_light = ring_stats(page, own, all, extra_dilate)
         .is_some_and(|s| s.std_dev <= TEXTURE_THRESHOLD && s.mean >= FLAT_LIGHT_MIN);
     !flat_light || client_textured(page, own.bbox)
 }
@@ -308,6 +323,7 @@ fn inpaint_region(
     clamped: [i32; 4],
     own: &BoxMask,
     all: &[BoxMask],
+    extra_dilate: usize,
     run: RunModel<'_>,
 ) -> Result<RgbImage> {
     let win = window(own.bbox, page.width(), page.height());
@@ -323,7 +339,7 @@ fn inpaint_region(
     let side = SIDE as u32;
     let small = imageops::resize(&crop, side, side, imageops::FilterType::Lanczos3);
     let mask_small = imageops::resize(
-        &dilated(&every, EXTRA_DILATE),
+        &dilated(&every, extra_dilate),
         side,
         side,
         imageops::FilterType::Nearest,
@@ -354,7 +370,7 @@ fn inpaint_region(
 
     // Paste back only this region's own mask, with a feathered edge. Blurring a
     // further-dilated mask keeps the alpha at 1 over the whole core.
-    let core = dilated(&mine, EXTRA_DILATE);
+    let core = dilated(&mine, extra_dilate);
     let alpha = imageops::blur(&dilated(&core, 2), FEATHER_SIGMA);
     let [l, t, r, b] = clamped;
     let mut patch =
@@ -393,7 +409,12 @@ fn encode_png(img: &RgbImage) -> Result<String> {
 ///
 /// # Errors
 /// The model failed or a patch cannot be encoded.
-pub fn clean_page(page: &RgbImage, regions: &[Region], run: RunModel<'_>) -> Result<Vec<Patch>> {
+pub fn clean_page(
+    page: &RgbImage,
+    regions: &[Region],
+    extra_dilate: usize,
+    run: RunModel<'_>,
+) -> Result<Vec<Patch>> {
     if page.width() == 0 || page.height() == 0 {
         return Ok(Vec::new());
     }
@@ -405,11 +426,11 @@ pub fn clean_page(page: &RgbImage, regions: &[Region], run: RunModel<'_>) -> Res
         let Some(clamped) = clamp_box(region.bbox, page.width(), page.height()) else {
             continue;
         };
-        if !needs_patch(page, own, &all) {
+        if !needs_patch(page, own, &all, extra_dilate) {
             debug!(region = region.id, "flat light background, not inpainted");
             continue;
         }
-        let patch = inpaint_region(page, clamped, own, &all, run)?;
+        let patch = inpaint_region(page, clamped, own, &all, extra_dilate, run)?;
         patches.push(Patch {
             id: region.id,
             bbox: clamped,
@@ -506,13 +527,26 @@ mod tests {
         let own = BoxMask::new(&region).unwrap();
         let all = std::slice::from_ref(&own);
         let flat = RgbImage::from_pixel(200, 200, Rgb([250, 250, 250]));
-        assert!(!needs_patch(&flat, &own, all));
-        assert!(ring_stats(&flat, &own, all).unwrap().std_dev < 1.0);
-        assert!(needs_patch(&striped_page(), &own, all));
+        assert!(!needs_patch(&flat, &own, all, DEFAULT_EXTRA_DILATE));
+        assert!(
+            ring_stats(&flat, &own, all, DEFAULT_EXTRA_DILATE)
+                .unwrap()
+                .std_dev
+                < 1.0
+        );
+        assert!(needs_patch(
+            &striped_page(),
+            &own,
+            all,
+            DEFAULT_EXTRA_DILATE
+        ));
         // Flat but dark or mid-grey: the client's own check passes, the server still patches.
         for grey in [20, 120, 190] {
             let page = RgbImage::from_pixel(200, 200, Rgb([grey; 3]));
-            assert!(needs_patch(&page, &own, all), "grey {grey}");
+            assert!(
+                needs_patch(&page, &own, all, DEFAULT_EXTRA_DILATE),
+                "grey {grey}"
+            );
         }
     }
 
@@ -530,7 +564,12 @@ mod tests {
         let region = region_with_mask(1, [90, 90, 110, 110], &blob_mask());
         let own = BoxMask::new(&region).unwrap();
         assert!(client_textured(&page, own.bbox));
-        assert!(needs_patch(&page, &own, std::slice::from_ref(&own)));
+        assert!(needs_patch(
+            &page,
+            &own,
+            std::slice::from_ref(&own),
+            DEFAULT_EXTRA_DILATE
+        ));
     }
 
     #[test]
@@ -540,8 +579,21 @@ mod tests {
         let region = region_with_mask(1, [90, 90, 110, 110], &full);
         let own = BoxMask::new(&region).unwrap();
         let flat = RgbImage::from_pixel(200, 200, Rgb([250, 250, 250]));
-        assert!(ring_stats(&flat, &own, std::slice::from_ref(&own)).is_none());
-        assert!(needs_patch(&flat, &own, std::slice::from_ref(&own)));
+        assert!(
+            ring_stats(
+                &flat,
+                &own,
+                std::slice::from_ref(&own),
+                DEFAULT_EXTRA_DILATE
+            )
+            .is_none()
+        );
+        assert!(needs_patch(
+            &flat,
+            &own,
+            std::slice::from_ref(&own),
+            DEFAULT_EXTRA_DILATE
+        ));
     }
 
     #[test]
@@ -549,7 +601,8 @@ mod tests {
         let page = striped_page();
         let bbox = [90, 90, 110, 110];
         let regions = [region_with_mask(7, bbox, &blob_mask())];
-        let patches = clean_page(&page, &regions, &mut grey_model).unwrap();
+        // Extra dilation 2 keeps the 20x20 box corners outside mask + dilation + feather.
+        let patches = clean_page(&page, &regions, 2, &mut grey_model).unwrap();
         assert_eq!(patches.len(), 1);
         assert_eq!((patches[0].id, patches[0].bbox), (7, bbox));
         let bytes = STANDARD.decode(&patches[0].png).unwrap();
@@ -575,16 +628,21 @@ mod tests {
         };
         let regions = [region_with_mask(1, bbox, &blob_mask())];
         assert!(
-            clean_page(&flat, &regions, &mut counting)
+            clean_page(&flat, &regions, DEFAULT_EXTRA_DILATE, &mut counting)
                 .unwrap()
                 .is_empty()
         );
         let mut none = region_with_mask(2, bbox, &blob_mask());
         none.mask = None;
         assert!(
-            clean_page(&striped_page(), &[none], &mut counting)
-                .unwrap()
-                .is_empty()
+            clean_page(
+                &striped_page(),
+                &[none],
+                DEFAULT_EXTRA_DILATE,
+                &mut counting
+            )
+            .unwrap()
+            .is_empty()
         );
         assert_eq!(calls, 0);
     }
@@ -593,7 +651,8 @@ mod tests {
     fn box_poking_out_of_the_page_is_clamped() {
         let page = striped_page();
         let regions = [region_with_mask(1, [-4, 190, 16, 210], &blob_mask())];
-        let patches = clean_page(&page, &regions, &mut grey_model).unwrap();
+        // Extra dilation 2 keeps the 20x20 box corners outside mask + dilation + feather.
+        let patches = clean_page(&page, &regions, 2, &mut grey_model).unwrap();
         let bytes = STANDARD.decode(&patches[0].png).unwrap();
         let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
         assert_eq!(patches[0].bbox, [0, 190, 16, 200]);
