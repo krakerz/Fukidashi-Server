@@ -79,7 +79,12 @@ struct FakeInpainter {
 }
 
 impl Inpainter for FakeInpainter {
-    fn clean(&self, page: &RgbImage, regions: &[Region]) -> anyhow::Result<Vec<Patch>> {
+    fn clean(
+        &self,
+        page: &RgbImage,
+        regions: &[Region],
+        _extra_dilate: usize,
+    ) -> anyhow::Result<Vec<Patch>> {
         self.calls.lock().unwrap().push(page.dimensions());
         std::thread::sleep(Duration::from_millis(50));
         Ok(regions

@@ -6,7 +6,7 @@ mod store;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
@@ -39,6 +39,7 @@ pub struct Settings {
     bound_addr: RwLock<SocketAddr>,
     cache: Arc<Cache>,
     allow_public: AtomicBool,
+    inpaint_dilate: Arc<AtomicUsize>,
     /// Normalised base URLs; empty = any server.
     allowed_lrr: RwLock<Vec<String>>,
     /// Serialises `config.toml` writes together with in-memory live updates.
@@ -60,6 +61,7 @@ impl Settings {
             bound_addr: RwLock::new(config.listen),
             cache,
             allow_public: AtomicBool::new(config.allow_public),
+            inpaint_dilate: Arc::new(AtomicUsize::new(config.inpaint_dilate)),
             allowed_lrr: RwLock::new(config.allowed_lrr_servers.clone()),
             apply_lock: Mutex::new(()),
         }
@@ -84,6 +86,11 @@ impl Settings {
     /// Whether peers outside the LAN ranges are accepted.
     pub fn allow_public(&self) -> bool {
         self.allow_public.load(Ordering::Relaxed)
+    }
+
+    /// Shared live `inpaint_dilate` setting for the job worker.
+    pub fn inpaint_dilate_shared(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.inpaint_dilate)
     }
 
     /// `base` is normalised; an empty list allows every server.
@@ -144,6 +151,7 @@ impl Settings {
         let public_flag = o.allow_public.then_some("--allow-public");
         let inpaint_flag = o.inpaint.then_some("--inpaint");
         let saved_inpaint = saved.and_then(|f| f.inpaint);
+        let inpaint_dilate_flag = o.inpaint_dilate.map(|_| "--inpaint-dilate");
         let allowed = self.allowed_lrr.read().expect("lock poisoned").clone();
 
         let fields = SettingsFields {
@@ -192,6 +200,14 @@ impl Settings {
                     inpaint_flag,
                     saved_inpaint.unwrap_or(default.inpaint) != started.inpaint,
                 ),
+            },
+            inpaint_dilate: FieldView {
+                value: self.inpaint_dilate.load(Ordering::Relaxed),
+                saved: saved.and_then(|f| f.inpaint_dilate),
+                default: default.inpaint_dilate,
+                flag: inpaint_dilate_flag,
+                apply: LIVE,
+                restart_pending: false,
             },
             cache_max_mb: FieldView {
                 value: self.cache.max_mb(),
@@ -273,6 +289,12 @@ impl Settings {
                     self.allow_public.store(public, Ordering::Relaxed);
                 }
             }
+            if let Some(dilate) = update.inpaint_dilate {
+                changed.push("inpaint_dilate");
+                if self.overrides.inpaint_dilate.is_none() {
+                    self.inpaint_dilate.store(dilate, Ordering::Relaxed);
+                }
+            }
             if let Some(list) = update.allowed_lrr_servers {
                 changed.push("allowed_lrr_servers");
                 *self.allowed_lrr.write().expect("lock poisoned") = list;
@@ -318,6 +340,7 @@ struct SettingsFields {
     device: FieldView<&'static str>,
     models_dir: FieldView<String>,
     inpaint: FieldView<bool>,
+    inpaint_dilate: FieldView<usize>,
     cache_max_mb: FieldView<u64>,
     allow_public: FieldView<bool>,
     allowed_lrr_servers: FieldView<Vec<String>>,
