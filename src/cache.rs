@@ -87,22 +87,28 @@ impl Cache {
         Ok(())
     }
 
-    fn clean_path(&self, key: &BookKey, index: usize) -> PathBuf {
+    fn clean_path(&self, key: &BookKey, index: usize, dilate: usize) -> PathBuf {
         self.book_dir(key)
-            .join(format!("{index}.clean{INPAINT_VERSION}.json"))
+            .join(format!("{index}.clean{INPAINT_VERSION}_d{dilate}.json"))
     }
 
     /// The cached inpainted patches of a page, `None` when absent or unreadable.
-    pub fn get_clean(&self, key: &BookKey, index: usize) -> Option<Vec<Patch>> {
-        serde_json::from_slice(&fs::read(self.clean_path(key, index)).ok()?).ok()
+    pub fn get_clean(&self, key: &BookKey, index: usize, dilate: usize) -> Option<Vec<Patch>> {
+        serde_json::from_slice(&fs::read(self.clean_path(key, index, dilate)).ok()?).ok()
     }
 
     /// Stores the inpainted patches of a page (an empty list too: "nothing to clean").
     ///
     /// # Errors
     /// The file cannot be written.
-    pub fn put_clean(&self, key: &BookKey, index: usize, patches: &[Patch]) -> io::Result<()> {
-        let path = self.clean_path(key, index);
+    pub fn put_clean(
+        &self,
+        key: &BookKey,
+        index: usize,
+        dilate: usize,
+        patches: &[Patch],
+    ) -> io::Result<()> {
+        let path = self.clean_path(key, index, dilate);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -411,5 +417,27 @@ mod tests {
         cache.put_page(&key, &page(99)).unwrap();
         assert!(cache.cap_check_due());
         assert!(!cache.cap_check_due());
+    }
+
+    #[test]
+    fn clean_cache_is_keyed_by_dilate() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1, 100);
+        let key = BookKey::new("http://x", "a");
+        let p5 = vec![Patch {
+            id: 1,
+            bbox: [0, 0, 10, 10],
+            png: "ZDU=".into(),
+        }];
+        let p8 = vec![Patch {
+            id: 1,
+            bbox: [0, 0, 10, 10],
+            png: "ZDg=".into(),
+        }];
+        cache.put_clean(&key, 0, 5, &p5).unwrap();
+        cache.put_clean(&key, 0, 8, &p8).unwrap();
+        assert_eq!(cache.get_clean(&key, 0, 5), Some(p5));
+        assert_eq!(cache.get_clean(&key, 0, 8), Some(p8));
+        assert!(cache.get_clean(&key, 0, 2).is_none());
     }
 }

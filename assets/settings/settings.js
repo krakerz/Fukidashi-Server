@@ -1,6 +1,6 @@
 'use strict';
 
-const KEYS = ['listen', 'device', 'models_dir', 'inpaint', 'cache_max_mb', 'allow_public', 'allowed_lrr_servers'];
+const KEYS = ['listen', 'device', 'models_dir', 'inpaint', 'inpaint_dilate', 'cache_max_mb', 'allow_public', 'allowed_lrr_servers'];
 const POLL_MS = 3000;
 const CLEAR_CONFIRM_MS = 4000;
 
@@ -37,6 +37,7 @@ function readInput(key) {
     case 'allow_public':
     case 'inpaint':
       return el.checked;
+    case 'inpaint_dilate':
     case 'cache_max_mb':
       return el.value.trim() === '' ? null : Number(el.value);
     case 'allowed_lrr_servers':
@@ -258,6 +259,11 @@ async function save(event) {
   }
   if (Object.keys(changes).length === 0) {
     setMessage('Nothing to save.', false);
+    return;
+  }
+  if ('inpaint_dilate' in changes && (!Number.isInteger(changes.inpaint_dilate) || changes.inpaint_dilate < 0 || changes.inpaint_dilate > 16)) {
+    $(`field-inpaint_dilate`).classList.add('invalid');
+    setMessage('Erase dilation must be a whole number from 0 to 16.', true);
     return;
   }
   if ('cache_max_mb' in changes && !Number.isInteger(changes.cache_max_mb)) {
