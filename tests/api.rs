@@ -58,6 +58,7 @@ impl PageRecognizer for FakeEngine {
                     h: 1,
                     png: "iVBORw0KGgo=".into(),
                 }),
+                bubble: None,
             }],
             error: None,
         })
