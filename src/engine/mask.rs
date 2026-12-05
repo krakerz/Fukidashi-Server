@@ -209,7 +209,7 @@ pub(crate) fn dilate(pix: &mut [u8], w: usize, h: usize, r: usize) {
     }
 }
 
-fn encode_png(pix: &[u8], w: u32, h: u32) -> Option<String> {
+pub(crate) fn encode_png(pix: &[u8], w: u32, h: u32) -> Option<String> {
     let mut out = Vec::new();
     PngEncoder::new_with_quality(&mut out, CompressionType::Best, FilterType::Adaptive)
         .write_image(pix, w, h, ExtendedColorType::L8)

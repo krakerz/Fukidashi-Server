@@ -326,6 +326,7 @@ impl Spike {
                 conf: rec.conf,
                 lines: lines.iter().map(|l| l.map(|v| v.round() as i32)).collect(),
                 mask: None,
+                bubble: None,
             });
             region_diag.push(RegionDiag {
                 id: regions.len(),

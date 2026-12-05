@@ -1,6 +1,25 @@
 # Changelog
 
-## [0.1.0] - Unreleased
+## [Unreleased]
+
+## [0.2.0] — 2026-12-05
+
+### Added
+- Speech-bubble interior detection (`Region.bubble`) so clients can size translated text to the bubble instead of the tight text box (`OCR_VERSION` bumped to `6`).
+- Configurable `inpaint_dilate` setting (`0`–`16` px, default `5`) via `config.toml`, `--inpaint-dilate`, and live in the settings page, with per-dilation clean-patch caching.
+
+### Changed
+- Redesigned the `/settings` web UI into a responsive two-column dashboard with live telemetry controls, inline Clear Cache confirmation, and a Discard/Save bar.
+- Split `jobs` and `settings` into focused submodules and offloaded synchronous cache I/O from async worker threads.
+
+### Fixed
+- Duplicate-job race on concurrent `POST /v1/books` requests, memory/disk race on concurrent `PUT /v1/settings` updates, and temp-file collisions in atomic writes.
+- Origin check for forwarding the LANraragi API key and response size caps on LANraragi fetches.
+- Reachable panics on degenerate crop boxes or unexpected detector/recognizer tensor shapes.
+- Windows system tray ghost icon on shutdown and Linux autostart disable removing the shared app icon.
+- Speech-bubble bounds crossing balloon borders when a text box straddles the outline.
+
+## [0.1.0] — 2026-12-03
 
 ### Added
 - Manga OCR server: comic-text-detector finds the bubbles, manga-ocr reads them (Japanese), results come back as boxes, reading order, vertical flag and text.
