@@ -1,5 +1,6 @@
 //! OCR engine: comic-text-detector finds the bubbles, manga-ocr reads them.
 
+pub mod bubble;
 pub mod detector;
 pub mod device;
 pub mod geom;
@@ -28,7 +29,7 @@ use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 5;
+pub const OCR_VERSION: u32 = 6;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;
@@ -50,6 +51,9 @@ pub struct Region {
     /// Text pixels inside `bbox`; absent when none were found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Mask>,
+    /// Inscribed rectangle of the surrounding speech bubble, when detected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bubble: Option<[i32; 4]>,
 }
 
 /// Result of one page, exactly as the HTTP API returns it.
@@ -172,6 +176,7 @@ impl Pipeline {
                 .seg
                 .as_ref()
                 .and_then(|seg| seg.region_mask(&bbox.map(|v| v as f32)));
+            let bubble = bubble::detect_bubble(img, bbox, mask.as_ref());
             regions.push(Region {
                 id: regions.len() + 1,
                 bbox,
@@ -180,6 +185,7 @@ impl Pipeline {
                 conf: rec.conf,
                 lines: lines.iter().map(round_box).collect(),
                 mask,
+                bubble,
             });
         }
         let stats = Stats {
@@ -317,9 +323,11 @@ mod tests {
             conf: 0.5,
             lines: vec![],
             mask: None,
+            bubble: None,
         };
         let v = serde_json::to_value(&region).unwrap();
         assert_eq!(v["box"][3], 4);
         assert!(v.get("mask").is_none());
+        assert!(v.get("bubble").is_none());
     }
 }
