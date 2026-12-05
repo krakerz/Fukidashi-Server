@@ -467,6 +467,7 @@ mod tests {
                 h: mask.height(),
                 png: STANDARD.encode(png),
             }),
+            bubble: None,
         }
     }
 
