@@ -33,3 +33,6 @@
 
 # CPU threads for the CPU provider. Default: half the logical CPUs.
 # threads = 8
+
+# Check for updates on startup (installed release builds only).
+# check_updates = true

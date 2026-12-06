@@ -146,8 +146,25 @@ jobs:
             echo "[Full changelog](${{ github.server_url }}/${{ github.repository }}/blob/main/CHANGELOG.md)"
           } >> release-notes.md
 
-      # No signing step: the app has no self-update yet. It goes here (see the
-      # release-automation skill) once it gets one.
+      - name: Sign release assets
+        if: steps.tag.outputs.exists == 'false'
+        env:
+          SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "RELEASE_SIGNING_KEY secret is not set" >&2
+            exit 1
+          fi
+          printf '%s\n' "$SIGNING_KEY" > signing.key
+          chmod 600 signing.key
+          trap 'rm -f signing.key' EXIT
+          for f in \
+            "dist/fukidashi-server-v${{ steps.version.outputs.version }}-linux-x86_64.tar.gz" \
+            "dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip"; do
+            openssl pkeyutl -sign -rawin -inkey signing.key -in "$f" -out "$f.sig"
+            openssl pkeyutl -verify -rawin -pubin -inkey <(openssl pkey -in signing.key -pubout) -in "$f" -sigfile "$f.sig"
+          done
+
       - name: Draft release
         if: steps.tag.outputs.exists == 'false'
         uses: softprops/action-gh-release@v3
@@ -158,7 +175,9 @@ jobs:
           body_path: release-notes.md
           files: |
             dist/fukidashi-server-v${{ steps.version.outputs.version }}-linux-x86_64.tar.gz
+            dist/fukidashi-server-v${{ steps.version.outputs.version }}-linux-x86_64.tar.gz.sig
             dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip
+            dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip.sig
 
   # PRs only restore main's cache. When main reused a PR build it compiled
   # nothing, so refresh the cache here, but only if its key is missing

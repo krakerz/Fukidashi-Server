@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
 use tokio::task::spawn_blocking;
 use tracing::{info, warn};
 
@@ -19,6 +19,7 @@ use crate::cache::Cache;
 use crate::config::{Config, FileConfig, Overrides};
 use crate::jobs::Jobs;
 use crate::logging;
+use crate::update::Updater;
 
 pub use routes::routes;
 use store::SettingsUpdate;
@@ -40,10 +41,12 @@ pub struct Settings {
     cache: Arc<Cache>,
     allow_public: AtomicBool,
     inpaint_dilate: Arc<AtomicUsize>,
+    check_updates: AtomicBool,
     /// Normalised base URLs; empty = any server.
     allowed_lrr: RwLock<Vec<String>>,
     /// Serialises `config.toml` writes together with in-memory live updates.
     apply_lock: Mutex<()>,
+    updater: Arc<Updater>,
 }
 
 impl Settings {
@@ -54,6 +57,17 @@ impl Settings {
         overrides: Overrides,
         cache: Arc<Cache>,
     ) -> Self {
+        Self::with_shutdown(config, file, overrides, cache, Arc::new(Notify::new()))
+    }
+
+    /// Creates live settings wired to the server's graceful-shutdown notifier for self-update restarts.
+    pub fn with_shutdown(
+        config: &Config,
+        file: Option<PathBuf>,
+        overrides: Overrides,
+        cache: Arc<Cache>,
+        shutdown: Arc<Notify>,
+    ) -> Self {
         Self {
             file,
             overrides,
@@ -62,8 +76,10 @@ impl Settings {
             cache,
             allow_public: AtomicBool::new(config.allow_public),
             inpaint_dilate: Arc::new(AtomicUsize::new(config.inpaint_dilate)),
+            check_updates: AtomicBool::new(config.check_updates),
             allowed_lrr: RwLock::new(config.allowed_lrr_servers.clone()),
             apply_lock: Mutex::new(()),
+            updater: Arc::new(Updater::new(shutdown)),
         }
     }
 
@@ -86,6 +102,16 @@ impl Settings {
     /// Whether peers outside the LAN ranges are accepted.
     pub fn allow_public(&self) -> bool {
         self.allow_public.load(Ordering::Relaxed)
+    }
+
+    /// Whether startup update checks are enabled.
+    pub fn check_updates(&self) -> bool {
+        self.check_updates.load(Ordering::Relaxed)
+    }
+
+    /// In-app self-updater.
+    pub fn updater(&self) -> &Arc<Updater> {
+        &self.updater
     }
 
     /// Shared live `inpaint_dilate` setting for the job worker.
@@ -233,6 +259,14 @@ impl Settings {
                 apply: LIVE,
                 restart_pending: false,
             },
+            check_updates: FieldView {
+                value: self.check_updates(),
+                saved: saved.and_then(|f| f.check_updates),
+                default: default.check_updates,
+                flag: None,
+                apply: LIVE,
+                restart_pending: false,
+            },
         };
 
         SettingsView {
@@ -299,6 +333,10 @@ impl Settings {
                 changed.push("allowed_lrr_servers");
                 *self.allowed_lrr.write().expect("lock poisoned") = list;
             }
+            if let Some(check_updates) = update.check_updates {
+                changed.push("check_updates");
+                self.check_updates.store(check_updates, Ordering::Relaxed);
+            }
             for (set, key) in [
                 (update.listen.is_some(), "listen"),
                 (update.device.is_some(), "device"),
@@ -344,6 +382,7 @@ struct SettingsFields {
     cache_max_mb: FieldView<u64>,
     allow_public: FieldView<bool>,
     allowed_lrr_servers: FieldView<Vec<String>>,
+    check_updates: FieldView<bool>,
 }
 
 #[derive(Debug, Serialize)]

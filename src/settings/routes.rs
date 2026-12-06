@@ -28,6 +28,7 @@ pub fn routes(settings: Arc<Settings>) -> Router<AppState> {
         .route("/v1/settings", get(get_settings).put(put_settings))
         .route("/v1/settings/clear-cache", post(clear_cache))
         .route("/v1/settings/pause", post(pause))
+        .route("/v1/settings/update", get(get_update).post(post_update))
         .route_layer(middleware::from_fn_with_state(settings, local_only))
 }
 
@@ -134,4 +135,46 @@ async fn pause(
     Ok(Json(PauseResponse {
         paused: state.jobs.is_paused(),
     }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UpdateActionBody {
+    action: UpdateAction,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum UpdateAction {
+    Check,
+    Install,
+    Restart,
+}
+
+async fn get_update(State(state): State<AppState>) -> Json<crate::update::UpdateView> {
+    Json(state.settings.updater().view())
+}
+
+async fn post_update(
+    State(state): State<AppState>,
+    body: Result<Json<UpdateActionBody>, JsonRejection>,
+) -> Result<Json<crate::update::UpdateView>, ApiError> {
+    let Json(body) = body.map_err(|r| ApiError::BadRequest(r.body_text()))?;
+    let updater = Arc::clone(state.settings.updater());
+    match body.action {
+        UpdateAction::Check => {
+            if let Err(e) = updater.check(false).await {
+                warn!(error = %format!("{e:#}"), "update check failed");
+            }
+        }
+        UpdateAction::Install => {
+            updater.trigger_install();
+        }
+        UpdateAction::Restart => {
+            updater
+                .relaunch()
+                .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+        }
+    }
+    Ok(Json(updater.view()))
 }

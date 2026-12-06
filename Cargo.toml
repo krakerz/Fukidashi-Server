@@ -1,6 +1,6 @@
 [package]
 name = "fukidashi-server"
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Manga OCR server (comic text detection + manga-ocr)"
@@ -30,6 +30,7 @@ ndarray = "0.17"
 open = { version = "5.4.5", optional = true }
 ort = { version = "=2.0.0-rc.15", features = ["ndarray"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "rustls"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.11.0"

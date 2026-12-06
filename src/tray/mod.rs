@@ -16,6 +16,7 @@ use crate::autostart;
 use crate::jobs::Jobs;
 use crate::logging;
 use crate::settings::Settings;
+use crate::update::UpdateState;
 
 #[cfg(target_os = "linux")]
 mod linux;
@@ -67,20 +68,47 @@ struct Status {
     pages_read: u64,
     paused: bool,
     autostart: bool,
+    update: UpdateTrayStatus,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum UpdateTrayStatus {
+    Hidden,
+    Check,
+    Checking,
+    Available(String),
+    Downloading(String),
+    Extracting(String),
+    Restart(String),
+}
+
+impl UpdateTrayStatus {
+    fn from_settings(settings: &Settings) -> Self {
+        match settings.updater().view().state {
+            UpdateState::Unsupported { .. } => Self::Hidden,
+            UpdateState::Idle | UpdateState::UpToDate | UpdateState::Failed { .. } => Self::Check,
+            UpdateState::Checking => Self::Checking,
+            UpdateState::Available { version } => Self::Available(version),
+            UpdateState::Downloading { version, .. } => Self::Downloading(version),
+            UpdateState::Extracting { version } => Self::Extracting(version),
+            UpdateState::ReadyToRestart { version } => Self::Restart(version),
+        }
+    }
 }
 
 impl Status {
-    fn read(jobs: &Jobs) -> Self {
+    fn read(jobs: &Jobs, settings: &Settings) -> Self {
         Self {
             device: jobs.device().to_owned(),
             queue: jobs.queue(),
             pages_read: jobs.pages_read(),
             paused: jobs.is_paused(),
             autostart: autostart::is_enabled(),
+            update: UpdateTrayStatus::from_settings(settings),
         }
     }
 
-    async fn read_async(jobs: &Arc<Jobs>) -> Self {
+    async fn read_async(jobs: &Arc<Jobs>, settings: &Arc<Settings>) -> Self {
         let autostart = tokio::task::spawn_blocking(autostart::is_enabled)
             .await
             .unwrap_or(false);
@@ -90,6 +118,7 @@ impl Status {
             pages_read: jobs.pages_read(),
             paused: jobs.is_paused(),
             autostart,
+            update: UpdateTrayStatus::from_settings(settings),
         }
     }
 
@@ -114,6 +143,24 @@ impl Status {
             "Resume OCR"
         } else {
             "Pause OCR"
+        }
+    }
+
+    fn update_item(&self) -> Option<(String, Option<Action>)> {
+        match &self.update {
+            UpdateTrayStatus::Hidden => None,
+            UpdateTrayStatus::Check => {
+                Some(("Check for updates".into(), Some(Action::CheckUpdates)))
+            }
+            UpdateTrayStatus::Checking => Some(("Checking for updates…".into(), None)),
+            UpdateTrayStatus::Available(v) => {
+                Some((format!("Update to {v}"), Some(Action::InstallUpdate)))
+            }
+            UpdateTrayStatus::Downloading(v) => Some((format!("Downloading {v}…"), None)),
+            UpdateTrayStatus::Extracting(v) => Some((format!("Installing {v}…"), None)),
+            UpdateTrayStatus::Restart(v) => {
+                Some((format!("Restart to {v}"), Some(Action::RestartToUpdate)))
+            }
         }
     }
 
@@ -191,6 +238,9 @@ enum Action {
     OpenLogs,
     TogglePause,
     ToggleAutostart,
+    CheckUpdates,
+    InstallUpdate,
+    RestartToUpdate,
     Quit,
 }
 
@@ -224,6 +274,13 @@ fn perform(ctx: &TrayContext, action: Action) {
             };
             if let Err(e) = result {
                 warn!(error = %e, "cannot change start with system");
+            }
+        }
+        Action::CheckUpdates => ctx.settings.updater().trigger_check(),
+        Action::InstallUpdate => ctx.settings.updater().trigger_install(),
+        Action::RestartToUpdate => {
+            if let Err(e) = ctx.settings.updater().relaunch() {
+                warn!(error = %format!("{e:#}"), "cannot restart to apply update");
             }
         }
         Action::Quit => ctx.shutdown.notify_waiters(),

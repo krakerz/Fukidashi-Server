@@ -86,6 +86,8 @@ pub struct Config {
     pub inpaint: bool,
     /// Extra dilation around detected text masks when inpainting, in page pixels.
     pub inpaint_dilate: usize,
+    /// Check for updates on startup (installed release builds only).
+    pub check_updates: bool,
 }
 
 impl Default for Config {
@@ -110,6 +112,7 @@ impl Default for Config {
             allowed_lrr_servers: Vec::new(),
             inpaint: false,
             inpaint_dilate: DEFAULT_EXTRA_DILATE,
+            check_updates: true,
         }
     }
 }
@@ -130,6 +133,7 @@ pub struct FileConfig {
     pub(crate) allowed_lrr_servers: Option<Vec<String>>,
     pub(crate) inpaint: Option<bool>,
     pub(crate) inpaint_dilate: Option<usize>,
+    pub(crate) check_updates: Option<bool>,
 }
 
 impl FileConfig {
@@ -222,6 +226,7 @@ impl Config {
         self.threads = f.threads.or(self.threads);
         self.inpaint = f.inpaint.unwrap_or(self.inpaint);
         self.inpaint_dilate = f.inpaint_dilate.unwrap_or(self.inpaint_dilate);
+        self.check_updates = f.check_updates.unwrap_or(self.check_updates);
         if let Some(list) = f.allowed_lrr_servers {
             self.allowed_lrr_servers = normalize_lrr_list(&list)?;
         }
