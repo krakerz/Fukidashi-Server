@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-12-06
+
+### Added
+- Exposed `cache_dir`, `threads`, `fetch_concurrency`, and `job_idle_minutes` in `/v1/settings` and the settings web UI.
+- Shipped `LUCIDE-LICENSE` alongside the settings UI Lucide icons.
+
+### Changed
+- Redesigned `/settings` into a compact, single-screen desktop grid and replaced permanent apply/restart field badges with conditional `"Restart needed"` indicators shown only when a restart is required.
+
 ## [0.4.0] — 2026-12-06
 
 ### Added
