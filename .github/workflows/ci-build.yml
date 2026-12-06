@@ -89,6 +89,8 @@ jobs:
           test -s fukidashi-server/libwebgpu_dawn.so
           cp packaging/config.example.toml fukidashi-server/
           cp packaging/INSTALL-linux.txt fukidashi-server/INSTALL.txt
+          cp packaging/install.sh packaging/uninstall.sh packaging/fukidashi-server.desktop fukidashi-server/
+          chmod 755 fukidashi-server/install.sh fukidashi-server/uninstall.sh
           cp LICENSE fukidashi-server/
           cp assets/icon.svg fukidashi-server/icon.svg
           tar -czf "$bundle.tar.gz" fukidashi-server
