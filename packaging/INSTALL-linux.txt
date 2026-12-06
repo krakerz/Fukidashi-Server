@@ -1,18 +1,22 @@
 Fukidashi Server - Linux
 ========================
 
-1. Unpack the archive anywhere:
+1. Unpack the archive:
      tar xzf fukidashi-server-v*-linux-x86_64.tar.gz
      cd fukidashi-server
 
-2. Run it:
+2. Install (optional, puts binaries in ~/.local/share/fukidashi-server/app,
+   symlinks in ~/.local/bin, and adds an application menu entry):
+     ./install.sh
+   Or run directly from this folder:
      ./fukidashi-server
    Keep libwebgpu_dawn.so in the same folder as the binary; it is found
    there automatically. A Vulkan driver (the system Vulkan loader) must be
    installed for GPU use; without a working GPU, use --device cpu.
 
-   Or ./fukidashi-tray to run with a tray icon (needs a StatusNotifierItem
-   host; see the README). Its log is written to
+   By default fukidashi-server starts with a system tray icon (needs a
+   StatusNotifierItem host; pass --headless or `serve` to run without it).
+   Its log is written to
      ~/.local/share/fukidashi-server/logs
    (or $XDG_DATA_HOME/fukidashi-server/logs); the tray menu has Open log folder.
 

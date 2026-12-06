@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-12-06
+
+### Added
+- Added `install.sh`, `uninstall.sh`, and `fukidashi-server.desktop` to the Linux release bundle.
+
 ## [0.5.0] — 2026-12-06
 
 ### Added

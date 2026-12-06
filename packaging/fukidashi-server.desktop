@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Fukidashi Server
+Comment=Manga OCR and inpainting server
+Exec=fukidashi-server
+Icon=fukidashi-server
+Terminal=false
+Categories=Utility;Graphics;
+StartupNotify=false
