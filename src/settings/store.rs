@@ -14,6 +14,12 @@ use crate::fs_util;
 
 /// Largest accepted `cache_max_mb` (1 PiB).
 const MAX_CACHE_MB: u64 = 1_048_576;
+/// Largest accepted `threads` override.
+const MAX_THREADS: usize = 256;
+/// Largest accepted `fetch_concurrency`.
+const MAX_FETCH_CONCURRENCY: usize = 32;
+/// Largest accepted `job_idle_minutes` (24 hours).
+const MAX_JOB_IDLE_MINUTES: u64 = 1_440;
 
 /// Body of `PUT /v1/settings`: only the fields to change.
 #[derive(Debug, Clone, Deserialize)]
@@ -22,8 +28,12 @@ pub(super) struct SettingsUpdate {
     pub(super) listen: Option<SocketAddr>,
     pub(super) device: Option<Device>,
     pub(super) models_dir: Option<PathBuf>,
+    pub(super) cache_dir: Option<PathBuf>,
     pub(super) cache_max_mb: Option<u64>,
     pub(super) allow_public: Option<bool>,
+    pub(super) fetch_concurrency: Option<usize>,
+    pub(super) job_idle_minutes: Option<u64>,
+    pub(super) threads: Option<usize>,
     pub(super) allowed_lrr_servers: Option<Vec<String>>,
     pub(super) inpaint: Option<bool>,
     pub(super) inpaint_dilate: Option<usize>,
@@ -47,6 +57,26 @@ impl SettingsUpdate {
             && dir.to_str().is_none_or(|s| s.trim().is_empty())
         {
             bail!("models_dir must be a non-empty path");
+        }
+        if let Some(dir) = &self.cache_dir
+            && dir.to_str().is_none_or(|s| s.trim().is_empty())
+        {
+            bail!("cache_dir must be a non-empty path");
+        }
+        if let Some(concurrency) = self.fetch_concurrency
+            && !(1..=MAX_FETCH_CONCURRENCY).contains(&concurrency)
+        {
+            bail!("fetch_concurrency must be between 1 and {MAX_FETCH_CONCURRENCY}");
+        }
+        if let Some(minutes) = self.job_idle_minutes
+            && !(1..=MAX_JOB_IDLE_MINUTES).contains(&minutes)
+        {
+            bail!("job_idle_minutes must be between 1 and {MAX_JOB_IDLE_MINUTES}");
+        }
+        if let Some(threads) = self.threads
+            && threads > MAX_THREADS
+        {
+            bail!("threads must be between 0 (auto) and {MAX_THREADS}");
         }
         if let Some(list) = &self.allowed_lrr_servers {
             self.allowed_lrr_servers = Some(normalize_lrr_list(list)?);
@@ -93,11 +123,30 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
             .ok_or_else(|| anyhow!("models_dir is not valid UTF-8"))?;
         doc["models_dir"] = toml_edit::value(s);
     }
+    if let Some(v) = &update.cache_dir {
+        let s = v
+            .to_str()
+            .ok_or_else(|| anyhow!("cache_dir is not valid UTF-8"))?;
+        doc["cache_dir"] = toml_edit::value(s);
+    }
     if let Some(v) = update.cache_max_mb {
         doc["cache_max_mb"] = toml_edit::value(i64::try_from(v)?);
     }
     if let Some(v) = update.allow_public {
         doc["allow_public"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.fetch_concurrency {
+        doc["fetch_concurrency"] = toml_edit::value(i64::try_from(v)?);
+    }
+    if let Some(v) = update.job_idle_minutes {
+        doc["job_idle_minutes"] = toml_edit::value(i64::try_from(v)?);
+    }
+    if let Some(v) = update.threads {
+        if v == 0 {
+            doc.remove("threads");
+        } else {
+            doc["threads"] = toml_edit::value(i64::try_from(v)?);
+        }
     }
     if let Some(v) = update.inpaint {
         doc["inpaint"] = toml_edit::value(v);
@@ -127,8 +176,12 @@ mod tests {
             listen: None,
             device: None,
             models_dir: None,
+            cache_dir: None,
             cache_max_mb: Some(512),
             allow_public: None,
+            fetch_concurrency: None,
+            job_idle_minutes: None,
+            threads: None,
             allowed_lrr_servers: Some(vec!["http://a:3000".into()]),
             inpaint: None,
             inpaint_dilate: None,
@@ -168,5 +221,61 @@ mod tests {
         let mut u = update();
         u.inpaint_dilate = Some(MAX_EXTRA_DILATE + 1);
         assert!(u.validate().is_err());
+        let mut u = update();
+        u.cache_dir = Some(PathBuf::from("   "));
+        assert!(u.validate().is_err());
+        let mut u = update();
+        u.fetch_concurrency = Some(0);
+        assert!(u.validate().is_err());
+        u.fetch_concurrency = Some(MAX_FETCH_CONCURRENCY + 1);
+        assert!(u.validate().is_err());
+        let mut u = update();
+        u.job_idle_minutes = Some(0);
+        assert!(u.validate().is_err());
+        u.job_idle_minutes = Some(MAX_JOB_IDLE_MINUTES + 1);
+        assert!(u.validate().is_err());
+        let mut u = update();
+        u.threads = Some(MAX_THREADS + 1);
+        assert!(u.validate().is_err());
+    }
+
+    #[test]
+    fn update_applies_and_clears_new_fields() {
+        let mut u = update();
+        u.cache_dir = Some(PathBuf::from("/tmp/fukidashi-cache"));
+        u.fetch_concurrency = Some(6);
+        u.job_idle_minutes = Some(45);
+        u.threads = Some(8);
+        u.validate().unwrap();
+
+        let out = apply_update("", &u).unwrap();
+        let file = FileConfig::parse(&out).unwrap();
+        assert_eq!(
+            file.cache_dir.as_deref(),
+            Some(Path::new("/tmp/fukidashi-cache"))
+        );
+        assert_eq!(file.fetch_concurrency, Some(6));
+        assert_eq!(file.job_idle_minutes, Some(45));
+        assert_eq!(file.threads, Some(8));
+
+        let mut clear_threads = SettingsUpdate {
+            listen: None,
+            device: None,
+            models_dir: None,
+            cache_dir: None,
+            cache_max_mb: None,
+            allow_public: None,
+            fetch_concurrency: None,
+            job_idle_minutes: None,
+            threads: Some(0),
+            allowed_lrr_servers: None,
+            inpaint: None,
+            inpaint_dilate: None,
+            check_updates: None,
+        };
+        clear_threads.validate().unwrap();
+        let out = apply_update(&out, &clear_threads).unwrap();
+        let file = FileConfig::parse(&out).unwrap();
+        assert_eq!(file.threads, None);
     }
 }

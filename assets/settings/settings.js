@@ -1,6 +1,20 @@
 'use strict';
 
-const KEYS = ['listen', 'device', 'models_dir', 'inpaint', 'inpaint_dilate', 'cache_max_mb', 'allow_public', 'allowed_lrr_servers', 'check_updates'];
+const KEYS = [
+  'listen',
+  'device',
+  'threads',
+  'models_dir',
+  'cache_dir',
+  'cache_max_mb',
+  'job_idle_minutes',
+  'inpaint',
+  'inpaint_dilate',
+  'allow_public',
+  'fetch_concurrency',
+  'allowed_lrr_servers',
+  'check_updates',
+];
 const POLL_MS = 3000;
 const UPDATE_POLL_MS = 250;
 const CLEAR_CONFIRM_MS = 4000;
@@ -41,8 +55,14 @@ function readInput(key) {
     case 'inpaint':
     case 'check_updates':
       return el.checked;
+    case 'threads': {
+      const raw = el.value.trim();
+      return raw === '' ? 0 : Number(raw);
+    }
     case 'inpaint_dilate':
     case 'cache_max_mb':
+    case 'fetch_concurrency':
+    case 'job_idle_minutes':
       return el.value.trim() === '' ? null : Number(el.value);
     case 'allowed_lrr_servers':
       return el.value.split('\n').map((line) => line.trim()).filter(Boolean);
@@ -58,6 +78,9 @@ function writeInput(key, value) {
     case 'inpaint':
     case 'check_updates':
       el.checked = Boolean(value);
+      break;
+    case 'threads':
+      el.value = value == null || value === 0 ? '' : String(value);
       break;
     case 'allowed_lrr_servers':
       el.value = (value ?? []).join('\n');
@@ -75,6 +98,14 @@ function writeInput(key, value) {
 
 function isDirty(key) {
   return JSON.stringify(readInput(key)) !== baseline[key];
+}
+
+function differsFromRunning(key, field) {
+  const current = readInput(key);
+  if (key === 'threads') {
+    return current !== (field.value ?? 0);
+  }
+  return JSON.stringify(current) !== JSON.stringify(field.value);
 }
 
 function formatMb(bytes) {
@@ -141,6 +172,24 @@ function syncSavebarHint() {
   $('clean-status').hidden = hasDirty || hasMsg;
 }
 
+function updateRestartBadges() {
+  if (!lastView) {
+    return;
+  }
+  for (const key of KEYS) {
+    const badge = $(`badge-${key}`);
+    if (!badge) {
+      continue;
+    }
+    const field = lastView.fields[key];
+    const needsRestart =
+      field.restart_pending ||
+      (field.apply === 'restart' && !field.flag && differsFromRunning(key, field));
+    badge.textContent = needsRestart ? 'Restart needed' : '';
+    badge.hidden = !needsRestart;
+  }
+}
+
 function updateDirty() {
   let count = 0;
   for (const key of KEYS) {
@@ -160,38 +209,25 @@ function updateDirty() {
   if (hasDirty) {
     $('dirty-count').textContent = count === 1 ? '1 unsaved change' : `${count} unsaved changes`;
   }
+  updateRestartBadges();
   syncSavebarHint();
 }
 
 function renderNote(key, field) {
   const note = $(`note-${key}`);
   note.replaceChildren();
-  const parts = [];
   if (field.flag) {
     const p = document.createElement('span');
     const code = document.createElement('code');
     code.textContent = field.flag;
-    p.append('Set by ', code, ` on the command line (now ${JSON.stringify(field.value)}); the saved value applies when started without it.`);
-    parts.push(p);
-  }
-  if (field.restart_pending) {
-    const p = document.createElement('span');
-    p.textContent = 'Saved; restart the server to apply.';
-    parts.push(p);
-  }
-  parts.forEach((p, i) => {
-    if (i > 0) {
-      note.append(' ');
-    }
+    p.append('Set by ', code, ` on the command line (now ${JSON.stringify(field.value)}); saved value applies without it.`);
     note.append(p);
-  });
+  }
 }
 
 function renderFields(view, force) {
   for (const key of KEYS) {
     const field = view.fields[key];
-    const badge = $(`badge-${key}`);
-    badge.textContent = field.apply === 'live' ? 'applies now' : 'needs restart';
     renderNote(key, field);
     if (force || !isDirty(key)) {
       writeInput(key, field.saved ?? field.default);
@@ -217,6 +253,16 @@ function renderView(view, force) {
   const banner = $('banner');
   banner.hidden = !view.file_error;
   $('banner-text').textContent = view.file_error ?? '';
+
+  const pendingCount = KEYS.filter((k) => view.fields[k].restart_pending).length;
+  const restartBanner = $('restart-banner');
+  restartBanner.hidden = pendingCount === 0;
+  if (pendingCount > 0) {
+    $('restart-banner-text').textContent =
+      pendingCount === 1
+        ? '1 saved setting requires a server restart to take effect.'
+        : `${pendingCount} saved settings require a server restart to take effect.`;
+  }
 
   renderFields(view, force);
 }
@@ -260,7 +306,7 @@ function setUpdatePolling(active) {
 }
 
 function renderUpdate(u) {
-  $('update-subtitle').textContent = `Version ${u.current_version} · ${u.install_kind}`;
+  $('update-subtitle').textContent = `v${u.current_version} · ${u.install_kind}`;
   const btn = $('btn-update');
   const statusEl = $('update-status');
   const prog = $('update-progress');
@@ -386,6 +432,31 @@ async function poll() {
   }
 }
 
+function validateChanges(changes) {
+  if ('models_dir' in changes && !changes.models_dir) {
+    return ['models_dir', 'Models folder must be a non-empty path.'];
+  }
+  if ('cache_dir' in changes && !changes.cache_dir) {
+    return ['cache_dir', 'Cache directory must be a non-empty path.'];
+  }
+  if ('threads' in changes && (!Number.isInteger(changes.threads) || changes.threads < 0 || changes.threads > 256)) {
+    return ['threads', 'CPU threads must be a whole number from 0 (auto) to 256.'];
+  }
+  if ('fetch_concurrency' in changes && (!Number.isInteger(changes.fetch_concurrency) || changes.fetch_concurrency < 1 || changes.fetch_concurrency > 32)) {
+    return ['fetch_concurrency', 'Fetch concurrency must be a whole number from 1 to 32.'];
+  }
+  if ('job_idle_minutes' in changes && (!Number.isInteger(changes.job_idle_minutes) || changes.job_idle_minutes < 1 || changes.job_idle_minutes > 1440)) {
+    return ['job_idle_minutes', 'Job idle timeout must be a whole number from 1 to 1440 minutes.'];
+  }
+  if ('inpaint_dilate' in changes && (!Number.isInteger(changes.inpaint_dilate) || changes.inpaint_dilate < 0 || changes.inpaint_dilate > 16)) {
+    return ['inpaint_dilate', 'Erase dilation must be a whole number from 0 to 16.'];
+  }
+  if ('cache_max_mb' in changes && (!Number.isInteger(changes.cache_max_mb) || changes.cache_max_mb < 1 || changes.cache_max_mb > 1048576)) {
+    return ['cache_max_mb', 'Cache cap must be a whole number from 1 to 1048576 MB.'];
+  }
+  return null;
+}
+
 async function save(event) {
   event.preventDefault();
   clearInvalid();
@@ -399,14 +470,10 @@ async function save(event) {
     setMessage('Nothing to save.', false);
     return;
   }
-  if ('inpaint_dilate' in changes && (!Number.isInteger(changes.inpaint_dilate) || changes.inpaint_dilate < 0 || changes.inpaint_dilate > 16)) {
-    $(`field-inpaint_dilate`).classList.add('invalid');
-    setMessage('Erase dilation must be a whole number from 0 to 16.', true);
-    return;
-  }
-  if ('cache_max_mb' in changes && !Number.isInteger(changes.cache_max_mb)) {
-    $(`field-cache_max_mb`).classList.add('invalid');
-    setMessage('Cache cap must be a whole number of MB.', true);
+  const invalid = validateChanges(changes);
+  if (invalid) {
+    $(`field-${invalid[0]}`).classList.add('invalid');
+    setMessage(invalid[1], true);
     return;
   }
   try {

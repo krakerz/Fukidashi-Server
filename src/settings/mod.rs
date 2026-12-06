@@ -173,8 +173,14 @@ impl Settings {
         let saved_device = saved.and_then(|f| f.device);
         let models_flag = o.models_dir.as_ref().map(|_| "--models-dir");
         let saved_models = saved.and_then(|f| f.models_dir.clone());
+        let cache_dir_flag = o.cache_dir.as_ref().map(|_| "--cache-dir");
+        let saved_cache_dir = saved.and_then(|f| f.cache_dir.clone());
         let cache_flag = o.cache_max_mb.map(|_| "--cache-max-mb");
         let public_flag = o.allow_public.then_some("--allow-public");
+        let saved_fetch_concurrency = saved.and_then(|f| f.fetch_concurrency);
+        let saved_job_idle_minutes = saved.and_then(|f| f.job_idle_minutes);
+        let threads_flag = o.threads.map(|_| "--threads");
+        let saved_threads = saved.and_then(|f| f.threads);
         let inpaint_flag = o.inpaint.then_some("--inpaint");
         let saved_inpaint = saved.and_then(|f| f.inpaint);
         let inpaint_dilate_flag = o.inpaint_dilate.map(|_| "--inpaint-dilate");
@@ -216,6 +222,19 @@ impl Settings {
                     saved_models.as_ref().unwrap_or(&default.models_dir) != &started.models_dir,
                 ),
             },
+            cache_dir: FieldView {
+                value: started.cache_dir.to_string_lossy().into_owned(),
+                saved: saved_cache_dir
+                    .as_ref()
+                    .map(|v| v.to_string_lossy().into_owned()),
+                default: default.cache_dir.to_string_lossy().into_owned(),
+                flag: cache_dir_flag,
+                apply: RESTART,
+                restart_pending: pending(
+                    cache_dir_flag,
+                    saved_cache_dir.as_ref().unwrap_or(&default.cache_dir) != &started.cache_dir,
+                ),
+            },
             inpaint: FieldView {
                 value: started.inpaint,
                 saved: saved_inpaint,
@@ -250,6 +269,38 @@ impl Settings {
                 flag: public_flag,
                 apply: LIVE,
                 restart_pending: false,
+            },
+            fetch_concurrency: FieldView {
+                value: started.fetch_concurrency,
+                saved: saved_fetch_concurrency,
+                default: default.fetch_concurrency,
+                flag: None,
+                apply: RESTART,
+                restart_pending: pending(
+                    None,
+                    saved_fetch_concurrency.unwrap_or(default.fetch_concurrency)
+                        != started.fetch_concurrency,
+                ),
+            },
+            job_idle_minutes: FieldView {
+                value: started.job_idle_minutes,
+                saved: saved_job_idle_minutes,
+                default: default.job_idle_minutes,
+                flag: None,
+                apply: RESTART,
+                restart_pending: pending(
+                    None,
+                    saved_job_idle_minutes.unwrap_or(default.job_idle_minutes)
+                        != started.job_idle_minutes,
+                ),
+            },
+            threads: FieldView {
+                value: started.threads,
+                saved: saved_threads.map(Some),
+                default: default.threads,
+                flag: threads_flag,
+                apply: RESTART,
+                restart_pending: pending(threads_flag, saved_threads != started.threads),
             },
             allowed_lrr_servers: FieldView {
                 value: allowed,
@@ -341,6 +392,10 @@ impl Settings {
                 (update.listen.is_some(), "listen"),
                 (update.device.is_some(), "device"),
                 (update.models_dir.is_some(), "models_dir"),
+                (update.cache_dir.is_some(), "cache_dir"),
+                (update.fetch_concurrency.is_some(), "fetch_concurrency"),
+                (update.job_idle_minutes.is_some(), "job_idle_minutes"),
+                (update.threads.is_some(), "threads"),
                 (update.inpaint.is_some(), "inpaint"),
             ] {
                 if set {
@@ -377,10 +432,14 @@ struct SettingsFields {
     listen: FieldView<String>,
     device: FieldView<&'static str>,
     models_dir: FieldView<String>,
+    cache_dir: FieldView<String>,
     inpaint: FieldView<bool>,
     inpaint_dilate: FieldView<usize>,
     cache_max_mb: FieldView<u64>,
     allow_public: FieldView<bool>,
+    fetch_concurrency: FieldView<usize>,
+    job_idle_minutes: FieldView<u64>,
+    threads: FieldView<Option<usize>>,
     allowed_lrr_servers: FieldView<Vec<String>>,
     check_updates: FieldView<bool>,
 }
@@ -433,5 +492,79 @@ mod tests {
         s.set_bound_addr(bound);
         assert_eq!(s.page_url(), "http://192.168.1.42:40000/settings");
         assert!(s.is_local(bound.ip()));
+    }
+
+    struct DummyRecognizer;
+
+    impl crate::engine::PageRecognizer for DummyRecognizer {
+        fn recognize(
+            &self,
+            _img: &image::DynamicImage,
+        ) -> anyhow::Result<crate::engine::PageResult> {
+            unreachable!()
+        }
+
+        fn ocr_version(&self) -> u32 {
+            1
+        }
+
+        fn device(&self) -> &str {
+            "cpu"
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_and_view_track_restart_pending_for_new_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let cache = Arc::new(Cache::new(dir.path(), 1, 1));
+        let jobs = Jobs::new(
+            Arc::new(DummyRecognizer),
+            Arc::clone(&cache),
+            crate::jobs::JobsConfig::default(),
+            reqwest::Client::new(),
+        );
+        let s = Arc::new(Settings::new(
+            &Config::default(),
+            Some(config_path.clone()),
+            Overrides::default(),
+            cache,
+        ));
+
+        let (saved, err) = s.read_saved();
+        assert!(err.is_none());
+        let initial = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(!initial.fields.cache_dir.restart_pending);
+        assert!(!initial.fields.fetch_concurrency.restart_pending);
+        assert!(!initial.fields.job_idle_minutes.restart_pending);
+        assert!(!initial.fields.threads.restart_pending);
+        assert_eq!(initial.fields.threads.value, None);
+
+        let new_cache = dir.path().join("custom-cache");
+        let update: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "cache_dir": new_cache,
+            "fetch_concurrency": 6,
+            "job_idle_minutes": 45,
+            "threads": 4
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(update).await.unwrap();
+
+        let (saved, err) = s.read_saved();
+        assert!(err.is_none());
+        let after = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(after.fields.cache_dir.restart_pending);
+        assert!(after.fields.fetch_concurrency.restart_pending);
+        assert!(after.fields.job_idle_minutes.restart_pending);
+        assert!(after.fields.threads.restart_pending);
+        assert_eq!(after.fields.threads.saved, Some(Some(4)));
+
+        let clear_threads: SettingsUpdate =
+            serde_json::from_value(serde_json::json!({ "threads": 0 })).unwrap();
+        Arc::clone(&s).apply(clear_threads).await.unwrap();
+        let (saved, err) = s.read_saved();
+        let cleared = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(!cleared.fields.threads.restart_pending);
+        assert_eq!(cleared.fields.threads.saved, None);
     }
 }

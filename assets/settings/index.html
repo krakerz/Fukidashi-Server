@@ -13,20 +13,22 @@
   <div class="shell">
     <header class="topbar">
       <div class="brand">
-        <img class="logo" src="/settings/icon.svg" alt="" width="44" height="44">
+        <img class="logo" src="/settings/icon.svg" alt="" width="36" height="36">
         <div class="brand-text">
           <div class="title-row">
             <h1>Fukidashi Server</h1>
             <span class="ver-pill">v<span id="st-version">-</span></span>
           </div>
-          <p class="config-path">
-            <svg class="ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
-            <span id="config-file">Loading configuration…</span>
-          </p>
-          <p class="config-path" id="log-path" hidden>
-            <svg class="ico-xs" viewBox="0 0 24 24" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
-            <span id="log-file"></span>
-          </p>
+          <div class="meta-paths">
+            <p class="config-path">
+              <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/></svg>
+              <span id="config-file">Loading configuration…</span>
+            </p>
+            <p class="config-path" id="log-path" hidden>
+              <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></svg>
+              <span id="log-file"></span>
+            </p>
+          </div>
         </div>
       </div>
 
@@ -36,27 +38,32 @@
           <span id="st-paused">-</span>
         </div>
         <div class="pill device-pill" title="Active compute device">
-          <svg class="ico-xs" viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>
+          <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="16" height="16" x="4" y="4" rx="2"/><rect width="6" height="6" x="9" y="9" rx="1"/><path d="M15 2v2"/><path d="M15 20v2"/><path d="M2 15h2"/><path d="M2 9h2"/><path d="M20 15h2"/><path d="M20 9h2"/><path d="M9 2v2"/><path d="M9 20v2"/></svg>
           <span id="st-device">-</span>
         </div>
       </div>
     </header>
 
     <div id="banner" class="banner" role="alert" hidden>
-      <svg class="ico-sm banner-ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
+      <svg class="ico-sm banner-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><path d="M12 9v4"/><path d="M12 17h.01"/></svg>
       <span id="banner-text"></span>
+    </div>
+
+    <div id="restart-banner" class="banner banner-warn" role="status" hidden>
+      <svg class="ico-sm banner-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
+      <span id="restart-banner-text"></span>
     </div>
 
     <form id="form" aria-label="Settings" novalidate>
       <div class="dashboard">
-        <!-- Left Rail: Live Telemetry & Controls -->
+        <!-- Left Rail: Live Telemetry & Updates -->
         <aside class="rail" aria-label="Live status and controls">
-          <!-- OCR Telemetry -->
+          <!-- OCR Engine -->
           <section class="card card-live ocr-card" aria-labelledby="h-ocr">
             <div class="card-head">
               <div class="card-title">
                 <span class="icon-box">
-                  <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></svg>
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><path d="M7 12h10"/></svg>
                 </span>
                 <h2 id="h-ocr">OCR Engine</h2>
               </div>
@@ -75,19 +82,19 @@
 
             <div class="card-actions">
               <button type="button" id="btn-pause" class="btn btn-block">
-                <svg id="ico-pause" class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>
-                <svg id="ico-play" class="ico-sm" viewBox="0 0 24 24" aria-hidden="true" hidden><polygon points="6 3 20 12 6 21 6 3"/></svg>
+                <svg id="ico-pause" class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="14" y="4" width="4" height="16" rx="1"/><rect x="6" y="4" width="4" height="16" rx="1"/></svg>
+                <svg id="ico-play" class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><polygon points="6 3 20 12 6 21 6 3"/></svg>
                 <span id="btn-pause-label">Pause OCR</span>
               </button>
             </div>
           </section>
 
-          <!-- Cache Telemetry -->
+          <!-- Cache Storage -->
           <section class="card card-live" aria-labelledby="h-cache-usage">
             <div class="card-head">
               <div class="card-title">
                 <span class="icon-box">
-                  <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M3 5v14a9 3 0 0 0 18 0V5"/><path d="M3 12a9 3 0 0 0 18 0"/></svg>
                 </span>
                 <h2 id="h-cache-usage">Cache Storage</h2>
               </div>
@@ -106,180 +113,26 @@
 
             <div class="card-actions">
               <button type="button" id="btn-clear" class="btn danger btn-block">
-                <svg class="ico-sm" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
+                <svg class="ico-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 6h18"/><path d="M19 6v14c0 1-1 2-2 2H7c-1 0-2-1-2-2V6"/><path d="M8 6V4c0-1 1-2 2-2h4c1 0 2 1 2 2v2"/><line x1="10" x2="10" y1="11" y2="17"/><line x1="14" x2="14" y1="11" y2="17"/></svg>
                 <span>Clear cache</span>
               </button>
 
               <div id="clear-confirm" class="confirm-box" hidden>
                 <p class="confirm-text">Delete all cached OCR results?</p>
                 <div class="confirm-actions">
-                  <button type="button" id="btn-clear-confirm" class="btn danger-solid">Confirm clear</button>
+                  <button type="button" id="btn-clear-confirm" class="btn danger-solid">Confirm</button>
                   <button type="button" id="btn-clear-cancel" class="btn ghost">Cancel</button>
                 </div>
               </div>
             </div>
           </section>
-        </aside>
-
-        <!-- Right Column: Configuration Panels -->
-        <div class="config-col">
-          <!-- Server -->
-          <section class="card" aria-labelledby="h-server">
-            <div class="card-head">
-              <div class="card-title">
-                <span class="icon-box">
-                  <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>
-                </span>
-                <div>
-                  <h2 id="h-server">Server</h2>
-                  <p class="card-sub">Network binding, compute backend, and model paths. Changes apply after a restart.</p>
-                </div>
-              </div>
-            </div>
-
-            <div class="field-grid">
-              <div class="field" id="field-listen">
-                <div class="field-head">
-                  <label for="listen">Listen address</label>
-                  <span class="badge restart" id="badge-listen"></span>
-                </div>
-                <input type="text" id="listen" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:8765">
-                <p class="note" id="note-listen"></p>
-              </div>
-
-              <div class="field" id="field-device">
-                <div class="field-head">
-                  <label for="device">Compute device</label>
-                  <span class="badge restart" id="badge-device"></span>
-                </div>
-                <div class="select-wrap">
-                  <select id="device">
-                    <option value="auto">auto</option>
-                    <option value="webgpu">webgpu</option>
-                    <option value="directml">directml</option>
-                    <option value="cpu">cpu</option>
-                  </select>
-                  <svg class="ico-sm select-chevron" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
-                </div>
-                <p class="note" id="note-device"></p>
-              </div>
-
-              <div class="field field-full" id="field-models_dir">
-                <div class="field-head">
-                  <label for="models_dir">Models folder</label>
-                  <span class="badge restart" id="badge-models_dir"></span>
-                </div>
-                <input type="text" id="models_dir" autocomplete="off" spellcheck="false" placeholder="/path/to/models">
-                <p class="note" id="note-models_dir"></p>
-              </div>
-
-              <div class="field field-toggle field-full" id="field-inpaint">
-                <div class="toggle-row">
-                  <div class="toggle-copy">
-                    <div class="field-head">
-                      <label for="inpaint">Erase text over artwork</label>
-                      <span class="badge restart" id="badge-inpaint"></span>
-                    </div>
-                    <p class="hint">Rebuild the background behind text on textured bubbles. Needs a GPU device and downloads a 109 MB model.</p>
-                  </div>
-                  <label class="switch" aria-label="Erase text over artwork">
-                    <input type="checkbox" id="inpaint" role="switch">
-                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-                  </label>
-                </div>
-                <p class="note" id="note-inpaint"></p>
-              </div>
-
-              <div class="field field-full" id="field-inpaint_dilate">
-                <div class="field-head">
-                  <label for="inpaint_dilate">Erase dilation</label>
-                  <span class="badge live" id="badge-inpaint_dilate"></span>
-                </div>
-                <div class="input-unit">
-                  <input type="number" id="inpaint_dilate" min="0" max="16" step="1" inputmode="numeric">
-                  <span class="unit-tag" aria-hidden="true">px</span>
-                </div>
-                <p class="hint">Extra pixels around detected text when erasing (0–16, default 5).</p>
-                <p class="note" id="note-inpaint_dilate"></p>
-              </div>
-            </div>
-          </section>
-
-          <!-- Cache Cap -->
-          <section class="card" aria-labelledby="h-cache">
-            <div class="card-head">
-              <div class="card-title">
-                <span class="icon-box">
-                  <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>
-                </span>
-                <div>
-                  <h2 id="h-cache">Cache Limit</h2>
-                  <p class="card-sub">Maximum disk space reserved for cached OCR results. Oldest entries are evicted automatically.</p>
-                </div>
-              </div>
-            </div>
-
-            <div class="field" id="field-cache_max_mb">
-              <div class="field-head">
-                <label for="cache_max_mb">Cache cap</label>
-                <span class="badge live" id="badge-cache_max_mb"></span>
-              </div>
-              <div class="input-unit">
-                <input type="number" id="cache_max_mb" min="1" step="1" inputmode="numeric">
-                <span class="unit-tag" aria-hidden="true">MB</span>
-              </div>
-              <p class="note" id="note-cache_max_mb"></p>
-            </div>
-          </section>
-
-          <!-- Access -->
-          <section class="card" aria-labelledby="h-access">
-            <div class="card-head">
-              <div class="card-title">
-                <span class="icon-box">
-                  <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
-                </span>
-                <div>
-                  <h2 id="h-access">Access Control</h2>
-                  <p class="card-sub">Restrict which clients and LANraragi servers are permitted to use this instance.</p>
-                </div>
-              </div>
-            </div>
-
-            <div class="field field-toggle" id="field-allow_public">
-              <div class="toggle-row">
-                <div class="toggle-copy">
-                  <div class="field-head">
-                    <label for="allow_public">Accept clients outside the LAN</label>
-                    <span class="badge live" id="badge-allow_public"></span>
-                  </div>
-                  <p class="hint">Allow API requests from public / non-private IP addresses.</p>
-                </div>
-                <label class="switch" aria-label="Accept clients outside the LAN">
-                  <input type="checkbox" id="allow_public" role="switch">
-                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-                </label>
-              </div>
-              <p class="note" id="note-allow_public"></p>
-            </div>
-
-            <div class="field" id="field-allowed_lrr_servers">
-              <div class="field-head">
-                <label for="allowed_lrr_servers">Allowed LANraragi servers</label>
-                <span class="badge live" id="badge-allowed_lrr_servers"></span>
-              </div>
-              <textarea id="allowed_lrr_servers" rows="4" spellcheck="false" placeholder="http://lanraragi.local:3000"></textarea>
-              <p class="hint">One URL per line. Leave empty to allow any server.</p>
-              <p class="note" id="note-allowed_lrr_servers"></p>
-            </div>
-          </section>
 
           <!-- Updates -->
-          <section class="card" aria-labelledby="h-updates">
+          <section class="card card-live" aria-labelledby="h-updates">
             <div class="card-head">
               <div class="card-title">
                 <span class="icon-box">
-                  <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
                 </span>
                 <div>
                   <h2 id="h-updates">Updates</h2>
@@ -291,7 +144,7 @@
             <div class="update-box">
               <div class="update-row">
                 <span class="update-status" id="update-status">-</span>
-                <button type="button" id="btn-update" class="btn">Check now</button>
+                <button type="button" id="btn-update" class="btn btn-sm">Check now</button>
               </div>
               <div id="update-progress" class="usage" hidden>
                 <div class="usage-meta">
@@ -308,10 +161,9 @@
               <div class="toggle-row">
                 <div class="toggle-copy">
                   <div class="field-head">
-                    <label for="check_updates">Check for updates at startup</label>
-                    <span class="badge live" id="badge-check_updates"></span>
+                    <label for="check_updates">Check at startup</label>
                   </div>
-                  <p class="hint">Silently check GitHub Releases when the server starts.</p>
+                  <p class="hint">Check GitHub Releases on launch.</p>
                 </div>
                 <label class="switch" aria-label="Check for updates at startup">
                   <input type="checkbox" id="check_updates" role="switch">
@@ -319,6 +171,218 @@
                 </label>
               </div>
               <p class="note" id="note-check_updates"></p>
+            </div>
+          </section>
+        </aside>
+
+        <!-- Right 2x2 Configuration Grid -->
+        <div class="config-grid">
+          <!-- Server & Compute -->
+          <section class="card" aria-labelledby="h-server">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-server">Server &amp; Compute</h2>
+                  <p class="card-sub">Network binding, compute backend, and model paths.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="field-grid">
+              <div class="field" id="field-listen">
+                <div class="field-head">
+                  <label for="listen">Listen address</label>
+                  <span class="badge restart" id="badge-listen" hidden></span>
+                </div>
+                <input type="text" id="listen" autocomplete="off" spellcheck="false" placeholder="127.0.0.1:8765">
+                <p class="note" id="note-listen"></p>
+              </div>
+
+              <div class="field" id="field-device">
+                <div class="field-head">
+                  <label for="device">Compute device</label>
+                  <span class="badge restart" id="badge-device" hidden></span>
+                </div>
+                <div class="select-wrap">
+                  <select id="device">
+                    <option value="auto">auto</option>
+                    <option value="webgpu">webgpu</option>
+                    <option value="directml">directml</option>
+                    <option value="cpu">cpu</option>
+                  </select>
+                  <svg class="ico-sm select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </div>
+                <p class="note" id="note-device"></p>
+              </div>
+
+              <div class="field" id="field-models_dir">
+                <div class="field-head">
+                  <label for="models_dir">Models folder</label>
+                  <span class="badge restart" id="badge-models_dir" hidden></span>
+                </div>
+                <input type="text" id="models_dir" autocomplete="off" spellcheck="false" placeholder="/path/to/models">
+                <p class="note" id="note-models_dir"></p>
+              </div>
+
+              <div class="field" id="field-threads">
+                <div class="field-head">
+                  <label for="threads">CPU threads</label>
+                  <span class="badge restart" id="badge-threads" hidden></span>
+                </div>
+                <input type="number" id="threads" min="0" max="256" step="1" inputmode="numeric" placeholder="Auto">
+                <p class="hint">0 or blank = Auto (1–256).</p>
+                <p class="note" id="note-threads"></p>
+              </div>
+            </div>
+          </section>
+
+          <!-- Storage & Performance -->
+          <section class="card" aria-labelledby="h-storage">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="22" x2="2" y1="12" y2="12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><line x1="6" x2="6.01" y1="16" y2="16"/><line x1="10" x2="10.01" y1="16" y2="16"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-storage">Storage &amp; Performance</h2>
+                  <p class="card-sub">Cache location, disk limit, and idle job retention.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="field-grid">
+              <div class="field field-full" id="field-cache_dir">
+                <div class="field-head">
+                  <label for="cache_dir">Cache directory</label>
+                  <span class="badge restart" id="badge-cache_dir" hidden></span>
+                </div>
+                <input type="text" id="cache_dir" autocomplete="off" spellcheck="false" placeholder="/path/to/cache">
+                <p class="note" id="note-cache_dir"></p>
+              </div>
+
+              <div class="field" id="field-cache_max_mb">
+                <div class="field-head">
+                  <label for="cache_max_mb">Cache cap</label>
+                </div>
+                <div class="input-unit">
+                  <input type="number" id="cache_max_mb" min="1" max="1048576" step="1" inputmode="numeric">
+                  <span class="unit-tag" aria-hidden="true">MB</span>
+                </div>
+                <p class="hint">Oldest entries evict automatically.</p>
+                <p class="note" id="note-cache_max_mb"></p>
+              </div>
+
+              <div class="field" id="field-job_idle_minutes">
+                <div class="field-head">
+                  <label for="job_idle_minutes">Job idle timeout</label>
+                  <span class="badge restart" id="badge-job_idle_minutes" hidden></span>
+                </div>
+                <div class="input-unit">
+                  <input type="number" id="job_idle_minutes" min="1" max="1440" step="1" inputmode="numeric">
+                  <span class="unit-tag" aria-hidden="true">min</span>
+                </div>
+                <p class="hint">Drop inactive jobs after 1–1440 min.</p>
+                <p class="note" id="note-job_idle_minutes"></p>
+              </div>
+            </div>
+          </section>
+
+          <!-- Inpainting -->
+          <section class="card" aria-labelledby="h-inpaint">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-inpaint">Inpainting</h2>
+                  <p class="card-sub">Text erasure over textured artwork and bubbles.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="field field-toggle" id="field-inpaint">
+              <div class="toggle-row">
+                <div class="toggle-copy">
+                  <div class="field-head">
+                    <label for="inpaint">Erase text over artwork</label>
+                    <span class="badge restart" id="badge-inpaint" hidden></span>
+                  </div>
+                  <p class="hint">Rebuilds background behind text. Needs GPU and downloads a 109 MB model.</p>
+                </div>
+                <label class="switch" aria-label="Erase text over artwork">
+                  <input type="checkbox" id="inpaint" role="switch">
+                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                </label>
+              </div>
+              <p class="note" id="note-inpaint"></p>
+            </div>
+
+            <div class="field" id="field-inpaint_dilate">
+              <div class="field-head">
+                <label for="inpaint_dilate">Erase dilation</label>
+              </div>
+              <div class="input-unit">
+                <input type="number" id="inpaint_dilate" min="0" max="16" step="1" inputmode="numeric">
+                <span class="unit-tag" aria-hidden="true">px</span>
+              </div>
+              <p class="hint">Extra pixels around detected text when erasing (0–16, default 5).</p>
+              <p class="note" id="note-inpaint_dilate"></p>
+            </div>
+          </section>
+
+          <!-- Network & LANraragi -->
+          <section class="card" aria-labelledby="h-network">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-network">Network &amp; LANraragi</h2>
+                  <p class="card-sub">Client access, fetch concurrency, and allowed servers.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="field-grid">
+              <div class="field field-toggle" id="field-allow_public">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="allow_public">Accept clients outside LAN</label>
+                    </div>
+                    <p class="hint">Allow non-private IP requests.</p>
+                  </div>
+                  <label class="switch" aria-label="Accept clients outside the LAN">
+                    <input type="checkbox" id="allow_public" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-allow_public"></p>
+              </div>
+
+              <div class="field" id="field-fetch_concurrency">
+                <div class="field-head">
+                  <label for="fetch_concurrency">Fetch concurrency</label>
+                  <span class="badge restart" id="badge-fetch_concurrency" hidden></span>
+                </div>
+                <input type="number" id="fetch_concurrency" min="1" max="32" step="1" inputmode="numeric">
+                <p class="hint">Parallel page fetches (1–32).</p>
+                <p class="note" id="note-fetch_concurrency"></p>
+              </div>
+
+              <div class="field field-full" id="field-allowed_lrr_servers">
+                <div class="field-head">
+                  <label for="allowed_lrr_servers">Allowed LANraragi servers</label>
+                </div>
+                <textarea id="allowed_lrr_servers" rows="2" spellcheck="false" placeholder="http://lanraragi.local:3000"></textarea>
+                <p class="hint">One URL per line. Leave empty to allow any server.</p>
+                <p class="note" id="note-allowed_lrr_servers"></p>
+              </div>
             </div>
           </section>
         </div>
