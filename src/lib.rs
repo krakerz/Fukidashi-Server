@@ -16,3 +16,4 @@ pub mod models;
 pub mod settings;
 #[cfg(feature = "tray")]
 pub mod tray;
+pub mod update;

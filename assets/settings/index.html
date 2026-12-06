@@ -273,6 +273,54 @@
               <p class="note" id="note-allowed_lrr_servers"></p>
             </div>
           </section>
+
+          <!-- Updates -->
+          <section class="card" aria-labelledby="h-updates">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-updates">Updates</h2>
+                  <p class="card-sub" id="update-subtitle">Checking release status…</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="update-box">
+              <div class="update-row">
+                <span class="update-status" id="update-status">-</span>
+                <button type="button" id="btn-update" class="btn">Check now</button>
+              </div>
+              <div id="update-progress" class="usage" hidden>
+                <div class="usage-meta">
+                  <span class="usage-label" id="update-progress-label">Downloading…</span>
+                  <strong class="usage-value" id="update-progress-text">0%</strong>
+                </div>
+                <div id="update-bar" class="progress-track" role="progressbar" aria-label="Update download" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
+                  <div id="update-bar-fill" class="progress-fill"></div>
+                </div>
+              </div>
+            </div>
+
+            <div class="field field-toggle" id="field-check_updates">
+              <div class="toggle-row">
+                <div class="toggle-copy">
+                  <div class="field-head">
+                    <label for="check_updates">Check for updates at startup</label>
+                    <span class="badge live" id="badge-check_updates"></span>
+                  </div>
+                  <p class="hint">Silently check GitHub Releases when the server starts.</p>
+                </div>
+                <label class="switch" aria-label="Check for updates at startup">
+                  <input type="checkbox" id="check_updates" role="switch">
+                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                </label>
+              </div>
+              <p class="note" id="note-check_updates"></p>
+            </div>
+          </section>
         </div>
       </div>
 

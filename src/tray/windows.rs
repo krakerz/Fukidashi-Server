@@ -23,6 +23,7 @@ enum UserEvent {
 
 pub(super) fn spawn(ctx: TrayContext) {
     let jobs = Arc::clone(&ctx.jobs);
+    let settings = Arc::clone(&ctx.settings);
     let shutdown = Arc::clone(&ctx.shutdown);
     let (tx, rx) = tokio::sync::oneshot::channel();
     let spawned = std::thread::Builder::new()
@@ -76,7 +77,7 @@ pub(super) fn spawn(ctx: TrayContext) {
             return; // the thread gave up and already logged why
         };
         tokio::select! {
-            () = refresh(jobs, proxy.clone()) => {}
+            () = refresh(jobs, settings, proxy.clone()) => {}
             () = shutdown.notified() => {
                 let _ = proxy.send_event(UserEvent::Shutdown);
             }
@@ -85,11 +86,15 @@ pub(super) fn spawn(ctx: TrayContext) {
 }
 
 /// Feeds the tray thread the server state until its event loop is gone.
-async fn refresh(jobs: Arc<crate::jobs::Jobs>, proxy: EventLoopProxy<UserEvent>) {
+async fn refresh(
+    jobs: Arc<crate::jobs::Jobs>,
+    settings: Arc<crate::settings::Settings>,
+    proxy: EventLoopProxy<UserEvent>,
+) {
     let mut ticker = tokio::time::interval(REFRESH);
     loop {
         ticker.tick().await;
-        let status = Status::read_async(&jobs).await;
+        let status = Status::read_async(&jobs, &settings).await;
         if proxy.send_event(UserEvent::Status(status)).is_err() {
             break;
         }
@@ -102,6 +107,7 @@ struct Ui {
     queue: MenuItem,
     pause: MenuItem,
     autostart: CheckMenuItem,
+    update: MenuItem,
     ids: Ids,
 }
 
@@ -110,11 +116,12 @@ struct Ids {
     logs: MenuId,
     pause: MenuId,
     autostart: MenuId,
+    update: MenuId,
     quit: MenuId,
 }
 
 impl Ids {
-    fn action(&self, id: &MenuId) -> Option<Action> {
+    fn action(&self, id: &MenuId, status: Option<&Status>) -> Option<Action> {
         if *id == self.settings {
             Some(Action::OpenSettings)
         } else if *id == self.logs {
@@ -123,6 +130,8 @@ impl Ids {
             Some(Action::TogglePause)
         } else if *id == self.autostart {
             Some(Action::ToggleAutostart)
+        } else if *id == self.update {
+            status.and_then(|s| s.update_item().and_then(|(_, act)| act))
         } else if *id == self.quit {
             Some(Action::Quit)
         } else {
@@ -152,6 +161,11 @@ impl App {
         let settings = MenuItem::new("Open settings", true, None);
         let logs = MenuItem::new("Open log folder", true, None);
         let autostart = CheckMenuItem::new("Start with system", true, status.autostart, None);
+        let (update_label, update_enabled) = status.update_item().map_or_else(
+            || ("Updates (source build)".into(), false),
+            |(l, a)| (l, a.is_some()),
+        );
+        let update = MenuItem::new(update_label, update_enabled, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
         menu.append_items(&[
@@ -163,6 +177,7 @@ impl App {
             &logs,
             &pause,
             &autostart,
+            &update,
             &PredefinedMenuItem::separator(),
             &quit,
         ])?;
@@ -177,6 +192,7 @@ impl App {
             logs: logs.id().clone(),
             pause: pause.id().clone(),
             autostart: autostart.id().clone(),
+            update: update.id().clone(),
             quit: quit.id().clone(),
         };
         Ok(Ui {
@@ -184,6 +200,7 @@ impl App {
             queue,
             pause,
             autostart,
+            update,
             ids,
         })
     }
@@ -196,6 +213,12 @@ impl App {
         ui.queue.set_text(status.queue_line());
         ui.pause.set_text(status.pause_label());
         ui.autostart.set_checked(status.autostart);
+        let (update_label, update_enabled) = status.update_item().map_or_else(
+            || ("Updates (source build)".into(), false),
+            |(l, a)| (l, a.is_some()),
+        );
+        ui.update.set_text(update_label);
+        ui.update.set_enabled(update_enabled);
         if let Err(e) = ui.icon.set_tooltip(Some(status.tooltip())) {
             warn!(error = %e, "cannot update the tray tooltip");
         }
@@ -229,7 +252,7 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         event_loop.set_control_flow(ControlFlow::Wait);
-        let status = Status::read(&self.ctx.jobs);
+        let status = Status::read(&self.ctx.jobs, &self.ctx.settings);
         match Self::build(&status) {
             Ok(ui) => {
                 self.ui = Some(ui);
@@ -249,10 +272,13 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Menu(e) => {
-                let action = self.ui.as_ref().and_then(|ui| ui.ids.action(&e.id));
+                let action = self
+                    .ui
+                    .as_ref()
+                    .and_then(|ui| ui.ids.action(&e.id, self.shown.as_ref()));
                 if let Some(action) = action {
                     perform(&self.ctx, action);
-                    self.show(Status::read(&self.ctx.jobs));
+                    self.show(Status::read(&self.ctx.jobs, &self.ctx.settings));
                 }
             }
             UserEvent::Click => perform(&self.ctx, Action::OpenSettings),

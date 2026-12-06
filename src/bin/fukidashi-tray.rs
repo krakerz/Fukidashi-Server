@@ -12,5 +12,10 @@ async fn main() -> Result<()> {
     let cli = TrayCli::parse();
     // Held until exit so the log file is flushed.
     let _log = logging::init(true);
-    app::run(cli.options, Command::Tray).await
+    if let Err(e) = app::run(cli.options, Command::Tray).await {
+        tracing::error!(error = %format!("{e:#}"), "startup failed");
+        drop(_log);
+        return Err(e);
+    }
+    Ok(())
 }

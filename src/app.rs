@@ -78,13 +78,16 @@ pub struct Options {
     /// Path of a config.toml (default: the user config directory).
     #[arg(long, global = true)]
     config: Option<PathBuf>,
+    /// Run without a system tray icon.
+    #[arg(long, global = true)]
+    pub headless: bool,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Run the server (the default).
+    /// Run the server without a system tray icon.
     Serve,
-    /// Run the server with a system tray icon.
+    /// Run the server with a system tray icon (the default when built with `tray`).
     Tray,
     /// Model management.
     Models {
@@ -211,12 +214,24 @@ async fn serve(
         let cache = Arc::clone(&cache);
         tokio::task::spawn_blocking(move || cache.enforce_cap()).await??;
     }
-    let settings = Arc::new(Settings::new(
+    let shutdown = Arc::new(Notify::new());
+    let settings = Arc::new(Settings::with_shutdown(
         &config,
         config_path,
         overrides,
         Arc::clone(&cache),
+        Arc::clone(&shutdown),
     ));
+    {
+        let updater = Arc::clone(settings.updater());
+        let _ = tokio::task::spawn_blocking(move || updater.clean_up_previous()).await;
+    }
+    if config.check_updates && settings.updater().is_bundle() {
+        let updater = Arc::clone(settings.updater());
+        tokio::spawn(async move {
+            let _ = updater.check(true).await;
+        });
+    }
     let jobs = Arc::new(Jobs::with_inpainter(
         engine,
         inpainter,
@@ -229,7 +244,6 @@ async fn serve(
         },
         lrr::http_client()?,
     ));
-    let shutdown = Arc::new(Notify::new());
     let app = api::router(AppState {
         jobs: Arc::clone(&jobs),
         settings: Arc::clone(&settings),

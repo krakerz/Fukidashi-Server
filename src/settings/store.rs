@@ -27,6 +27,7 @@ pub(super) struct SettingsUpdate {
     pub(super) allowed_lrr_servers: Option<Vec<String>>,
     pub(super) inpaint: Option<bool>,
     pub(super) inpaint_dilate: Option<usize>,
+    pub(super) check_updates: Option<bool>,
 }
 
 impl SettingsUpdate {
@@ -104,6 +105,9 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(v) = update.inpaint_dilate {
         doc["inpaint_dilate"] = toml_edit::value(i64::try_from(v)?);
     }
+    if let Some(v) = update.check_updates {
+        doc["check_updates"] = toml_edit::value(v);
+    }
     if let Some(list) = &update.allowed_lrr_servers {
         let array: Array = list.iter().map(String::as_str).collect();
         doc["allowed_lrr_servers"] = toml_edit::value(array);
@@ -128,6 +132,7 @@ mod tests {
             allowed_lrr_servers: Some(vec!["http://a:3000".into()]),
             inpaint: None,
             inpaint_dilate: None,
+            check_updates: None,
         }
     }
 

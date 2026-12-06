@@ -799,7 +799,7 @@ checksum = "42703706b716c37f96a77aea830392ad231f44c9e9a67872fa5548707e11b11c"
 
 [[package]]
 name = "fukidashi-server"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -815,6 +815,7 @@ dependencies = [
  "open",
  "ort",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",

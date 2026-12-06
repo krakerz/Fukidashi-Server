@@ -29,7 +29,7 @@ impl FukidashiTray {
     fn perform(&mut self, action: Action) {
         perform(&self.ctx, action);
         // Show the new state at once; the refresh loop would take up to REFRESH.
-        self.status = Status::read(&self.ctx.jobs);
+        self.status = Status::read(&self.ctx.jobs, &self.ctx.settings);
     }
 
     fn pixmap(&self, size: IconSize) -> Icon {
@@ -77,7 +77,7 @@ impl Tray for FukidashiTray {
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let s = &self.status;
-        vec![
+        let mut items = vec![
             Self::item(Status::version_line(), false, None),
             Self::item(s.device_line(), false, None),
             Self::item(s.queue_line(), false, None),
@@ -92,15 +92,20 @@ impl Tray for FukidashiTray {
                 ..Default::default()
             }
             .into(),
-            MenuItem::Separator,
-            Self::item("Quit".into(), true, Some(Action::Quit)),
-        ]
+        ];
+        if let Some((label, action)) = s.update_item() {
+            items.push(Self::item(label, action.is_some(), action));
+        }
+        items.push(MenuItem::Separator);
+        items.push(Self::item("Quit".into(), true, Some(Action::Quit)));
+        items
     }
 }
 
 pub(super) async fn run(ctx: TrayContext) {
     let jobs = ctx.jobs.clone();
-    let initial = Status::read_async(&jobs).await;
+    let settings = ctx.settings.clone();
+    let initial = Status::read_async(&jobs, &settings).await;
     let tray = FukidashiTray {
         status: initial.clone(),
         ctx,
@@ -117,7 +122,7 @@ pub(super) async fn run(ctx: TrayContext) {
     let mut last = initial;
     loop {
         ticker.tick().await;
-        let status = Status::read_async(&jobs).await;
+        let status = Status::read_async(&jobs, &settings).await;
         if status != last {
             if handle.update(|t| t.status = status.clone()).await.is_none() {
                 break;

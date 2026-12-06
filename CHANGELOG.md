@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-12-06
+
+### Added
+- In-app self-update from Ed25519-signed GitHub releases (`GET`/`POST /v1/settings/update`, Updates card in `/settings`, tray menu actions, `check_updates` setting, and CI `.sig` signing).
+
+### Changed
+- `fukidashi-server` now starts in system tray mode by default when built with `tray`; pass `--headless` or `fukidashi-server serve` for headless mode.
+
+### Fixed
+- Startup failures in tray mode (`fukidashi-server` and `fukidashi-tray`) are now logged and flushed to the log file before exiting.
+
 ## [0.3.0] — 2026-12-05
 
 ### Added

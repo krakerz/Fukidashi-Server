@@ -1,7 +1,8 @@
 'use strict';
 
-const KEYS = ['listen', 'device', 'models_dir', 'inpaint', 'inpaint_dilate', 'cache_max_mb', 'allow_public', 'allowed_lrr_servers'];
+const KEYS = ['listen', 'device', 'models_dir', 'inpaint', 'inpaint_dilate', 'cache_max_mb', 'allow_public', 'allowed_lrr_servers', 'check_updates'];
 const POLL_MS = 3000;
+const UPDATE_POLL_MS = 250;
 const CLEAR_CONFIRM_MS = 4000;
 
 const $ = (id) => document.getElementById(id);
@@ -11,6 +12,8 @@ const baseline = {};
 let lastView = null;
 let paused = false;
 let clearTimer = null;
+let updateAction = 'check';
+let updatePollTimer = null;
 
 async function api(method, url, body) {
   const options = { method, headers: {} };
@@ -36,6 +39,7 @@ function readInput(key) {
   switch (key) {
     case 'allow_public':
     case 'inpaint':
+    case 'check_updates':
       return el.checked;
     case 'inpaint_dilate':
     case 'cache_max_mb':
@@ -52,6 +56,7 @@ function writeInput(key, value) {
   switch (key) {
     case 'allow_public':
     case 'inpaint':
+    case 'check_updates':
       el.checked = Boolean(value);
       break;
     case 'allowed_lrr_servers':
@@ -238,6 +243,139 @@ async function load() {
   } catch (e) {
     setMessage(`Cannot load settings: ${e.message}`, true);
   }
+  await loadUpdate();
+}
+
+function formatMbText(bytes) {
+  return (bytes / 1048576).toFixed(1);
+}
+
+function setUpdatePolling(active) {
+  if (active && updatePollTimer === null) {
+    updatePollTimer = setInterval(loadUpdate, UPDATE_POLL_MS);
+  } else if (!active && updatePollTimer !== null) {
+    clearInterval(updatePollTimer);
+    updatePollTimer = null;
+  }
+}
+
+function renderUpdate(u) {
+  $('update-subtitle').textContent = `Version ${u.current_version} · ${u.install_kind}`;
+  const btn = $('btn-update');
+  const statusEl = $('update-status');
+  const prog = $('update-progress');
+  const bar = $('update-bar');
+  const fill = $('update-bar-fill');
+  const progText = $('update-progress-text');
+
+  statusEl.classList.remove('error');
+  btn.classList.remove('primary');
+  prog.hidden = true;
+  let polling = false;
+
+  switch (u.status) {
+    case 'unsupported':
+      statusEl.textContent = u.reason || 'Updates are only available for installed builds.';
+      btn.textContent = 'Check now';
+      btn.disabled = true;
+      $('check_updates').disabled = true;
+      updateAction = 'check';
+      break;
+    case 'checking':
+      statusEl.textContent = 'Checking for updates…';
+      btn.textContent = 'Checking…';
+      btn.disabled = true;
+      updateAction = 'check';
+      polling = true;
+      break;
+    case 'up_to_date':
+      statusEl.textContent = 'Up to date.';
+      btn.textContent = 'Check now';
+      btn.disabled = false;
+      updateAction = 'check';
+      break;
+    case 'available':
+      statusEl.textContent = `Version ${u.version} is available.`;
+      btn.textContent = `Update to ${u.version}`;
+      btn.disabled = !u.signing_configured;
+      btn.classList.add('primary');
+      if (!u.signing_configured) {
+        statusEl.textContent = `Version ${u.version} is available (signing key not configured in this build).`;
+      }
+      updateAction = 'install';
+      break;
+    case 'downloading': {
+      statusEl.textContent = `Downloading ${u.version}…`;
+      btn.textContent = 'Downloading…';
+      btn.disabled = true;
+      prog.hidden = false;
+      $('update-progress-label').textContent = `Downloading ${u.version}`;
+      if (u.total > 0) {
+        const pct = Math.min(100, Math.round((u.received / u.total) * 100));
+        progText.textContent = `${pct}% · ${formatMbText(u.received)} / ${formatMbText(u.total)} MB`;
+        bar.setAttribute('aria-valuemax', String(u.total));
+        bar.setAttribute('aria-valuenow', String(u.received));
+        fill.style.width = `${pct}%`;
+      } else {
+        progText.textContent = `${formatMbText(u.received)} MB`;
+        bar.setAttribute('aria-valuenow', '0');
+        fill.style.width = '100%';
+      }
+      updateAction = 'install';
+      polling = true;
+      break;
+    }
+    case 'extracting':
+      statusEl.textContent = `Installing ${u.version}…`;
+      btn.textContent = 'Installing…';
+      btn.disabled = true;
+      updateAction = 'install';
+      polling = true;
+      break;
+    case 'ready_to_restart':
+      statusEl.textContent = `Updated to ${u.version}. Restart to apply.`;
+      btn.textContent = 'Restart now';
+      btn.disabled = false;
+      btn.classList.add('primary');
+      updateAction = 'restart';
+      break;
+    case 'failed':
+      statusEl.textContent = `Update failed: ${u.message}`;
+      statusEl.classList.add('error');
+      btn.textContent = 'Retry';
+      btn.disabled = false;
+      updateAction = 'check';
+      break;
+    default:
+      statusEl.textContent = 'Ready to check.';
+      btn.textContent = 'Check now';
+      btn.disabled = false;
+      updateAction = 'check';
+  }
+  setUpdatePolling(polling);
+}
+
+async function loadUpdate() {
+  try {
+    renderUpdate(await api('GET', '/v1/settings/update'));
+  } catch {
+    // ignore transient poll errors
+  }
+}
+
+async function runUpdateAction() {
+  const btn = $('btn-update');
+  btn.disabled = true;
+  try {
+    const view = await api('POST', '/v1/settings/update', { action: updateAction });
+    renderUpdate(view);
+    if (updateAction === 'restart') {
+      setMessage('Restarting server…', false);
+    }
+  } catch (e) {
+    setMessage(e.message, true);
+    await loadUpdate();
+  }
 }
 
 async function poll() {
@@ -333,6 +471,7 @@ $('btn-clear').addEventListener('click', showClearConfirm);
 $('btn-clear-confirm').addEventListener('click', confirmClearCache);
 $('btn-clear-cancel').addEventListener('click', hideClearConfirm);
 $('btn-pause').addEventListener('click', togglePause);
+$('btn-update').addEventListener('click', runUpdateAction);
 
 load();
 setInterval(poll, POLL_MS);
