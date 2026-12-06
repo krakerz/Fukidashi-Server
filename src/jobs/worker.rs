@@ -12,7 +12,7 @@ use super::Inner;
 use super::scheduler::{Fetched, PageId, State};
 use super::types::{BookInfo, CleanError, ImageError};
 use crate::cache::BookKey;
-use crate::engine::inpaint::{Inpainter, Patch};
+use crate::engine::inpaint::{CleanSpec, Inpainter, Patch};
 use crate::engine::{PageRecognizer, PageResult};
 use crate::lrr::{ApiKey, LrrError, LrrSource};
 
@@ -296,27 +296,13 @@ impl Inner {
         if let Some(patches) = cached {
             return Ok(patches);
         }
-        let bytes = source.fetch(url).await?;
-        let cache = Arc::clone(&self.cache);
         let page = Arc::clone(page);
-        tokio::task::spawn_blocking(move || {
-            let start = Instant::now();
-            let img = image::load_from_memory(&bytes)
-                .map_err(|e| {
-                    debug!(error = %e, "image decode failed");
-                    CleanError::Unsupported
-                })?
-                .to_rgb8();
+        let cache = Arc::clone(&self.cache);
+        self.clean_with(index, source, url, move |img| {
             let patches = inpainter.clean(&img, &page.regions, dilate).map_err(|e| {
                 warn!(error = %e, "inpainting failed");
                 CleanError::Inference
             })?;
-            info!(
-                page = index,
-                ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
-                patches = patches.len(),
-                "page cleaned"
-            );
             if let Err(e) = cache.put_clean(&key, index, dilate, &patches) {
                 warn!(error = %e, "cannot cache patches");
             }
@@ -325,6 +311,56 @@ impl Inner {
             {
                 warn!(error = %e, "cache size check failed");
             }
+            Ok(patches)
+        })
+        .await
+    }
+
+    /// Downloads the page and inpaints caller-specified [`CleanSpec`]s (not cached).
+    pub(super) async fn clean_page_specs(
+        &self,
+        inpainter: Arc<dyn Inpainter>,
+        index: usize,
+        source: LrrSource,
+        url: &str,
+        specs: Vec<CleanSpec>,
+    ) -> Result<Vec<Patch>, CleanError> {
+        let dilate = self.cfg.inpaint_dilate.load(Ordering::Relaxed);
+        self.clean_with(index, source, url, move |img| {
+            inpainter.clean_specs(&img, &specs, dilate).map_err(|e| {
+                warn!(error = %e, "inpainting failed");
+                CleanError::Inference
+            })
+        })
+        .await
+    }
+
+    async fn clean_with<F>(
+        &self,
+        index: usize,
+        source: LrrSource,
+        url: &str,
+        work: F,
+    ) -> Result<Vec<Patch>, CleanError>
+    where
+        F: FnOnce(image::RgbImage) -> Result<Vec<Patch>, CleanError> + Send + 'static,
+    {
+        let bytes = source.fetch(url).await?;
+        tokio::task::spawn_blocking(move || {
+            let start = Instant::now();
+            let img = image::load_from_memory(&bytes)
+                .map_err(|e| {
+                    debug!(error = %e, "image decode failed");
+                    CleanError::Unsupported
+                })?
+                .to_rgb8();
+            let patches = work(img)?;
+            info!(
+                page = index,
+                ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+                patches = patches.len(),
+                "page cleaned"
+            );
             Ok(patches)
         })
         .await

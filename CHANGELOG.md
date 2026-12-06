@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-12-05
+
+### Added
+- `POST /v1/books/{job_id}/pages/{index}/clean` endpoint accepting per-region patch box, mask, and force-inpaint overrides for two-pass client layout workflows.
+- `?force=true` query parameter on `GET /v1/books/{job_id}/pages/{index}/clean` to inpaint all detected regions including flat light bubbles.
+
+### Fixed
+- `POST /v1/books/{job_id}/pages/{index}/clean` with `force: true` dropping regions that had no detected text mask instead of deriving a contrast-based stroke mask.
+
 ## [0.2.0] — 2026-12-05
 
 ### Added

@@ -17,7 +17,7 @@ use axum::{Json, Router};
 use fukidashi_server::api::{AppState, router};
 use fukidashi_server::cache::Cache;
 use fukidashi_server::config::{Config, Overrides};
-use fukidashi_server::engine::inpaint::{Inpainter, Patch};
+use fukidashi_server::engine::inpaint::{CleanSpec, Inpainter, Patch};
 use fukidashi_server::engine::mask::Mask;
 use fukidashi_server::engine::{OCR_VERSION, PageRecognizer, PageResult, Region};
 use fukidashi_server::jobs::{Jobs, JobsConfig};
@@ -93,6 +93,23 @@ impl Inpainter for FakeInpainter {
             .map(|r| Patch {
                 id: r.id,
                 bbox: r.bbox,
+                png: "UE5H".into(),
+            })
+            .collect())
+    }
+
+    fn clean_specs(
+        &self,
+        page: &RgbImage,
+        specs: &[CleanSpec],
+        _extra_dilate: usize,
+    ) -> anyhow::Result<Vec<Patch>> {
+        self.calls.lock().unwrap().push(page.dimensions());
+        Ok(specs
+            .iter()
+            .map(|s| Patch {
+                id: s.id,
+                bbox: s.patch_box,
                 png: "UE5H".into(),
             })
             .collect())
@@ -230,16 +247,20 @@ async fn get_json(app: &Router, uri: &str) -> (StatusCode, Value) {
     send(app, Request::get(uri).body(Body::empty()).unwrap()).await
 }
 
-async fn open(app: &Router, lrr: &str, id: &str, page: usize, key: Value) -> (StatusCode, Value) {
-    let body = json!({ "lrr_url": lrr, "archive_id": id, "page": page, "api_key": key });
+async fn post_json(app: &Router, uri: &str, body: Value) -> (StatusCode, Value) {
     send(
         app,
-        Request::post("/v1/books")
+        Request::post(uri)
             .header(CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
             .unwrap(),
     )
     .await
+}
+
+async fn open(app: &Router, lrr: &str, id: &str, page: usize, key: Value) -> (StatusCode, Value) {
+    let body = json!({ "lrr_url": lrr, "archive_id": id, "page": page, "api_key": key });
+    post_json(app, "/v1/books", body).await
 }
 
 #[tokio::test]
@@ -338,6 +359,48 @@ async fn clean_is_refused_outside_the_lan() {
     );
     let (status, _) = get_json(&t.app, "/v1/books/x/pages/0/clean").await;
     assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn post_clean_uses_custom_boxes_and_skips_cache() {
+    let (lrr, _) = start_lrr().await;
+    let fake = Arc::new(FakeInpainter::default());
+    let t = test_app_with(
+        "127.0.0.1:5000",
+        Some(Arc::clone(&fake) as Arc<dyn Inpainter>),
+    );
+    let (_, book) = open(&t.app, &lrr, "arc1", 2, Value::Null).await;
+    let job = book["job_id"].as_str().unwrap();
+    let uri = format!("/v1/books/{job}/pages/2/clean?wait=10");
+
+    // Empty regions list skips downloading/inpainting altogether.
+    let (s, empty) = post_json(&t.app, &uri, json!({ "regions": [] })).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(empty["patches"], json!([]));
+    assert!(fake.calls.lock().unwrap().is_empty());
+
+    // Custom box override returns a patch at the requested box without touching GET cache.
+    let (s, custom) = post_json(
+        &t.app,
+        &uri,
+        json!({ "regions": [{ "id": 1, "box": [2, 3, 10, 11], "force": true }] }),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        custom["patches"],
+        json!([{ "id": 1, "box": [2, 3, 10, 11], "png": "UE5H" }])
+    );
+    assert_eq!(fake.calls.lock().unwrap().len(), 1);
+
+    // GET .../clean?force=true also runs clean_specs without reading/writing GET cache.
+    let (s, forced_get) = get_json(&t.app, &format!("{uri}&force=true")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        forced_get["patches"],
+        json!([{ "id": 1, "box": [0, 0, 1, 1], "png": "UE5H" }])
+    );
+    assert_eq!(fake.calls.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]

@@ -15,7 +15,10 @@ use tracing::{Level, info_span};
 
 use crate::engine::PageResult;
 use crate::engine::inpaint::{INPAINT_VERSION, Patch};
-use crate::jobs::{CleanError, CleanWait, ImageError, Jobs, JobsError, PageIntent, PageWait};
+use crate::engine::mask::Mask;
+use crate::jobs::{
+    CleanError, CleanRegionInput, CleanWait, ImageError, Jobs, JobsError, PageIntent, PageWait,
+};
 use crate::lan;
 use crate::lrr::{ApiKey, LrrError, normalize_base};
 use crate::settings::{self, Settings};
@@ -152,7 +155,10 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/books", post(open_book))
         .route("/v1/books/{job_id}/pages/{index}", get(get_page))
-        .route("/v1/books/{job_id}/pages/{index}/clean", get(get_clean))
+        .route(
+            "/v1/books/{job_id}/pages/{index}/clean",
+            get(get_clean).post(post_clean),
+        )
         .route("/v1/books/{job_id}/pages", get(pages_since))
         .route("/v1/ocr/image", post(ocr_image))
         .route_layer(middleware::from_fn_with_state(
@@ -244,6 +250,8 @@ struct WaitQuery {
     since: Option<u64>,
     /// `1` or `true`: a speculative page request, see [`PageIntent::Prefetch`].
     prefetch: Option<String>,
+    /// `1` or `true`: bypass flat-light bubble skip on `GET .../clean`.
+    force: Option<String>,
 }
 
 impl WaitQuery {
@@ -258,6 +266,10 @@ impl WaitQuery {
             Some("1" | "true") => PageIntent::Prefetch,
             _ => PageIntent::Focus,
         }
+    }
+
+    fn force(&self) -> bool {
+        matches!(self.force.as_deref(), Some("1" | "true"))
     }
 }
 
@@ -293,33 +305,77 @@ struct CleanResponse {
     patches: Vec<Patch>,
 }
 
+#[derive(Deserialize)]
+struct CleanRequest {
+    regions: Vec<CleanRegionRequest>,
+}
+
+#[derive(Deserialize)]
+struct CleanRegionRequest {
+    id: usize,
+    #[serde(rename = "box")]
+    bbox: Option<[i32; 4]>,
+    mask: Option<Mask>,
+    #[serde(default)]
+    force: bool,
+}
+
 async fn get_clean(
     State(state): State<AppState>,
     Path((job_id, index)): Path<(String, usize)>,
     Query(q): Query<WaitQuery>,
 ) -> Result<Response, ApiError> {
-    Ok(
-        match state
+    clean_response(
+        index,
+        state
             .jobs
-            .clean(&job_id, index, q.wait(), q.intent())
-            .await?
-        {
-            CleanWait::Ready(patches) => Json(CleanResponse {
-                index,
-                inpaint_version: INPAINT_VERSION,
-                patches,
-            })
-            .into_response(),
-            CleanWait::Pending { position } => (
-                StatusCode::ACCEPTED,
-                Json(PendingPageResponse {
-                    status: "pending",
-                    position,
-                }),
-            )
-                .into_response(),
-        },
+            .clean(&job_id, index, q.wait(), q.intent(), q.force())
+            .await?,
     )
+}
+
+async fn post_clean(
+    State(state): State<AppState>,
+    Path((job_id, index)): Path<(String, usize)>,
+    Query(q): Query<WaitQuery>,
+    Json(req): Json<CleanRequest>,
+) -> Result<Response, ApiError> {
+    let inputs = req
+        .regions
+        .into_iter()
+        .map(|r| CleanRegionInput {
+            id: r.id,
+            bbox: r.bbox,
+            mask: r.mask,
+            force: r.force,
+        })
+        .collect();
+    clean_response(
+        index,
+        state
+            .jobs
+            .clean_custom(&job_id, index, q.wait(), q.intent(), inputs)
+            .await?,
+    )
+}
+
+fn clean_response(index: usize, wait: CleanWait) -> Result<Response, ApiError> {
+    Ok(match wait {
+        CleanWait::Ready(patches) => Json(CleanResponse {
+            index,
+            inpaint_version: INPAINT_VERSION,
+            patches,
+        })
+        .into_response(),
+        CleanWait::Pending { position } => (
+            StatusCode::ACCEPTED,
+            Json(PendingPageResponse {
+                status: "pending",
+                position,
+            }),
+        )
+            .into_response(),
+    })
 }
 
 #[derive(Serialize)]

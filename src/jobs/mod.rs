@@ -24,7 +24,8 @@ use scheduler::{Job, PageId, State};
 use worker::read_page;
 
 use crate::cache::{BookKey, Cache};
-use crate::engine::inpaint::Inpainter;
+use crate::engine::inpaint::{CleanSpec, Inpainter, Patch};
+use crate::engine::mask::Mask;
 use crate::engine::{PageRecognizer, PageResult};
 use crate::lrr::{ApiKey, LrrError, LrrSource};
 
@@ -312,7 +313,100 @@ impl Jobs {
         index: usize,
         wait: Duration,
         intent: PageIntent,
+        force: bool,
     ) -> Result<CleanWait, CleanError> {
+        self.run_clean(
+            job_id,
+            index,
+            wait,
+            intent,
+            move |inner, inpainter, page, key, source, url| async move {
+                if page.error.is_some() {
+                    return Ok(Vec::new());
+                }
+                if force {
+                    let specs: Vec<CleanSpec> = page
+                        .regions
+                        .iter()
+                        .map(|r| CleanSpec {
+                            id: r.id,
+                            patch_box: r.bbox,
+                            mask_box: r.bbox,
+                            mask: r.mask.clone(),
+                            force: true,
+                        })
+                        .collect();
+                    if specs.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    return inner
+                        .clean_page_specs(inpainter, index, source, &url, specs)
+                        .await;
+                }
+                if page.regions.iter().all(|r| r.mask.is_none()) {
+                    return Ok(Vec::new());
+                }
+                inner
+                    .clean_page(inpainter, &page, key, index, source, &url)
+                    .await
+            },
+        )
+        .await
+    }
+
+    /// Inpaints caller-specified regions/masks for a page (waits for OCR like [`Jobs::clean`],
+    /// never reads or writes the `GET .../clean` disk cache).
+    ///
+    /// # Errors
+    /// [`CleanError`]: inpainting off, unknown job, bad index, failed download or inference.
+    pub async fn clean_custom(
+        &self,
+        job_id: &str,
+        index: usize,
+        wait: Duration,
+        intent: PageIntent,
+        inputs: Vec<CleanRegionInput>,
+    ) -> Result<CleanWait, CleanError> {
+        self.run_clean(
+            job_id,
+            index,
+            wait,
+            intent,
+            |inner, inpainter, page, _key, source, url| async move {
+                if page.error.is_some() {
+                    return Ok(Vec::new());
+                }
+                let specs = resolve_clean_specs(&page, inputs);
+                if specs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                inner
+                    .clean_page_specs(inpainter, index, source, &url, specs)
+                    .await
+            },
+        )
+        .await
+    }
+
+    async fn run_clean<F, Fut>(
+        &self,
+        job_id: &str,
+        index: usize,
+        wait: Duration,
+        intent: PageIntent,
+        f: F,
+    ) -> Result<CleanWait, CleanError>
+    where
+        F: FnOnce(
+            Arc<Inner>,
+            Arc<dyn Inpainter>,
+            Arc<PageResult>,
+            BookKey,
+            LrrSource,
+            String,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<Vec<Patch>, CleanError>>,
+    {
         let Some(inpainter) = self.inner.inpainter.clone() else {
             return Err(CleanError::Disabled);
         };
@@ -320,9 +414,6 @@ impl Jobs {
             PageWait::Ready(page) => page,
             PageWait::Pending { position } => return Ok(CleanWait::Pending { position }),
         };
-        if page.error.is_some() || page.regions.iter().all(|r| r.mask.is_none()) {
-            return Ok(CleanWait::Ready(Vec::new()));
-        }
         let (key, source, url) = {
             let mut state = self.inner.lock();
             let job = state.job_mut(job_id).ok_or(JobsError::JobNotFound)?;
@@ -335,9 +426,7 @@ impl Jobs {
         };
         let patches = {
             let _turn = gate.lock().await;
-            self.inner
-                .clean_page(inpainter, &page, key, index, source, &url)
-                .await
+            f(Arc::clone(&self.inner), inpainter, page, key, source, url).await
         };
         self.inner
             .cleaning
@@ -461,6 +550,59 @@ impl Drop for WaiterGuard {
             state.explicit.retain(|p| *p != self.id);
         }
     }
+}
+
+/// Caller override for one region in `POST /v1/books/{job_id}/pages/{index}/clean`.
+#[derive(Debug, Clone)]
+pub struct CleanRegionInput {
+    pub id: usize,
+    pub bbox: Option<[i32; 4]>,
+    pub mask: Option<Mask>,
+    pub force: bool,
+}
+
+fn resolve_clean_specs(page: &PageResult, inputs: Vec<CleanRegionInput>) -> Vec<CleanSpec> {
+    inputs
+        .into_iter()
+        .filter_map(|input| {
+            let region = page.regions.iter().find(|r| r.id == input.id);
+            match (region, input.mask) {
+                (Some(r), Some(mask)) => {
+                    let bbox = input.bbox.unwrap_or(r.bbox);
+                    Some(CleanSpec {
+                        id: input.id,
+                        patch_box: bbox,
+                        mask_box: bbox,
+                        mask: Some(mask),
+                        force: input.force,
+                    })
+                }
+                (Some(r), None) => {
+                    if r.mask.is_none() && !input.force {
+                        return None;
+                    }
+                    Some(CleanSpec {
+                        id: input.id,
+                        patch_box: input.bbox.unwrap_or(r.bbox),
+                        mask_box: r.bbox,
+                        mask: r.mask.clone(),
+                        force: input.force,
+                    })
+                }
+                (None, Some(mask)) => {
+                    let bbox = input.bbox?;
+                    Some(CleanSpec {
+                        id: input.id,
+                        patch_box: bbox,
+                        mask_box: bbox,
+                        mask: Some(mask),
+                        force: input.force,
+                    })
+                }
+                (None, None) => None,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
