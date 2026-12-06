@@ -18,7 +18,7 @@ use tracing::debug;
 
 use super::Region;
 use super::device::{self, Provider};
-use super::mask::dilate;
+use super::mask::{Mask, dilate};
 use crate::models;
 
 /// Version of the model and the window/paste-back recipe; keys the clean-patch cache.
@@ -73,6 +73,21 @@ pub struct Patch {
     pub png: String,
 }
 
+/// One region to inpaint when the caller overrides the patch box, mask, or texture check.
+#[derive(Debug, Clone)]
+pub struct CleanSpec {
+    pub id: usize,
+    /// Output patch bounds `[l, t, r, b]` in page pixels.
+    pub patch_box: [i32; 4],
+    /// Bounds `[l, t, r, b]` in page pixels where `mask` is positioned.
+    pub mask_box: [i32; 4],
+    /// Text-pixel mask (`255` = erase). When `None` and `force` is `true`, a contrast-based
+    /// foreground mask is derived from the page pixels inside `mask_box`.
+    pub mask: Option<Mask>,
+    /// Bypass the flat-light texture check and always return a patch.
+    pub force: bool,
+}
+
 /// Anything that can clean the textured regions of a page (LaMa, or a fake in tests).
 pub trait Inpainter: Send + Sync {
     /// One patch per textured region that has a mask; plain bubbles give none.
@@ -81,6 +96,32 @@ pub trait Inpainter: Send + Sync {
     /// Inference or PNG encoding failed.
     fn clean(&self, page: &RgbImage, regions: &[Region], extra_dilate: usize)
     -> Result<Vec<Patch>>;
+
+    /// One patch per caller-specified [`CleanSpec`].
+    ///
+    /// # Errors
+    /// Inference or PNG encoding failed.
+    fn clean_specs(
+        &self,
+        page: &RgbImage,
+        specs: &[CleanSpec],
+        extra_dilate: usize,
+    ) -> Result<Vec<Patch>> {
+        let regions: Vec<Region> = specs
+            .iter()
+            .map(|s| Region {
+                id: s.id,
+                bbox: s.mask_box,
+                vertical: false,
+                text: String::new(),
+                conf: 1.0,
+                lines: Vec::new(),
+                mask: s.mask.clone(),
+                bubble: None,
+            })
+            .collect();
+        self.clean(page, &regions, extra_dilate)
+    }
 }
 
 /// The LaMa session; one page at a time.
@@ -133,6 +174,17 @@ impl Inpainter for LamaInpainter {
             self.run(img, mask)
         })
     }
+
+    fn clean_specs(
+        &self,
+        page: &RgbImage,
+        specs: &[CleanSpec],
+        extra_dilate: usize,
+    ) -> Result<Vec<Patch>> {
+        clean_with_specs(page, specs, extra_dilate, &mut |img, mask| {
+            self.run(img, mask)
+        })
+    }
 }
 
 /// A region's text mask at its box size, with the box it sits at.
@@ -143,13 +195,18 @@ struct BoxMask {
 }
 
 impl BoxMask {
-    fn new(region: &Region) -> Option<Self> {
-        let gray = region.mask.as_ref()?.to_gray().ok()?;
-        let (w, h) = box_size(region.bbox);
+    fn from_mask(bbox: [i32; 4], mask: &Mask) -> Option<Self> {
+        let gray = mask.to_gray().ok()?;
+        let (w, h) = box_size(bbox);
         Some(Self {
-            bbox: region.bbox,
+            bbox,
             gray: imageops::resize(&gray, w, h, imageops::FilterType::Triangle),
         })
+    }
+
+    #[cfg(test)]
+    fn new(region: &Region) -> Option<Self> {
+        Self::from_mask(region.bbox, region.mask.as_ref()?)
     }
 
     /// Sets this mask's pixels in `dst`, whose top-left sits at `origin` in page pixels.
@@ -415,24 +472,90 @@ pub fn clean_page(
     extra_dilate: usize,
     run: RunModel<'_>,
 ) -> Result<Vec<Patch>> {
+    let specs: Vec<CleanSpec> = regions
+        .iter()
+        .filter_map(|r| {
+            let mask = r.mask.clone()?;
+            Some(CleanSpec {
+                id: r.id,
+                patch_box: r.bbox,
+                mask_box: r.bbox,
+                mask: Some(mask),
+                force: false,
+            })
+        })
+        .collect();
+    clean_with_specs(page, &specs, extra_dilate, run)
+}
+
+/// Derives a foreground stroke mask from `page` inside `bbox` when `seg` produced no mask.
+fn fallback_stroke_mask(page: &RgbImage, bbox: [i32; 4]) -> Option<BoxMask> {
+    let clamped = clamp_box(bbox, page.width(), page.height())?;
+    let [l, t, r, b] = clamped;
+    let (w, h) = ((r - l) as u32, (b - t) as u32);
+    let mut lumas = Vec::with_capacity((w * h) as usize);
+    for y in t as u32..b as u32 {
+        for x in l as u32..r as u32 {
+            lumas.push(luma(page.get_pixel(x, y)));
+        }
+    }
+    if lumas.is_empty() {
+        return None;
+    }
+    let mid = lumas.len() / 2;
+    let (_, &mut bg, _) = lumas.select_nth_unstable_by(mid, f32::total_cmp);
+    let mut gray = GrayImage::new(w, h);
+    let mut any = false;
+    for y in 0..h {
+        for x in 0..w {
+            let px = page.get_pixel(l as u32 + x, t as u32 + y);
+            if (luma(px) - bg).abs() >= 45.0 {
+                gray.put_pixel(x, y, Luma([255]));
+                any = true;
+            }
+        }
+    }
+    any.then_some(BoxMask {
+        bbox: clamped,
+        gray,
+    })
+}
+
+/// Patches for caller-specified [`CleanSpec`]s; `run` is the model (see [`inpaint_region`]).
+///
+/// # Errors
+/// The model failed or a patch cannot be encoded.
+pub fn clean_with_specs(
+    page: &RgbImage,
+    specs: &[CleanSpec],
+    extra_dilate: usize,
+    run: RunModel<'_>,
+) -> Result<Vec<Patch>> {
     if page.width() == 0 || page.height() == 0 {
         return Ok(Vec::new());
     }
-    let masks: Vec<Option<BoxMask>> = regions.iter().map(BoxMask::new).collect();
+    let masks: Vec<Option<BoxMask>> = specs
+        .iter()
+        .map(|s| match &s.mask {
+            Some(m) => BoxMask::from_mask(s.mask_box, m),
+            None if s.force => fallback_stroke_mask(page, s.mask_box),
+            None => None,
+        })
+        .collect();
     let all: Vec<BoxMask> = masks.iter().flatten().cloned().collect();
     let mut patches = Vec::new();
-    for (region, own) in regions.iter().zip(&masks) {
+    for (spec, own) in specs.iter().zip(&masks) {
         let Some(own) = own else { continue };
-        let Some(clamped) = clamp_box(region.bbox, page.width(), page.height()) else {
+        let Some(clamped) = clamp_box(spec.patch_box, page.width(), page.height()) else {
             continue;
         };
-        if !needs_patch(page, own, &all, extra_dilate) {
-            debug!(region = region.id, "flat light background, not inpainted");
+        if !spec.force && !needs_patch(page, own, &all, extra_dilate) {
+            debug!(region = spec.id, "flat light background, not inpainted");
             continue;
         }
         let patch = inpaint_region(page, clamped, own, &all, extra_dilate, run)?;
         patches.push(Patch {
-            id: region.id,
+            id: spec.id,
             bbox: clamped,
             png: encode_png(&patch)?,
         });
@@ -658,5 +781,47 @@ mod tests {
         let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
         assert_eq!(patches[0].bbox, [0, 190, 16, 200]);
         assert_eq!(img.dimensions(), (16, 10));
+    }
+
+    #[test]
+    fn clean_with_specs_respects_patch_box_and_force() {
+        let flat = RgbImage::from_pixel(200, 200, Rgb([250, 250, 250]));
+        let region = region_with_mask(7, [90, 90, 110, 110], &blob_mask());
+        let specs = [CleanSpec {
+            id: 7,
+            patch_box: [80, 85, 130, 115],
+            mask_box: region.bbox,
+            mask: region.mask,
+            force: true,
+        }];
+        let patches = clean_with_specs(&flat, &specs, 2, &mut grey_model).unwrap();
+        assert_eq!(patches.len(), 1);
+        assert_eq!(patches[0].id, 7);
+        assert_eq!(patches[0].bbox, [80, 85, 130, 115]);
+        let bytes = STANDARD.decode(&patches[0].png).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_eq!(img.dimensions(), (50, 30));
+    }
+
+    #[test]
+    fn clean_with_specs_derives_stroke_mask_when_missing_and_forced() {
+        let mut page = RgbImage::from_pixel(200, 200, Rgb([250, 250, 250]));
+        for y in 94..106 {
+            for x in 96..104 {
+                page.put_pixel(x, y, Rgb([15, 15, 15]));
+            }
+        }
+        let specs = [CleanSpec {
+            id: 3,
+            patch_box: [85, 85, 115, 115],
+            mask_box: [85, 85, 115, 115],
+            mask: None,
+            force: true,
+        }];
+        let patches = clean_with_specs(&page, &specs, 2, &mut grey_model).unwrap();
+        assert_eq!(patches.len(), 1);
+        let bytes = STANDARD.decode(&patches[0].png).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        assert_ne!(*img.get_pixel(15, 15), Rgb([15, 15, 15]));
     }
 }
