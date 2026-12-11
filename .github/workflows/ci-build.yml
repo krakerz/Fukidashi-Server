@@ -16,6 +16,10 @@ on:
         description: Probe the cache keys first and skip everything on a hit (cache warm-up)
         type: boolean
         default: false
+      android:
+        description: Build the KomaKit plugin APK (unsigned) and run its tests; build.yml builds the signed one itself
+        type: boolean
+        default: true
 
 # Runner images are pinned on purpose (checked 2026-12-03): a retired image
 # cancels the job with no log. Bump them by hand when GitHub retires one.
@@ -156,3 +160,27 @@ jobs:
           path: ${{ steps.bundle.outputs.file }}
           retention-days: 7
           if-no-files-found: error
+
+  # Unsigned: the release APK must carry the plugin key, which only build.yml's
+  # android job sees, so nothing is uploaded here. This job is the PR check:
+  # formatting, unit tests and a release APK that assembles.
+  android:
+    if: inputs.android && !inputs.skip-if-cached
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - uses: actions/setup-java@v6
+        with: { distribution: temurin, java-version: "25" }
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          build-root-directory: komakit-fukidashi
+          # PRs only read main's cache; main saves it
+          cache-read-only: ${{ !inputs.save-cache }}
+      - name: Install the Android SDK parts
+        run: |
+          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.2" "build-tools;36.0.0"
+      - name: Test and assemble
+        working-directory: komakit-fukidashi
+        run: ./gradlew --no-daemon spotlessCheck :app:testDebugUnitTest :app:distApk

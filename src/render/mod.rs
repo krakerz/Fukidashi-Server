@@ -23,7 +23,7 @@ use sha2::{Digest, Sha256};
 use tracing::warn;
 
 pub use self::typeset::{
-    LayoutTypesetter, TextItem, TypesetInput, Typesetter, has_text, normalize_text,
+    Drawn, LayoutTypesetter, TextItem, TypesetInput, Typesetter, has_text, normalize_text,
 };
 use crate::engine::inpaint::{INPAINT_VERSION, Patch};
 use crate::engine::{PageResult, Region};
@@ -315,6 +315,68 @@ pub fn apply_patches(page: &mut RgbImage, patches: &[Patch]) -> Result<()> {
     Ok(())
 }
 
+/// The crop of a region in a rendered page: the union of its cleaned area and the rectangle
+/// its text was drawn in, clamped to the page. `None` when nothing was drawn or the box is
+/// empty after clamping.
+pub fn crop_box(
+    cleaned: Option<[i32; 4]>,
+    drawn: [i32; 4],
+    (w, h): (u32, u32),
+) -> Option<[i32; 4]> {
+    let [l, t, r, b] = cleaned.map_or(drawn, |c| {
+        [
+            c[0].min(drawn[0]),
+            c[1].min(drawn[1]),
+            c[2].max(drawn[2]),
+            c[3].max(drawn[3]),
+        ]
+    });
+    let clamped = [
+        l.max(0),
+        t.max(0),
+        r.min(i32::try_from(w).unwrap_or(i32::MAX)),
+        b.min(i32::try_from(h).unwrap_or(i32::MAX)),
+    ];
+    (clamped[2] > clamped[0] && clamped[3] > clamped[1]).then_some(clamped)
+}
+
+/// Per-region crops (PNG, base64) of a rendered page, one for every region whose text was
+/// drawn; `cleaned` maps region ids to the boxes that were inpainted.
+///
+/// # Errors
+/// A crop cannot be PNG-encoded.
+pub fn region_crops(
+    page: &RgbImage,
+    cleaned: &BTreeMap<usize, [i32; 4]>,
+    drawn: &[Drawn],
+) -> Result<Vec<Patch>> {
+    let mut out = Vec::new();
+    for d in drawn {
+        let Some(bbox) = crop_box(cleaned.get(&d.id).copied(), d.rect, page.dimensions()) else {
+            continue;
+        };
+        let [l, t, r, b] = bbox;
+        let crop =
+            image::imageops::crop_imm(page, l as u32, t as u32, (r - l) as u32, (b - t) as u32)
+                .to_image();
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(
+                crop.as_raw(),
+                crop.width(),
+                crop.height(),
+                ExtendedColorType::Rgb8,
+            )
+            .with_context(|| format!("encoding crop {}", d.id))?;
+        out.push(Patch {
+            id: d.id,
+            bbox,
+            png: STANDARD.encode(png),
+        });
+    }
+    Ok(out)
+}
+
 /// Median colour of the original ink of a region (its seg mask), when it has one.
 fn sample_ink(original: &RgbImage, region: &Region) -> Option<[u8; 3]> {
     let mask = region.mask.as_ref()?.to_gray().ok()?;
@@ -387,7 +449,7 @@ pub fn compose(
             })
         })
         .collect();
-    typesetter.typeset(
+    let drawn = typesetter.typeset(
         &TypesetInput {
             original,
             items: &items,
@@ -396,12 +458,12 @@ pub fn compose(
         },
         &mut cleaned,
     )?;
-    Ok(RenderedPage(cleaned))
+    Ok(RenderedPage(cleaned, drawn))
 }
 
-/// A finished page image.
+/// A finished page image and where each region's text was drawn.
 #[derive(Debug, Clone, PartialEq)]
-pub struct RenderedPage(pub RgbImage);
+pub struct RenderedPage(pub RgbImage, pub Vec<Drawn>);
 
 impl RenderedPage {
     /// Encode in `format`.
@@ -459,6 +521,49 @@ mod tests {
             h: m.height(),
             png: STANDARD.encode(out),
         }
+    }
+
+    #[test]
+    fn crop_box_unions_clamps_and_skips_empty() {
+        let page = (100, 80);
+        // union of the cleaned area and the drawn text
+        assert_eq!(
+            crop_box(Some([10, 10, 40, 30]), [20, 20, 60, 35], page),
+            Some([10, 10, 60, 35])
+        );
+        // no cleaned area: just the text
+        assert_eq!(crop_box(None, [5, 5, 20, 20], page), Some([5, 5, 20, 20]));
+        // clamped to the page
+        assert_eq!(
+            crop_box(Some([-10, -5, 30, 30]), [90, 70, 130, 100], page),
+            Some([0, 0, 100, 80])
+        );
+        // entirely off the page
+        assert_eq!(crop_box(None, [120, 10, 150, 30], page), None);
+    }
+
+    #[test]
+    fn region_crops_cut_the_final_page() {
+        let mut img = RgbImage::from_pixel(100, 80, image::Rgb([255, 255, 255]));
+        img.put_pixel(25, 25, image::Rgb([0, 0, 0]));
+        let cleaned = BTreeMap::from([(1, [10, 10, 30, 30])]);
+        let drawn = [
+            Drawn {
+                id: 1,
+                rect: [20, 20, 40, 35],
+            },
+            Drawn {
+                id: 2,
+                rect: [200, 0, 210, 5],
+            },
+        ];
+        let crops = region_crops(&img, &cleaned, &drawn).unwrap();
+        assert_eq!(crops.len(), 1, "off-page text has no crop");
+        assert_eq!((crops[0].id, crops[0].bbox), (1, [10, 10, 40, 35]));
+        let png = STANDARD.decode(&crops[0].png).unwrap();
+        let back = image::load_from_memory(&png).unwrap().into_rgb8();
+        assert_eq!(back.dimensions(), (30, 25));
+        assert_eq!(back.get_pixel(15, 15), &image::Rgb([0, 0, 0]));
     }
 
     #[test]
@@ -636,6 +741,7 @@ mod tests {
             &ts,
         )
         .unwrap();
+        assert!(!out.1.is_empty(), "drawn rects are reported");
         let changed = |x0: u32, y0: u32, x1: u32, y1: u32| {
             (y0..y1).any(|y| (x0..x1).any(|x| out.0.get_pixel(x, y) != original.get_pixel(x, y)))
         };

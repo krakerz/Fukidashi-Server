@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-12-11
+
+### Added
+- Single-image translate and render endpoints for clients without LANraragi, e.g. the KomaKit plugin.
+- KomaKit plugin APK (`fukidashi-komakit-plugin`) for live translation in KomaKit, attached to each release.
+
+### Fixed
+- Translated ellipses are tidied and no space is left before `!` or `?`.
+
 ## [0.6.0] — 2026-12-10
 
 ### Added

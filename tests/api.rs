@@ -856,6 +856,8 @@ impl Inpainter for WhiteInpainter {
 struct LlmState {
     calls: AtomicUsize,
     fail: AtomicBool,
+    /// Milliseconds each chat answer is held back.
+    delay_ms: AtomicUsize,
     last_auth: Mutex<Option<String>>,
 }
 
@@ -865,6 +867,10 @@ async fn llm_chat(
     Json(_body): Json<Value>,
 ) -> axum::response::Response {
     llm.calls.fetch_add(1, Ordering::SeqCst);
+    let delay = llm.delay_ms.load(Ordering::SeqCst);
+    if delay > 0 {
+        tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+    }
     *llm.last_auth.lock().unwrap() = headers
         .get(AUTHORIZATION)
         .map(|v| v.to_str().unwrap().to_owned());
@@ -1341,4 +1347,338 @@ async fn render_ahead_prepares_the_next_pages_and_stops_at_the_window_and_the_bo
     assert_eq!(status, StatusCode::OK);
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+}
+
+// ---- single-image translation ----------------------------------------------------------------
+
+/// A page-like PNG (grey with a darker block) so decoding and typesetting have real pixels.
+fn page_png(w: u32, h: u32) -> Vec<u8> {
+    let mut img = RgbImage::from_pixel(w, h, image::Rgb([230, 230, 230]));
+    for y in h / 4..h / 2 {
+        for x in w / 4..w / 2 {
+            img.put_pixel(x, y, image::Rgb([20, 20, 20]));
+        }
+    }
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(img)
+        .write_to(&mut out, ImageFormat::Png)
+        .unwrap();
+    out.into_inner()
+}
+
+fn image_form(uri: &str, image: &[u8], fields: &[(&str, String)]) -> Request<Body> {
+    let boundary = "XBOUNDARYX";
+    let mut body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"image\"; filename=\"p.png\"\r\nContent-Type: image/png\r\n\r\n"
+    )
+    .into_bytes();
+    body.extend_from_slice(image);
+    body.extend_from_slice(b"\r\n");
+    for (name, value) in fields {
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Request::post(uri)
+        .header(
+            CONTENT_TYPE,
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(Body::from(body))
+        .unwrap()
+}
+
+async fn upload(t: &TestApp, query: &str, image: &[u8], render: &Value) -> (StatusCode, Value) {
+    send(
+        &t.app,
+        image_form(
+            &format!("/v1/images/translate{query}"),
+            image,
+            &[("render", render.to_string())],
+        ),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn image_translate_answers_texts_and_is_served_from_cache_the_second_time() {
+    let (llm_url, llm) = start_llm().await;
+    let t = render_app(Some(Arc::new(WhiteInpainter::default())));
+    let (_, health) = get_json(&t.app, "/v1/health").await;
+    assert_eq!(health["image_translate"], true);
+
+    let image = page_png(200, 120);
+    let render = profile(&llm_url);
+    let (status, body) = upload(&t, "?wait=10", &image, &render).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let id = body["image_id"].as_str().unwrap().to_owned();
+    assert_eq!(id.len(), 64);
+    assert_eq!(
+        (body["w"].as_u64(), body["h"].as_u64()),
+        (Some(200), Some(120))
+    );
+    assert_eq!(
+        (body["lang"].as_str(), body["engine"].as_str()),
+        (Some("en"), Some("openai"))
+    );
+    assert_eq!(body["partial"], false);
+    assert_eq!(body["regions"][0]["text"], "こんにちは");
+    assert_eq!(body["regions"][0]["translated"], "hello there");
+    assert!(body["regions"][0]["box"].is_array());
+    assert!(body.get("patches").is_none() && body.get("rendered").is_none());
+    assert!(!body.to_string().contains("sk-test-secret"));
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+    // Same upload and settings: same id, no second translator call.
+    let (status, again) = upload(&t, "?wait=10", &image, &render).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again, body);
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+    // By id, without the bytes.
+    let (status, by_id) = get_json(&t.app, &format!("/v1/images/{id}/translated?wait=10")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(by_id, body);
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+    // Another style is another image; the context text too.
+    let mut styled = render.clone();
+    styled["style"]["font_scale"] = json!(1.5);
+    let (_, other) = upload(&t, "?wait=10", &image, &styled).await;
+    assert_ne!(other["image_id"], body["image_id"]);
+    assert_eq!(
+        llm.calls.load(Ordering::SeqCst),
+        1,
+        "a style change does not translate again"
+    );
+    let (status, with_context) = send(
+        &t.app,
+        image_form(
+            "/v1/images/translate?wait=10",
+            &image,
+            &[
+                ("render", render.to_string()),
+                ("context", "previous page".to_owned()),
+            ],
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_ne!(with_context["image_id"], body["image_id"]);
+
+    // Unknown id.
+    let (status, err) =
+        get_json(&t.app, &format!("/v1/images/{}/translated", "0".repeat(64))).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::NOT_FOUND, Some("image_not_found"))
+    );
+    let (status, err) = get_json(&t.app, &format!("/v1/images/{}/rendered", "0".repeat(64))).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::NOT_FOUND, Some("image_not_found"))
+    );
+}
+
+#[tokio::test]
+async fn image_translate_is_pending_while_the_translator_is_slow_and_finishes_in_the_background() {
+    let (llm_url, llm) = start_llm().await;
+    llm.delay_ms.store(600, Ordering::SeqCst);
+    let t = render_app(None);
+    let image = page_png(100, 60);
+    let render = profile(&llm_url);
+    let (status, body) = upload(&t, "?wait=0", &image, &render).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["status"], "pending");
+    let id = body["image_id"].as_str().unwrap();
+    assert!(body["position"].is_u64());
+    // An identical request meanwhile shares the run.
+    let (status, done) = get_json(&t.app, &format!("/v1/images/{id}/translated?wait=10")).await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["regions"][0]["translated"], "hello there");
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn image_translate_returns_clean_patches_and_rendered_crops() {
+    let (llm_url, _llm) = start_llm().await;
+    let inpainter = Arc::new(WhiteInpainter::default());
+    let t = render_app(Some(Arc::clone(&inpainter) as Arc<dyn Inpainter>));
+    let image = page_png(300, 200);
+    let render = profile(&llm_url);
+    let (status, body) = upload(&t, "?wait=20&clean=1&rendered=1", &image, &render).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let patches = body["patches"].as_array().unwrap();
+    assert_eq!(patches.len(), 1);
+    assert_eq!(patches[0]["id"], 1);
+    assert_eq!(patches[0]["box"], json!([0, 0, 300, 200]));
+    let decoded = STANDARD
+        .decode(patches[0]["png"].as_str().unwrap())
+        .unwrap();
+    let patch = image::load_from_memory(&decoded).unwrap();
+    assert_eq!((patch.width(), patch.height()), (300, 200));
+
+    let crops = body["rendered"].as_array().unwrap();
+    assert_eq!(crops.len(), 1);
+    let b: Vec<i64> = crops[0]["box"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    assert!(
+        b[0] >= 0 && b[1] >= 0 && b[2] <= 300 && b[3] <= 200 && b[2] > b[0] && b[3] > b[1],
+        "{b:?}"
+    );
+    let png = STANDARD.decode(crops[0]["png"].as_str().unwrap()).unwrap();
+    let crop = image::load_from_memory(&png).unwrap();
+    assert_eq!(
+        (i64::from(crop.width()), i64::from(crop.height())),
+        (b[2] - b[0], b[3] - b[1])
+    );
+
+    // The same request again is served without cleaning or rendering anew.
+    let calls = inpainter.calls.load(Ordering::SeqCst);
+    let (status, again) = upload(&t, "?wait=20&clean=1&rendered=1", &image, &render).await;
+    assert_eq!((status, &again), (StatusCode::OK, &body));
+    assert_eq!(inpainter.calls.load(Ordering::SeqCst), calls);
+
+    // The full page, with ETag and 304.
+    let uri = format!(
+        "/v1/images/{}/rendered?wait=20",
+        body["image_id"].as_str().unwrap()
+    );
+    let (status, headers, bytes) = get_raw(&t.app, &uri, &[]).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(headers[CONTENT_TYPE], "image/jpeg");
+    let page = image::load_from_memory(&bytes).unwrap();
+    assert_eq!((page.width(), page.height()), (300, 200));
+    let etag = headers[ETAG].to_str().unwrap().to_owned();
+    let (status, _, empty) = get_raw(&t.app, &uri, &[(IF_NONE_MATCH.as_str(), &etag)]).await;
+    assert_eq!((status, empty.len()), (StatusCode::NOT_MODIFIED, 0));
+    let (status, headers, png) = get_raw(&t.app, &format!("{uri}&format=png"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (headers[CONTENT_TYPE].to_str().unwrap(), &png[1..4]),
+        ("image/png", &b"PNG"[..])
+    );
+    let (status, err) = get_json(&t.app, &format!("{uri}&format=gif")).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_request"))
+    );
+}
+
+#[tokio::test]
+async fn image_translate_without_inpainting_only_refuses_the_rendered_parts() {
+    let (llm_url, _llm) = start_llm().await;
+    let t = render_app(None);
+    let image = page_png(100, 60);
+    let render = profile(&llm_url);
+    // Texts work, clean is quietly left out.
+    let (status, body) = upload(&t, "?wait=10&clean=1", &image, &render).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["regions"][0]["translated"], "hello there");
+    assert!(body.get("patches").is_none());
+    // Rendered crops and the full page are unavailable.
+    let (status, err) = upload(&t, "?wait=10&rendered=1", &image, &render).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::NOT_FOUND, Some("render_unavailable"))
+    );
+    let id = body["image_id"].as_str().unwrap();
+    let (status, err) = get_json(&t.app, &format!("/v1/images/{id}/rendered")).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::NOT_FOUND, Some("render_unavailable"))
+    );
+}
+
+#[tokio::test]
+async fn image_translate_validates_the_request_and_reports_failures() {
+    let (llm_url, llm) = start_llm().await;
+    let t = render_app(Some(Arc::new(WhiteInpainter::default())));
+    let image = page_png(100, 60);
+    for bad in [
+        json!({ "style": { "font": "papyrus" } }),
+        json!({ "target_lang": "xx" }),
+        json!({ "bogus": 1 }),
+    ] {
+        let (status, body) = upload(&t, "", &image, &bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "bad_request");
+    }
+    let (status, body) = send(
+        &t.app,
+        image_form(
+            "/v1/images/translate",
+            &image,
+            &[("render", "{nope".to_owned())],
+        ),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_request"))
+    );
+    let (status, body) = send(
+        &t.app,
+        image_form("/v1/images/translate", b"not an image", &[]),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            Some("unsupported_image")
+        )
+    );
+    // Missing image field.
+    let (status, _) = send(
+        &t.app,
+        Request::post("/v1/images/translate")
+            .header(CONTENT_TYPE, "multipart/form-data; boundary=B")
+            .body(Body::from("--B--\r\n"))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    llm.fail.store(true, Ordering::SeqCst);
+    let (status, body) = upload(&t, "?wait=10", &image, &profile(&llm_url)).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("translate_failed"))
+    );
+    assert!(!body.to_string().contains("sk-test-secret"));
+
+    let off = test_app("203.0.113.9:1");
+    let (status, _) = upload(&off, "", &image, &json!({})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn image_translate_holds_while_paused_unless_cached() {
+    let (llm_url, _llm) = start_llm().await;
+    let t = render_app(None);
+    let image = page_png(100, 60);
+    let render = profile(&llm_url);
+    t.state.jobs.pause();
+    let (status, body) = upload(&t, "?wait=5", &image, &render).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::SERVICE_UNAVAILABLE, Some("paused"))
+    );
+    t.state.jobs.resume();
+    let (status, _) = upload(&t, "?wait=10", &image, &render).await;
+    assert_eq!(status, StatusCode::OK);
 }

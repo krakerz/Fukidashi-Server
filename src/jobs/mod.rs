@@ -9,6 +9,7 @@
 mod render;
 mod scheduler;
 mod types;
+mod uploads;
 mod worker;
 
 use std::collections::HashMap;
@@ -48,6 +49,8 @@ struct Inner {
     /// being translated; shared by client requests and the render-ahead task.
     gates: Mutex<HashMap<GateId, Arc<tokio::sync::Mutex<()>>>>,
     typesetter: Arc<dyn Typesetter>,
+    /// Translated uploads by image id (their profiles and memoised results).
+    images: Mutex<uploads::ImageRegistry>,
     fonts: Option<Arc<FontStore>>,
     /// Client of the translators.
     translate_client: reqwest::Client,
@@ -130,6 +133,7 @@ impl Jobs {
             cleaning: Mutex::new(HashMap::new()),
             gates: Mutex::new(HashMap::new()),
             typesetter: render.typesetter,
+            images: Mutex::new(uploads::ImageRegistry::default()),
             fonts: render.fonts,
             translate_client: render.client,
             translate_gate: tokio::sync::Semaphore::new(2),
@@ -506,8 +510,14 @@ impl Jobs {
     /// # Errors
     /// [`ImageError`] when the bytes are no supported image or inference fails.
     pub async fn recognize_image(&self, bytes: Vec<u8>) -> Result<PageResult, ImageError> {
-        let sha = hex::encode(Sha256::digest(&bytes));
-        let cache = Arc::clone(&self.inner.cache);
+        self.inner.recognize_image(Arc::new(bytes)).await
+    }
+}
+
+impl Inner {
+    async fn recognize_image(&self, bytes: Arc<Vec<u8>>) -> Result<PageResult, ImageError> {
+        let sha = hex::encode(Sha256::digest(bytes.as_slice()));
+        let cache = Arc::clone(&self.cache);
         let sha_for_get = sha.clone();
         if let Some(hit) = tokio::task::spawn_blocking(move || cache.get_image(&sha_for_get))
             .await
@@ -516,8 +526,8 @@ impl Jobs {
         {
             return Ok(hit);
         }
-        let engine = Arc::clone(&self.inner.engine);
-        let cache = Arc::clone(&self.inner.cache);
+        let engine = Arc::clone(&self.engine);
+        let cache = Arc::clone(&self.cache);
         let result = tokio::task::spawn_blocking(move || {
             let page = read_page(engine.as_ref(), &bytes, 0)?;
             if let Err(e) = cache.put_image(&sha, &page) {
@@ -533,7 +543,7 @@ impl Jobs {
         .await
         .map_err(|_| ImageError::Inference)??;
         if result.error.is_none() {
-            self.inner.pages_read.fetch_add(1, Ordering::Relaxed);
+            self.pages_read.fetch_add(1, Ordering::Relaxed);
         }
         Ok(result)
     }

@@ -239,4 +239,61 @@ pub enum RenderError {
     Translate(TranslateError),
     #[error("rendering failed")]
     Encode,
+    #[error("no such image: unknown or evicted, upload it again")]
+    ImageNotFound,
+    #[error(transparent)]
+    Image(#[from] ImageError),
+    #[error("OCR is paused")]
+    Paused,
+}
+
+/// Which parts besides the texts an image translation answers with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ImageParts {
+    /// Clean patches per region (needs inpainting; ignored without it).
+    pub clean: bool,
+    /// Per-region crops of the rendered page (needs inpainting).
+    pub rendered: bool,
+}
+
+/// What a client sends to translate one image.
+#[derive(Debug)]
+pub struct ImageRequest {
+    pub bytes: Vec<u8>,
+    pub profile: Arc<RenderProfile>,
+    /// Source text of the previous page, for the translator.
+    pub context: Option<String>,
+}
+
+/// The answer for one uploaded image.
+#[derive(Debug, Clone)]
+pub struct ImageOutput {
+    pub image_id: String,
+    pub page: Arc<PageResult>,
+    /// Region id to translated text.
+    pub texts: BTreeMap<usize, String>,
+    /// Some regions that have text are missing.
+    pub partial: bool,
+    pub lang: String,
+    pub engine: &'static str,
+    pub patches: Option<Vec<Patch>>,
+    /// Crops of the rendered page (`id`, `box`, `png`), regions with no text omitted.
+    pub rendered: Option<Vec<Patch>>,
+}
+
+/// Outcome of asking for an image translation.
+#[derive(Debug, Clone)]
+pub enum ImageWait {
+    Ready(Box<ImageOutput>),
+    /// Still running (the work goes on in the background).
+    Pending {
+        image_id: String,
+    },
+}
+
+/// Outcome of asking for the full rendered image.
+#[derive(Debug, Clone)]
+pub enum ImageRenderWait {
+    Ready(Rendered),
+    Pending,
 }

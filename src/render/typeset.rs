@@ -65,6 +65,14 @@ pub struct TextItem {
     pub ink: Option<[u8; 3]>,
 }
 
+/// Where an item was drawn: the tight box of its stroke and fill pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drawn {
+    pub id: usize,
+    /// `[l, t, r, b]` in page pixels.
+    pub rect: [i32; 4],
+}
+
 /// Everything a typesetter gets for one page.
 #[derive(Debug)]
 pub struct TypesetInput<'a> {
@@ -81,11 +89,12 @@ pub trait Typesetter: Send + Sync {
     /// Bumped whenever the output for the same input changes (part of the render cache key).
     fn version(&self) -> u32;
 
-    /// Draw every item onto `out`, the cleaned page.
+    /// Draw every item onto `out`, the cleaned page; returns where each item was drawn
+    /// (items with nothing to draw are absent).
     ///
     /// # Errors
     /// The typesetter failed; the page is left as it was or partly drawn.
-    fn typeset(&self, input: &TypesetInput<'_>, out: &mut RgbImage) -> Result<()>;
+    fn typeset(&self, input: &TypesetInput<'_>, out: &mut RgbImage) -> Result<Vec<Drawn>>;
 }
 
 /// Deterministic typesetter: embedded fonts, cosmic-text shaping, line-count search.
@@ -152,10 +161,10 @@ impl LayoutTypesetter {
 
 impl Typesetter for LayoutTypesetter {
     fn version(&self) -> u32 {
-        3
+        4
     }
 
-    fn typeset(&self, input: &TypesetInput<'_>, out: &mut RgbImage) -> Result<()> {
+    fn typeset(&self, input: &TypesetInput<'_>, out: &mut RgbImage) -> Result<Vec<Drawn>> {
         let mut fs = self
             .fonts
             .lock()
@@ -243,10 +252,16 @@ impl Typesetter for LayoutTypesetter {
         }
         drop(measurer);
 
-        for p in &planned {
-            draw_item(&mut fs, &mut swash, font, p, input.style, out);
-        }
-        Ok(())
+        let drawn = planned
+            .iter()
+            .filter_map(|p| {
+                draw_item(&mut fs, &mut swash, font, p, input.style, out).map(|rect| Drawn {
+                    id: p.item.id,
+                    rect,
+                })
+            })
+            .collect();
+        Ok(drawn)
     }
 }
 
@@ -298,6 +313,42 @@ pub fn normalize_text(text: &str, fold: bool) -> String {
             '‘' | '’' => out.push('\''),
             _ => out.push(c),
         }
+    }
+    if fold { tidy_punctuation(&out) } else { out }
+}
+
+/// Clean up how translators spell Japanese pauses: dot runs split by spaces
+/// ("TOUCH. .. .. !") become one ellipsis, and no space is left before `!` or `?`
+/// (so the mark can't wrap onto a line of its own).
+fn tidy_punctuation(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] == '.' {
+            // Take dots with single spaces between them: ". .. .." is one run.
+            let (mut j, mut dots) = (i, 0);
+            while j < chars.len() {
+                if chars[j] == '.' {
+                    dots += 1;
+                    j += 1;
+                } else if chars[j] == ' ' && chars.get(j + 1) == Some(&'.') {
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            out.push_str(if dots >= 2 { "..." } else { "." });
+            i = j;
+            continue;
+        }
+        if matches!(chars[i], '!' | '?') {
+            while out.ends_with(' ') {
+                out.pop();
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
     }
     out
 }
@@ -940,7 +991,7 @@ fn draw_item(
     p: &Planned<'_>,
     style: &RenderStyle,
     out: &mut RgbImage,
-) {
+) -> Option<[i32; 4]> {
     let (pw, ph) = out.dimensions();
     let px = p.fit.px;
     let stroke_r = (px * style.stroke_width).round() as u32;
@@ -955,7 +1006,7 @@ fn draw_item(
         (clip.b.ceil() as i64).min(i64::from(ph)),
     );
     if x1 <= x0 || y1 <= y0 {
-        return;
+        return None;
     }
     let (aw, ah) = ((x1 - x0) as u32, (y1 - y0) as u32);
     let mut alpha = GrayImage::new(aw, ah);
@@ -994,6 +1045,7 @@ fn draw_item(
     }
     let (fill, stroke) = colours(p.item, style);
     let outline = dilate_round(&alpha, stroke_r);
+    let mut bounds: Option<[u32; 4]> = None;
     for y in 0..ah {
         for x in 0..aw {
             let (sa, fa) = (outline.get_pixel(x, y)[0], alpha.get_pixel(x, y)[0]);
@@ -1005,13 +1057,38 @@ fn draw_item(
                 blend(dst, stroke, sa);
             }
             blend(dst, fill, fa);
+            let b = bounds.get_or_insert([x, y, x + 1, y + 1]);
+            *b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
         }
     }
+    bounds.map(|[l, t, r, b]| {
+        let (ox, oy) = (x0 as i32, y0 as i32);
+        [ox + l as i32, oy + t as i32, ox + r as i32, oy + b as i32]
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn translator_pauses_and_marks_are_tidied() {
+        let t = |s| normalize_text(s, true);
+        assert_eq!(
+            t("HE'S THE ONE WITH THIS TOUCH. .. .. !"),
+            "HE'S THE ONE WITH THIS TOUCH...!"
+        );
+        assert_eq!(
+            t("A LITTLE BIT. .. .. PREPARE FOR MAGIC!"),
+            "A LITTLE BIT... PREPARE FOR MAGIC!"
+        );
+        assert_eq!(t("COOKIE！ ？"), "COOKIE!?");
+        assert_eq!(t("Hey. Wait. Really ?"), "Hey. Wait. Really?");
+        assert_eq!(t("．．．Oh"), "...Oh");
+        assert_eq!(t("Well...."), "Well...");
+        // CJK/Thai targets keep their own punctuation untouched.
+        assert_eq!(normalize_text("それ ？", false), "それ ？");
+    }
 
     #[test]
     fn very_long_words_do_not_panic() {
@@ -1265,7 +1342,7 @@ mod tests {
     #[test]
     fn text_is_normalised_to_ascii() {
         assert_eq!(normalize_text("ＡＢＣ！？１２３", true), "ABC!?123");
-        assert_eq!(normalize_text("Wait．．", true), "Wait..");
+        assert_eq!(normalize_text("Wait．．", true), "Wait...");
         assert_eq!(normalize_text("Hmm…", true), "Hmm...");
         assert_eq!(normalize_text("a\u{3000}b", true), "a b");
         assert_eq!(normalize_text("“hi”", true), "\"hi\"");

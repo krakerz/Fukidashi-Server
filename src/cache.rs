@@ -4,7 +4,8 @@
 //! (the LANraragi page list) and `<index>.clean<inpaint_version>.json` (inpainted
 //! patches), `<index>.tr<translate_version>_<key>.json` (translated texts) and
 //! `<index>.r<render_version>_<key>.<ext>` (rendered page images) per book, and
-//! `img/<sha256>.json` for uploads.
+//! `img/<sha256>.json` for uploads (OCR only) and `images/<sha256 of the bytes>/` for translated
+//! uploads (bytes, texts, patches, rendered pages and crops; evicted per image id).
 //! The book key is a hash of the normalised LANraragi URL and the archive id,
 //! so neither is readable on disk and the API key never takes part.
 
@@ -26,6 +27,9 @@ use crate::translate::TRANSLATE_VERSION;
 const CAP_CHECK_EVERY: usize = 100;
 /// Directory (below the version directory) holding results of uploaded images.
 const IMAGE_DIR: &str = "img";
+/// Directory (below the version directory) with one subdirectory per translated upload;
+/// each of them is evicted as a unit like a book directory.
+const UPLOAD_DIR: &str = "images";
 
 /// Identifies one book (LANraragi server + archive) in the cache.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -237,6 +241,154 @@ impl Cache {
         self.root.join(IMAGE_DIR).join(format!("{sha256}.json"))
     }
 
+    fn upload_dir(&self, image_id: &str) -> PathBuf {
+        self.root.join(UPLOAD_DIR).join(image_id)
+    }
+
+    /// Whether the bytes of an uploaded image are stored.
+    pub fn has_upload(&self, image_id: &str) -> bool {
+        self.upload_dir(image_id).join("image.bin").is_file()
+    }
+
+    /// The stored bytes of an uploaded image.
+    pub fn get_upload(&self, image_id: &str) -> Option<Vec<u8>> {
+        fs::read(self.upload_dir(image_id).join("image.bin")).ok()
+    }
+
+    /// Stores the bytes of an uploaded image (kept when already stored).
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_upload(&self, image_id: &str, bytes: &[u8]) -> io::Result<()> {
+        if self.has_upload(image_id) {
+            return Ok(());
+        }
+        self.write_upload_file(image_id, "image.bin", bytes)
+    }
+
+    /// Forgets an uploaded image and everything stored for it.
+    pub fn remove_upload(&self, image_id: &str) {
+        let _ = fs::remove_dir_all(self.upload_dir(image_id));
+    }
+
+    fn write_upload_file(&self, image_id: &str, name: &str, bytes: &[u8]) -> io::Result<()> {
+        let dir = self.upload_dir(image_id);
+        fs::create_dir_all(&dir)?;
+        crate::fs_util::write_atomic(&dir.join(name), bytes)?;
+        self.record_write();
+        Ok(())
+    }
+
+    fn upload_text_file(text_key: &str) -> String {
+        format!("tr{TRANSLATE_VERSION}_{text_key}.json")
+    }
+
+    /// The cached translated texts (region id to text) of an uploaded image, by the key of
+    /// the translation settings and context.
+    pub fn get_upload_translation(
+        &self,
+        image: &str,
+        text_key: &str,
+    ) -> Option<BTreeMap<usize, String>> {
+        let path = self
+            .upload_dir(image)
+            .join(Self::upload_text_file(text_key));
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    /// Stores the translated texts of an uploaded image.
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_upload_translation(
+        &self,
+        image: &str,
+        text_key: &str,
+        texts: &BTreeMap<usize, String>,
+    ) -> io::Result<()> {
+        self.write_upload_file(
+            image,
+            &Self::upload_text_file(text_key),
+            &serde_json::to_vec(texts)?,
+        )
+    }
+
+    fn upload_patch_file(dilate: usize) -> String {
+        format!("clean{INPAINT_VERSION}_d{dilate}.json")
+    }
+
+    /// The cached clean patches of an uploaded image.
+    pub fn get_upload_clean(&self, image_id: &str, dilate: usize) -> Option<Vec<Patch>> {
+        let path = self
+            .upload_dir(image_id)
+            .join(Self::upload_patch_file(dilate));
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    /// Stores the clean patches of an uploaded image.
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_upload_clean(
+        &self,
+        image_id: &str,
+        dilate: usize,
+        patches: &[Patch],
+    ) -> io::Result<()> {
+        self.write_upload_file(
+            image_id,
+            &Self::upload_patch_file(dilate),
+            &serde_json::to_vec(patches)?,
+        )
+    }
+
+    fn upload_render_file(rkey: &str, ext: &str) -> String {
+        format!("r{RENDER_VERSION}_{rkey}.{ext}")
+    }
+
+    /// The cached rendered page of an uploaded image.
+    pub fn get_upload_rendered(&self, image_id: &str, rkey: &str, ext: &str) -> Option<Vec<u8>> {
+        fs::read(
+            self.upload_dir(image_id)
+                .join(Self::upload_render_file(rkey, ext)),
+        )
+        .ok()
+    }
+
+    /// Stores the rendered page of an uploaded image.
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_upload_rendered(
+        &self,
+        image_id: &str,
+        rkey: &str,
+        ext: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        self.write_upload_file(image_id, &Self::upload_render_file(rkey, ext), bytes)
+    }
+
+    /// The cached region crops of a rendered upload.
+    pub fn get_upload_crops(&self, image_id: &str, ckey: &str) -> Option<Vec<Patch>> {
+        let path = self
+            .upload_dir(image_id)
+            .join(Self::upload_render_file(ckey, "crops.json"));
+        serde_json::from_slice(&fs::read(path).ok()?).ok()
+    }
+
+    /// Stores the region crops of a rendered upload.
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_upload_crops(&self, image_id: &str, ckey: &str, crops: &[Patch]) -> io::Result<()> {
+        self.write_upload_file(
+            image_id,
+            &Self::upload_render_file(ckey, "crops.json"),
+            &serde_json::to_vec(crops)?,
+        )
+    }
+
     /// Size cap in MiB.
     pub fn max_mb(&self) -> u64 {
         self.max_bytes.load(Ordering::Relaxed) / (1 << 20)
@@ -302,6 +454,19 @@ impl Cache {
         let mut dirs: Vec<(SystemTime, u64, PathBuf)> = entries
             .filter_map(Result::ok)
             .filter(|e| e.path().is_dir())
+            // Every translated upload is its own unit, not the whole `images` directory.
+            .flat_map(|e| {
+                if e.file_name() == UPLOAD_DIR {
+                    fs::read_dir(e.path())
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Result::ok)
+                        .filter(|u| u.path().is_dir())
+                        .collect()
+                } else {
+                    vec![e]
+                }
+            })
             .map(|e| {
                 let modified = e
                     .metadata()
@@ -542,5 +707,40 @@ mod tests {
         cache.sync_page_list(&key, &urls).unwrap();
         cache.sync_page_list(&key, &[]).unwrap();
         assert!(cache.get_rendered(&key, 0, "k1", "jpg").is_none());
+    }
+
+    #[test]
+    fn uploads_are_stored_per_image_and_evicted_one_by_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1, 100);
+        assert!(!cache.has_upload("aa"));
+        cache.put_upload("aa", &[1; 3000]).unwrap();
+        cache.put_upload("aa", &[2; 10]).unwrap();
+        assert_eq!(
+            cache.get_upload("aa"),
+            Some(vec![1; 3000]),
+            "kept as stored"
+        );
+        let texts = BTreeMap::from([(1, "hi".to_owned())]);
+        cache.put_upload_translation("aa", "k", &texts).unwrap();
+        assert_eq!(cache.get_upload_translation("aa", "k"), Some(texts));
+        assert!(cache.get_upload_translation("aa", "other").is_none());
+        cache
+            .put_upload_rendered("aa", "k", "jpg", &[7; 2048])
+            .unwrap();
+        assert!(cache.get_upload_rendered("aa", "k", "png").is_none());
+        cache.put_upload_clean("aa", 8, &[]).unwrap();
+        assert_eq!(cache.get_upload_clean("aa", 8), Some(Vec::new()));
+        assert!(cache.get_upload_clean("aa", 2).is_none());
+        cache.put_upload_crops("aa", "c", &[]).unwrap();
+        assert_eq!(cache.get_upload_crops("aa", "c"), Some(Vec::new()));
+        // a second image; a zero cap removes each image directory on its own
+        std::thread::sleep(Duration::from_millis(20));
+        cache.put_upload("bb", &[3; 3000]).unwrap();
+        cache.set_max_mb(0);
+        assert_eq!(cache.enforce_cap().unwrap(), 2);
+        cache.put_upload("cc", &[1; 10]).unwrap();
+        cache.remove_upload("cc");
+        assert!(!cache.has_upload("cc"));
     }
 }
