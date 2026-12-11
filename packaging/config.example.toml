@@ -36,3 +36,28 @@
 
 # Check for updates on startup (installed release builds only).
 # check_updates = true
+
+# --- Translated pages (see "Translated pages" in the README) ---
+
+# Keep rendered page images on disk (translated texts are always cached).
+# render_cache = true
+
+# Pages rendered in the background after the page being read (0 = off, max 10).
+# render_ahead = 3
+
+# Translator used when a book's render profile names none:
+# google_web, bing_web, deepl_web or openai.
+# translate_backend = "google_web"
+
+# Target language used when a book's render profile names none.
+# translate_target = "en"
+
+# OpenAI-compatible server of the default translator (translate_backend = "openai").
+# openai_base_url = "http://127.0.0.1:1234"
+# openai_model = ""
+# NOTE: stored in plain text in this file. Prefer a key only this PC knows.
+# openai_api_key = ""
+
+# Let clients bring their own translator and API key. Their key travels over plain
+# LAN HTTP: set this to false on an untrusted network and use the server-side key.
+# allow_client_translator = true

@@ -19,6 +19,9 @@ use crate::cache::Cache;
 use crate::config::{Config, FileConfig, Overrides};
 use crate::jobs::Jobs;
 use crate::logging;
+use crate::render::RenderProfile;
+use crate::render::request::{RenderRequest, TranslateDefaults};
+use crate::translate::{BackendKind, lang};
 use crate::update::Updater;
 
 pub use routes::routes;
@@ -42,6 +45,10 @@ pub struct Settings {
     allow_public: AtomicBool,
     inpaint_dilate: Arc<AtomicUsize>,
     check_updates: AtomicBool,
+    render_cache: Arc<AtomicBool>,
+    render_ahead: Arc<AtomicUsize>,
+    /// Defaults of the render profile of a book, read when it is opened.
+    translate: RwLock<TranslateDefaults>,
     /// Normalised base URLs; empty = any server.
     allowed_lrr: RwLock<Vec<String>>,
     /// Serialises `config.toml` writes together with in-memory live updates.
@@ -77,6 +84,9 @@ impl Settings {
             allow_public: AtomicBool::new(config.allow_public),
             inpaint_dilate: Arc::new(AtomicUsize::new(config.inpaint_dilate)),
             check_updates: AtomicBool::new(config.check_updates),
+            render_cache: Arc::new(AtomicBool::new(config.render_cache)),
+            render_ahead: Arc::new(AtomicUsize::new(config.render_ahead)),
+            translate: RwLock::new(TranslateDefaults::from_config(config)),
             allowed_lrr: RwLock::new(config.allowed_lrr_servers.clone()),
             apply_lock: Mutex::new(()),
             updater: Arc::new(Updater::new(shutdown)),
@@ -117,6 +127,33 @@ impl Settings {
     /// Shared live `inpaint_dilate` setting for the job worker.
     pub fn inpaint_dilate_shared(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.inpaint_dilate)
+    }
+
+    /// Shared live `render_cache` setting for the job worker.
+    pub fn render_cache_shared(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.render_cache)
+    }
+
+    /// Shared live `render_ahead` setting for the job worker.
+    pub fn render_ahead_shared(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.render_ahead)
+    }
+
+    /// Builds the render profile of a book from the `render` object of its open request and
+    /// the current translation defaults.
+    ///
+    /// # Errors
+    /// [`ApiError::BadRequest`] for an unknown language, font or colour, or a bad URL.
+    pub fn render_profile(
+        &self,
+        request: RenderRequest,
+        client: &reqwest::Client,
+    ) -> Result<Arc<RenderProfile>, ApiError> {
+        let defaults = self.translate.read().expect("lock poisoned").clone();
+        request
+            .build(&defaults, client)
+            .map(Arc::new)
+            .map_err(|e| ApiError::BadRequest(format!("render: {e}")))
     }
 
     /// `base` is normalised; an empty list allows every server.
@@ -185,6 +222,7 @@ impl Settings {
         let saved_inpaint = saved.and_then(|f| f.inpaint);
         let inpaint_dilate_flag = o.inpaint_dilate.map(|_| "--inpaint-dilate");
         let allowed = self.allowed_lrr.read().expect("lock poisoned").clone();
+        let tr = self.translate.read().expect("lock poisoned").clone();
 
         let fields = SettingsFields {
             listen: FieldView {
@@ -318,6 +356,48 @@ impl Settings {
                 apply: LIVE,
                 restart_pending: false,
             },
+            render_cache: live_field(
+                self.render_cache.load(Ordering::Relaxed),
+                saved.and_then(|f| f.render_cache),
+                default.render_cache,
+            ),
+            render_ahead: live_field(
+                self.render_ahead.load(Ordering::Relaxed),
+                saved.and_then(|f| f.render_ahead),
+                default.render_ahead,
+            ),
+            translate_backend: live_field(
+                tr.backend.as_str(),
+                saved
+                    .and_then(|f| f.translate_backend)
+                    .map(BackendKind::as_str),
+                default.translate_backend.as_str(),
+            ),
+            translate_target: live_field(
+                tr.target.clone(),
+                saved.and_then(|f| f.translate_target.clone()),
+                default.translate_target.clone(),
+            ),
+            openai_base_url: live_field(
+                tr.openai_base_url.clone(),
+                saved.and_then(|f| f.openai_base_url.clone()),
+                default.openai_base_url.clone(),
+            ),
+            openai_model: live_field(
+                tr.openai_model.clone(),
+                saved.and_then(|f| f.openai_model.clone()),
+                default.openai_model.clone(),
+            ),
+            openai_api_key: SecretView {
+                set: tr.openai_api_key.is_some(),
+                saved: saved.is_some_and(|f| f.openai_api_key.is_some()),
+                apply: LIVE,
+            },
+            allow_client_translator: live_field(
+                tr.allow_client_translator,
+                saved.and_then(|f| f.allow_client_translator),
+                default.allow_client_translator,
+            ),
         };
 
         SettingsView {
@@ -325,6 +405,22 @@ impl Settings {
             log_file: logging::log_pattern(),
             file_error,
             fields,
+            choices: SettingsChoices {
+                translate_backends: [
+                    BackendKind::GoogleWeb,
+                    BackendKind::BingWeb,
+                    BackendKind::DeeplWeb,
+                    BackendKind::Openai,
+                ]
+                .map(BackendKind::as_str),
+                translate_languages: lang::all()
+                    .iter()
+                    .map(|l| LangChoice {
+                        code: l.code,
+                        label: l.label,
+                    })
+                    .collect(),
+            },
             status: SettingsStatus {
                 version: env!("CARGO_PKG_VERSION"),
                 device: jobs.device().to_owned(),
@@ -380,6 +476,41 @@ impl Settings {
                     self.inpaint_dilate.store(dilate, Ordering::Relaxed);
                 }
             }
+            if let Some(v) = update.render_cache {
+                changed.push("render_cache");
+                self.render_cache.store(v, Ordering::Relaxed);
+            }
+            if let Some(v) = update.render_ahead {
+                changed.push("render_ahead");
+                self.render_ahead.store(v, Ordering::Relaxed);
+            }
+            {
+                let mut tr = self.translate.write().expect("lock poisoned");
+                if let Some(v) = update.translate_backend {
+                    changed.push("translate_backend");
+                    tr.backend = v;
+                }
+                if let Some(v) = &update.translate_target {
+                    changed.push("translate_target");
+                    tr.target.clone_from(v);
+                }
+                if let Some(v) = &update.openai_base_url {
+                    changed.push("openai_base_url");
+                    tr.openai_base_url.clone_from(v);
+                }
+                if let Some(v) = &update.openai_model {
+                    changed.push("openai_model");
+                    tr.openai_model.clone_from(v);
+                }
+                if let Some(key) = update.openai_api_key {
+                    changed.push("openai_api_key");
+                    tr.openai_api_key = key;
+                }
+                if let Some(v) = update.allow_client_translator {
+                    changed.push("allow_client_translator");
+                    tr.allow_client_translator = v;
+                }
+            }
             if let Some(list) = update.allowed_lrr_servers {
                 changed.push("allowed_lrr_servers");
                 *self.allowed_lrr.write().expect("lock poisoned") = list;
@@ -424,7 +555,21 @@ struct SettingsView {
     log_file: Option<String>,
     file_error: Option<String>,
     fields: SettingsFields,
+    /// Values the UI offers for select fields.
+    choices: SettingsChoices,
     status: SettingsStatus,
+}
+
+#[derive(Debug, Serialize)]
+struct SettingsChoices {
+    translate_backends: [&'static str; 4],
+    translate_languages: Vec<LangChoice>,
+}
+
+#[derive(Debug, Serialize)]
+struct LangChoice {
+    code: &'static str,
+    label: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -442,6 +587,37 @@ struct SettingsFields {
     threads: FieldView<Option<usize>>,
     allowed_lrr_servers: FieldView<Vec<String>>,
     check_updates: FieldView<bool>,
+    render_cache: FieldView<bool>,
+    render_ahead: FieldView<usize>,
+    translate_backend: FieldView<&'static str>,
+    translate_target: FieldView<String>,
+    openai_base_url: FieldView<String>,
+    openai_model: FieldView<String>,
+    /// Write-only: the key itself is never sent.
+    openai_api_key: SecretView,
+    allow_client_translator: FieldView<bool>,
+}
+
+/// A secret setting: only whether it is set.
+#[derive(Debug, Serialize)]
+struct SecretView {
+    /// A key is in use now.
+    set: bool,
+    /// The config file holds a key.
+    saved: bool,
+    apply: &'static str,
+}
+
+/// A field applied while running, set by the file only.
+fn live_field<T>(value: T, saved: Option<T>, default: T) -> FieldView<T> {
+    FieldView {
+        value,
+        saved,
+        default,
+        flag: None,
+        apply: LIVE,
+        restart_pending: false,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -566,5 +742,43 @@ mod tests {
         let cleared = s.view(&jobs, saved.as_ref(), err, 0);
         assert!(!cleared.fields.threads.restart_pending);
         assert_eq!(cleared.fields.threads.saved, None);
+    }
+
+    #[tokio::test]
+    async fn view_shows_only_whether_the_api_key_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path(), 1, 1));
+        let jobs = Jobs::new(
+            Arc::new(DummyRecognizer),
+            Arc::clone(&cache),
+            crate::jobs::JobsConfig::default(),
+            reqwest::Client::new(),
+        );
+        let s = Arc::new(Settings::new(
+            &Config::default(),
+            Some(dir.path().join("config.toml")),
+            Overrides::default(),
+            cache,
+        ));
+        let update: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "openai_api_key": "sk-never-shown", "translate_target": "de", "render_ahead": 2
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(update).await.unwrap();
+        let (saved, err) = s.read_saved();
+        let view = s.view(&jobs, saved.as_ref(), err, 0);
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("sk-never-shown"), "{json}");
+        assert!(json.contains("\"openai_api_key\":{\"set\":true,\"saved\":true"));
+        assert_eq!(view.fields.translate_target.value, "de");
+        assert_eq!(s.render_ahead_shared().load(Ordering::Relaxed), 2);
+        assert!(!format!("{s:?}").contains("sk-never-shown"));
+
+        let clear: SettingsUpdate =
+            serde_json::from_value(serde_json::json!({ "openai_api_key": null })).unwrap();
+        Arc::clone(&s).apply(clear).await.unwrap();
+        let (saved, err) = s.read_saved();
+        let view = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(!view.fields.openai_api_key.set && !view.fields.openai_api_key.saved);
     }
 }

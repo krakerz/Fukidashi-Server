@@ -92,6 +92,7 @@ jobs:
           cp packaging/install.sh packaging/uninstall.sh packaging/fukidashi-server.desktop fukidashi-server/
           chmod 755 fukidashi-server/install.sh fukidashi-server/uninstall.sh
           cp LICENSE fukidashi-server/
+          mkdir -p fukidashi-server/licenses && cp assets/fonts/OFL-*.txt fukidashi-server/licenses/
           cp assets/icon.svg fukidashi-server/icon.svg
           tar -czf "$bundle.tar.gz" fukidashi-server
           echo "file=$bundle.tar.gz" >> "$GITHUB_OUTPUT"
@@ -139,6 +140,7 @@ jobs:
           cp packaging/config.example.toml fukidashi-server/
           cp packaging/INSTALL-windows.txt fukidashi-server/INSTALL.txt
           cp LICENSE fukidashi-server/
+          mkdir -p fukidashi-server/licenses && cp assets/fonts/OFL-*.txt fukidashi-server/licenses/
           cp assets/icon.svg fukidashi-server/icon.svg
           powershell -NoProfile -Command "Compress-Archive -Path fukidashi-server -DestinationPath '$zip'"
           test -s "$zip"

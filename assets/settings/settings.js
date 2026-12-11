@@ -14,7 +14,21 @@ const KEYS = [
   'fetch_concurrency',
   'allowed_lrr_servers',
   'check_updates',
+  'render_cache',
+  'render_ahead',
+  'translate_backend',
+  'translate_target',
+  'openai_base_url',
+  'openai_model',
+  'openai_api_key',
+  'allow_client_translator',
 ];
+const BACKEND_LABELS = {
+  google_web: 'Google (web)',
+  bing_web: 'Bing (web)',
+  deepl_web: 'DeepL (web)',
+  openai: 'OpenAI-compatible LLM',
+};
 const POLL_MS = 3000;
 const UPDATE_POLL_MS = 250;
 const CLEAR_CONFIRM_MS = 4000;
@@ -28,6 +42,7 @@ let paused = false;
 let clearTimer = null;
 let updateAction = 'check';
 let updatePollTimer = null;
+let clearApiKey = false;
 
 async function api(method, url, body) {
   const options = { method, headers: {} };
@@ -54,6 +69,8 @@ function readInput(key) {
     case 'allow_public':
     case 'inpaint':
     case 'check_updates':
+    case 'render_cache':
+    case 'allow_client_translator':
       return el.checked;
     case 'threads': {
       const raw = el.value.trim();
@@ -63,7 +80,10 @@ function readInput(key) {
     case 'cache_max_mb':
     case 'fetch_concurrency':
     case 'job_idle_minutes':
+    case 'render_ahead':
       return el.value.trim() === '' ? null : Number(el.value);
+    case 'openai_api_key':
+      return clearApiKey ? null : el.value.trim();
     case 'allowed_lrr_servers':
       return el.value.split('\n').map((line) => line.trim()).filter(Boolean);
     default:
@@ -77,6 +97,8 @@ function writeInput(key, value) {
     case 'allow_public':
     case 'inpaint':
     case 'check_updates':
+    case 'render_cache':
+    case 'allow_client_translator':
       el.checked = Boolean(value);
       break;
     case 'threads':
@@ -86,10 +108,15 @@ function writeInput(key, value) {
       el.value = (value ?? []).join('\n');
       break;
     case 'device':
+    case 'translate_backend':
+    case 'translate_target':
       if (![...el.options].some((o) => o.value === value)) {
         el.add(new Option(value, value));
       }
       el.value = value;
+      break;
+    case 'openai_api_key':
+      el.value = '';
       break;
     default:
       el.value = value ?? '';
@@ -178,7 +205,7 @@ function updateRestartBadges() {
   }
   for (const key of KEYS) {
     const badge = $(`badge-${key}`);
-    if (!badge) {
+    if (!badge || !badge.classList.contains('restart')) {
       continue;
     }
     const field = lastView.fields[key];
@@ -225,21 +252,75 @@ function renderNote(key, field) {
   }
 }
 
+function updateOpenAiVisibility() {
+  $('openai-fields').hidden = $('translate_backend').value !== 'openai';
+}
+
+function updateApiKeyUi() {
+  const isSet = Boolean(lastView?.fields?.openai_api_key?.set);
+  const badge = $('badge-openai_api_key');
+  const btn = $('btn-clear-api-key');
+
+  badge.classList.remove('is-set', 'is-unset', 'is-clearing');
+  if (clearApiKey) {
+    badge.textContent = 'will clear';
+    badge.classList.add('is-clearing');
+  } else if (isSet) {
+    badge.textContent = 'set';
+    badge.classList.add('is-set');
+  } else {
+    badge.textContent = 'not set';
+    badge.classList.add('is-unset');
+  }
+
+  btn.hidden = !isSet;
+  btn.textContent = clearApiKey ? 'Undo' : 'Clear';
+  btn.classList.toggle('danger', !clearApiKey);
+  btn.classList.toggle('ghost', clearApiKey);
+}
+
+function renderChoices(choices) {
+  if (!choices) {
+    return;
+  }
+  const backendEl = $('translate_backend');
+  if (Array.isArray(choices.translate_backends)) {
+    backendEl.replaceChildren(
+      ...choices.translate_backends.map((code) => new Option(BACKEND_LABELS[code] || code, code)),
+    );
+  }
+  const targetEl = $('translate_target');
+  if (Array.isArray(choices.translate_languages)) {
+    targetEl.replaceChildren(
+      ...choices.translate_languages.map((lang) => new Option(lang.label, lang.code)),
+    );
+  }
+}
+
 function renderFields(view, force) {
   for (const key of KEYS) {
     const field = view.fields[key];
     renderNote(key, field);
     if (force || !isDirty(key)) {
-      writeInput(key, field.saved ?? field.default);
-      baseline[key] = JSON.stringify(readInput(key));
+      if (key === 'openai_api_key') {
+        $('openai_api_key').value = '';
+        clearApiKey = false;
+        baseline[key] = JSON.stringify('');
+      } else {
+        writeInput(key, field.saved ?? field.default);
+        baseline[key] = JSON.stringify(readInput(key));
+      }
     }
   }
+  updateOpenAiVisibility();
+  updateApiKeyUi();
   updateDirty();
 }
 
 function renderView(view, force) {
   lastView = view;
   renderStatus(view.status);
+  renderChoices(view.choices);
 
   const cfgEl = $('config-file');
   const cfgText = view.config_file || 'No config file (start with --config to save)';
@@ -454,6 +535,9 @@ function validateChanges(changes) {
   if ('cache_max_mb' in changes && (!Number.isInteger(changes.cache_max_mb) || changes.cache_max_mb < 1 || changes.cache_max_mb > 1048576)) {
     return ['cache_max_mb', 'Cache cap must be a whole number from 1 to 1048576 MB.'];
   }
+  if ('render_ahead' in changes && (!Number.isInteger(changes.render_ahead) || changes.render_ahead < 0 || changes.render_ahead > 10)) {
+    return ['render_ahead', 'Render pages ahead must be a whole number from 0 to 10.'];
+  }
   return null;
 }
 
@@ -522,6 +606,13 @@ async function togglePause() {
 
 for (const key of KEYS) {
   const onEdit = () => {
+    if (key === 'openai_api_key') {
+      clearApiKey = false;
+      updateApiKeyUi();
+    }
+    if (key === 'translate_backend') {
+      updateOpenAiVisibility();
+    }
     $(`field-${key}`).classList.remove('invalid');
     if ($('msg').textContent && !$('msg').classList.contains('error')) {
       setMessage('', false);
@@ -532,6 +623,16 @@ for (const key of KEYS) {
   $(key).addEventListener('change', onEdit);
 }
 
+$('btn-clear-api-key').addEventListener('click', () => {
+  clearApiKey = !clearApiKey;
+  if (clearApiKey) {
+    $('openai_api_key').value = '';
+  }
+  $('field-openai_api_key').classList.remove('invalid');
+  updateApiKeyUi();
+  updateDirty();
+});
+
 $('form').addEventListener('submit', save);
 $('btn-discard').addEventListener('click', discardChanges);
 $('btn-clear').addEventListener('click', showClearConfirm);
@@ -539,6 +640,22 @@ $('btn-clear-confirm').addEventListener('click', confirmClearCache);
 $('btn-clear-cancel').addEventListener('click', hideClearConfirm);
 $('btn-pause').addEventListener('click', togglePause);
 $('btn-update').addEventListener('click', runUpdateAction);
+
+function syncSavebarPadding() {
+  const wrap = document.querySelector('.savebar-wrap');
+  const form = $('form');
+  if (wrap && form) {
+    form.style.paddingBottom = `${wrap.offsetHeight + 12}px`;
+  }
+}
+
+if (typeof ResizeObserver === 'function') {
+  const wrap = document.querySelector('.savebar-wrap');
+  if (wrap) {
+    new ResizeObserver(syncSavebarPadding).observe(wrap);
+  }
+}
+syncSavebarPadding();
 
 load();
 setInterval(poll, POLL_MS);

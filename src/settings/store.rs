@@ -4,13 +4,16 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use toml_edit::{Array, DocumentMut};
 
 use crate::api::ApiError;
 use crate::config::{Config, Device, FileConfig, normalize_lrr_list};
 use crate::engine::inpaint::MAX_EXTRA_DILATE;
 use crate::fs_util;
+use crate::jobs::MAX_RENDER_AHEAD;
+use crate::lrr;
+use crate::translate::{BackendKind, Secret, lang};
 
 /// Largest accepted `cache_max_mb` (1 PiB).
 const MAX_CACHE_MB: u64 = 1_048_576;
@@ -21,8 +24,20 @@ const MAX_FETCH_CONCURRENCY: usize = 32;
 /// Largest accepted `job_idle_minutes` (24 hours).
 const MAX_JOB_IDLE_MINUTES: u64 = 1_440;
 
+/// Longest accepted `openai_base_url`, `openai_model` and API key.
+const MAX_TEXT: usize = 2048;
+
+/// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
+}
+
 /// Body of `PUT /v1/settings`: only the fields to change.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct SettingsUpdate {
     pub(super) listen: Option<SocketAddr>,
@@ -38,6 +53,16 @@ pub(super) struct SettingsUpdate {
     pub(super) inpaint: Option<bool>,
     pub(super) inpaint_dilate: Option<usize>,
     pub(super) check_updates: Option<bool>,
+    pub(super) render_cache: Option<bool>,
+    pub(super) translate_backend: Option<BackendKind>,
+    pub(super) translate_target: Option<String>,
+    pub(super) openai_base_url: Option<String>,
+    pub(super) openai_model: Option<String>,
+    /// Absent or `""`: keep the stored key; `null`: remove it; a string: replace it.
+    #[serde(default, deserialize_with = "present")]
+    pub(super) openai_api_key: Option<Option<Secret>>,
+    pub(super) allow_client_translator: Option<bool>,
+    pub(super) render_ahead: Option<usize>,
 }
 
 impl SettingsUpdate {
@@ -81,6 +106,40 @@ impl SettingsUpdate {
         if let Some(list) = &self.allowed_lrr_servers {
             self.allowed_lrr_servers = Some(normalize_lrr_list(list)?);
         }
+        if let Some(target) = &self.translate_target
+            && !lang::is_supported_target(target)
+        {
+            bail!("translate_target `{target}` is not a supported language");
+        }
+        if let Some(n) = self.render_ahead
+            && n > MAX_RENDER_AHEAD
+        {
+            bail!("render_ahead must be between 0 (off) and {MAX_RENDER_AHEAD}");
+        }
+        for (name, value) in [
+            ("openai_base_url", &mut self.openai_base_url),
+            ("openai_model", &mut self.openai_model),
+        ] {
+            if let Some(v) = value {
+                *v = v.trim().to_owned();
+                if v.len() > MAX_TEXT {
+                    bail!("{name} is too long");
+                }
+            }
+        }
+        if let Some(url) = &self.openai_base_url
+            && !url.is_empty()
+        {
+            lrr::normalize_base(url).context("openai_base_url must be an http(s) URL")?;
+        }
+        if let Some(Some(key)) = &self.openai_api_key {
+            let trimmed = key.expose().trim().to_owned();
+            if trimmed.len() > MAX_TEXT {
+                bail!("openai_api_key is too long");
+            }
+            // An empty string keeps the stored key.
+            self.openai_api_key = (!trimmed.is_empty()).then(|| Some(Secret::new(trimmed)));
+        }
         Ok(())
     }
 }
@@ -102,7 +161,14 @@ pub(super) fn write_file(file: &Path, update: &SettingsUpdate) -> Result<(), Api
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(io_err)?;
     }
-    fs_util::write_atomic(file, out.as_bytes()).map_err(io_err)
+    fs_util::write_atomic(file, out.as_bytes()).map_err(io_err)?;
+    // The file may hold the LLM API key: keep it owner-only.
+    #[cfg(unix)]
+    if out.contains("openai_api_key") {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(file, fs::Permissions::from_mode(0o600)).map_err(io_err)?;
+    }
+    Ok(())
 }
 
 /// Sets the keys of `update` in the `config.toml` text, keeping comments and other keys.
@@ -157,6 +223,34 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(v) = update.check_updates {
         doc["check_updates"] = toml_edit::value(v);
     }
+    if let Some(v) = update.render_cache {
+        doc["render_cache"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.translate_backend {
+        doc["translate_backend"] = toml_edit::value(v.as_str());
+    }
+    if let Some(v) = &update.translate_target {
+        doc["translate_target"] = toml_edit::value(v.as_str());
+    }
+    if let Some(v) = &update.openai_base_url {
+        doc["openai_base_url"] = toml_edit::value(v.as_str());
+    }
+    if let Some(v) = &update.openai_model {
+        doc["openai_model"] = toml_edit::value(v.as_str());
+    }
+    match &update.openai_api_key {
+        Some(Some(key)) => doc["openai_api_key"] = toml_edit::value(key.expose()),
+        Some(None) => {
+            doc.remove("openai_api_key");
+        }
+        None => {}
+    }
+    if let Some(v) = update.allow_client_translator {
+        doc["allow_client_translator"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.render_ahead {
+        doc["render_ahead"] = toml_edit::value(i64::try_from(v)?);
+    }
     if let Some(list) = &update.allowed_lrr_servers {
         let array: Array = list.iter().map(String::as_str).collect();
         doc["allowed_lrr_servers"] = toml_edit::value(array);
@@ -173,19 +267,9 @@ mod tests {
 
     fn update() -> SettingsUpdate {
         SettingsUpdate {
-            listen: None,
-            device: None,
-            models_dir: None,
-            cache_dir: None,
             cache_max_mb: Some(512),
-            allow_public: None,
-            fetch_concurrency: None,
-            job_idle_minutes: None,
-            threads: None,
             allowed_lrr_servers: Some(vec!["http://a:3000".into()]),
-            inpaint: None,
-            inpaint_dilate: None,
-            check_updates: None,
+            ..SettingsUpdate::default()
         }
     }
 
@@ -259,23 +343,53 @@ mod tests {
         assert_eq!(file.threads, Some(8));
 
         let mut clear_threads = SettingsUpdate {
-            listen: None,
-            device: None,
-            models_dir: None,
-            cache_dir: None,
-            cache_max_mb: None,
-            allow_public: None,
-            fetch_concurrency: None,
-            job_idle_minutes: None,
             threads: Some(0),
-            allowed_lrr_servers: None,
-            inpaint: None,
-            inpaint_dilate: None,
-            check_updates: None,
+            ..SettingsUpdate::default()
         };
         clear_threads.validate().unwrap();
         let out = apply_update(&out, &clear_threads).unwrap();
         let file = FileConfig::parse(&out).unwrap();
         assert_eq!(file.threads, None);
+    }
+
+    #[test]
+    fn translate_fields_validate_and_round_trip() {
+        let body = |v: serde_json::Value| serde_json::from_value::<SettingsUpdate>(v).unwrap();
+        let mut bad = body(serde_json::json!({ "translate_target": "xx" }));
+        assert!(bad.validate().is_err());
+        let mut bad = body(serde_json::json!({ "render_ahead": MAX_RENDER_AHEAD + 1 }));
+        assert!(bad.validate().is_err());
+        let mut bad = body(serde_json::json!({ "openai_base_url": "ftp://x" }));
+        assert!(bad.validate().is_err());
+
+        let mut u = body(serde_json::json!({
+            "render_cache": false, "translate_backend": "openai", "translate_target": "fr",
+            "openai_base_url": " http://h:1234 ", "openai_model": "m",
+            "openai_api_key": " sk-1 ", "allow_client_translator": false, "render_ahead": 0
+        }));
+        u.validate().unwrap();
+        let out = apply_update("", &u).unwrap();
+        let file = FileConfig::parse(&out).unwrap();
+        assert_eq!(file.render_cache, Some(false));
+        assert_eq!(file.translate_target.as_deref(), Some("fr"));
+        assert_eq!(file.openai_base_url.as_deref(), Some("http://h:1234"));
+        assert_eq!(
+            file.openai_api_key.as_ref().map(Secret::expose),
+            Some("sk-1")
+        );
+        assert_eq!(file.render_ahead, Some(0));
+
+        // "" keeps, null removes, absent keeps.
+        let mut keep = body(serde_json::json!({ "openai_api_key": "" }));
+        keep.validate().unwrap();
+        assert!(keep.openai_api_key.is_none());
+        let kept = apply_update(&out, &keep).unwrap();
+        assert!(kept.contains("sk-1"));
+        let mut clear = body(serde_json::json!({ "openai_api_key": null }));
+        clear.validate().unwrap();
+        assert_eq!(clear.openai_api_key, Some(None));
+        let cleared = apply_update(&out, &clear).unwrap();
+        assert!(!cleared.contains("openai_api_key"));
+        assert!(body(serde_json::json!({})).openai_api_key.is_none());
     }
 }

@@ -1,0 +1,657 @@
+//! Page rendering: the job's render profile, cleaned-page composition and image encoding.
+//!
+//! Everything here is a pure image/data function (no I/O), so it is unit-testable with
+//! synthetic pages. The pipeline that downloads pages, calls the translator and the
+//! inpainter and caches results lives in `jobs`.
+
+pub mod fonts;
+pub mod request;
+pub mod typeset;
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use image::codecs::jpeg::JpegEncoder;
+use image::codecs::png::PngEncoder;
+use image::codecs::webp::WebPEncoder;
+use image::{ExtendedColorType, ImageEncoder, ImageFormat as Container, RgbImage};
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+use tracing::warn;
+
+pub use self::typeset::{
+    LayoutTypesetter, TextItem, TypesetInput, Typesetter, has_text, normalize_text,
+};
+use crate::engine::inpaint::{INPAINT_VERSION, Patch};
+use crate::engine::{PageResult, Region};
+use crate::translate::{Glossary, TRANSLATE_VERSION, Translator};
+
+/// Bumped when the composition (not the typesetter) changes output for the same input.
+pub const RENDER_VERSION: u32 = 1;
+
+/// JPEG quality of rendered pages.
+const JPEG_QUALITY: u8 = 90;
+/// Length of the hex keys (first characters of a sha256).
+const KEY_LEN: usize = 16;
+
+/// How the typeset text looks.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct RenderStyle {
+    /// A name from [`fonts::FONTS`].
+    pub font: String,
+    /// `None`: the median colour of the original ink (dark ink only in bubbles), else black.
+    pub text_color: Option<[u8; 3]>,
+    pub stroke_color: [u8; 3],
+    /// Outline width as a fraction of the font size, `0..=0.3`.
+    pub stroke_width: f32,
+    /// Fill for text outside bubbles; falls back to `text_color`.
+    pub art_text_color: Option<[u8; 3]>,
+    pub min_size_px: Option<u32>,
+    pub max_size_px: Option<u32>,
+    /// Multiplies the maximum size, `0.5..=2.0`.
+    pub font_scale: f32,
+    /// Like `font_scale`, for text outside bubbles (art, SFX); `None` = `font_scale`.
+    pub art_font_scale: Option<f32>,
+    /// Line height as a multiple of the font size, `0.9..=1.6`.
+    pub line_spacing: f32,
+    pub uppercase: bool,
+}
+
+impl Default for RenderStyle {
+    fn default() -> Self {
+        Self {
+            font: "comic-neue-bold".to_owned(),
+            text_color: None,
+            stroke_color: [255, 255, 255],
+            stroke_width: 0.07,
+            art_text_color: None,
+            min_size_px: None,
+            max_size_px: None,
+            font_scale: 1.0,
+            art_font_scale: None,
+            line_spacing: 1.1,
+            uppercase: true,
+        }
+    }
+}
+
+/// A style value outside its allowed range or an unknown name.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("{0}")]
+pub struct StyleError(String);
+
+impl RenderStyle {
+    /// Stable string of every field, hashed into the render cache key.
+    pub fn cache_key(&self) -> String {
+        serde_json::to_string(self).expect("a style always serialises")
+    }
+
+    /// Check names and ranges.
+    ///
+    /// # Errors
+    /// Unknown font (the message lists the valid names), or a number out of range.
+    pub fn validate(&self) -> Result<(), StyleError> {
+        if fonts::info(&self.font).is_none() {
+            let names: Vec<&str> = fonts::FONTS.iter().map(|f| f.name).collect();
+            return Err(StyleError(format!(
+                "unknown font {:?}; valid fonts: {}",
+                self.font,
+                names.join(", ")
+            )));
+        }
+        let art_scale = self.art_font_scale.unwrap_or(self.font_scale);
+        let ranges = [
+            ("art_font_scale", art_scale, 0.5, 2.0),
+            ("stroke_width", self.stroke_width, 0.0, 0.3),
+            ("font_scale", self.font_scale, 0.5, 2.0),
+            ("line_spacing", self.line_spacing, 0.9, 1.6),
+        ];
+        for (name, v, lo, hi) in ranges {
+            if !(lo..=hi).contains(&v) {
+                return Err(StyleError(format!("{name} must be {lo}..={hi}, got {v}")));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parse `#rrggbb` (the `#` is optional).
+///
+/// # Errors
+/// Not six hex digits.
+pub fn parse_hex_color(s: &str) -> Result<[u8; 3], StyleError> {
+    let h = s.strip_prefix('#').unwrap_or(s);
+    if h.len() != 6 || !h.is_ascii() {
+        return Err(StyleError(format!("colour {s:?} is not #rrggbb")));
+    }
+    let byte = |i: usize| {
+        u8::from_str_radix(&h[i..i + 2], 16)
+            .map_err(|_| StyleError(format!("colour {s:?} is not #rrggbb")))
+    };
+    Ok([byte(0)?, byte(2)?, byte(4)?])
+}
+
+/// Format a colour as `#rrggbb`.
+pub fn hex_color(c: [u8; 3]) -> String {
+    format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2])
+}
+
+/// Where the translator in a profile came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TranslatorSource {
+    Client,
+    Server,
+}
+
+/// Translation and typesetting settings of a job (from `POST /v1/books`).
+#[derive(Clone, Debug)]
+pub struct RenderProfile {
+    /// `"auto"` or a language code.
+    pub source_lang: String,
+    pub target_lang: String,
+    pub translator: Arc<Translator>,
+    pub translator_source: TranslatorSource,
+    pub style: RenderStyle,
+    pub skip_outside_bubbles: bool,
+    pub use_context: bool,
+    pub glossary: Glossary,
+}
+
+impl RenderProfile {
+    /// Level-1 cache key: everything that changes the translated texts.
+    pub fn translation_key(&self, ocr_version: u32, tgt: &str) -> String {
+        let glossary = hash_parts(
+            self.glossary
+                .iter()
+                .flat_map(|(a, b)| [a.as_str(), b.as_str()]),
+        );
+        hash_parts([
+            &TRANSLATE_VERSION.to_string(),
+            &ocr_version.to_string(),
+            self.translator.engine_key(),
+            &self.source_lang,
+            tgt,
+            &self.skip_outside_bubbles.to_string(),
+            &self.use_context.to_string(),
+            &glossary,
+        ])
+    }
+
+    /// Level-2 cache key: the texts plus everything that changes the drawn image, so a style
+    /// change re-renders from the cached texts.
+    pub fn render_key(
+        &self,
+        translation_key: &str,
+        dilate: usize,
+        format: ImageFormat,
+        typesetter_version: u32,
+    ) -> String {
+        hash_parts([
+            translation_key,
+            &RENDER_VERSION.to_string(),
+            &INPAINT_VERSION.to_string(),
+            &dilate.to_string(),
+            &self.style.cache_key(),
+            &typesetter_version.to_string(),
+            format.extension(),
+        ])
+    }
+}
+
+/// First [`KEY_LEN`] hex characters of the sha256 over the parts (unambiguously separated).
+fn hash_parts<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut h = Sha256::new();
+    for p in parts {
+        h.update((p.len() as u64).to_le_bytes());
+        h.update(p.as_bytes());
+    }
+    hex::encode(h.finalize())[..KEY_LEN].to_owned()
+}
+
+/// Output image format.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImageFormat {
+    #[default]
+    Jpeg,
+    /// Lossless only (the `image` crate has no lossy WebP encoder).
+    Webp,
+    Png,
+}
+
+/// An unknown image format name.
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+#[error("unknown image format {0:?}; use jpeg, webp or png")]
+pub struct ImageFormatError(String);
+
+impl std::str::FromStr for ImageFormat {
+    type Err = ImageFormatError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "jpeg" | "jpg" => Ok(Self::Jpeg),
+            "webp" => Ok(Self::Webp),
+            "png" => Ok(Self::Png),
+            _ => Err(ImageFormatError(s.to_owned())),
+        }
+    }
+}
+
+impl ImageFormat {
+    pub fn content_type(self) -> &'static str {
+        match self {
+            Self::Jpeg => "image/jpeg",
+            Self::Webp => "image/webp",
+            Self::Png => "image/png",
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Jpeg => "jpg",
+            Self::Webp => "webp",
+            Self::Png => "png",
+        }
+    }
+
+    /// Encode a page.
+    ///
+    /// # Errors
+    /// The encoder failed.
+    pub fn encode(self, page: &RgbImage) -> Result<Vec<u8>> {
+        let (w, h) = page.dimensions();
+        let mut out = Vec::new();
+        match self {
+            Self::Jpeg => JpegEncoder::new_with_quality(&mut out, JPEG_QUALITY).write_image(
+                page.as_raw(),
+                w,
+                h,
+                ExtendedColorType::Rgb8,
+            ),
+            Self::Webp => WebPEncoder::new_lossless(&mut out).write_image(
+                page.as_raw(),
+                w,
+                h,
+                ExtendedColorType::Rgb8,
+            ),
+            Self::Png => {
+                PngEncoder::new(&mut out).write_image(page.as_raw(), w, h, ExtendedColorType::Rgb8)
+            }
+        }
+        .with_context(|| format!("encoding {}", self.extension()))?;
+        Ok(out)
+    }
+}
+
+/// Paste inpainted patches onto the page at their boxes. A patch whose size does not match
+/// its box, or whose box leaves the page, is skipped with a warning.
+///
+/// # Errors
+/// A patch is not valid base64 or PNG.
+pub fn apply_patches(page: &mut RgbImage, patches: &[Patch]) -> Result<()> {
+    for patch in patches {
+        let bytes = STANDARD
+            .decode(&patch.png)
+            .with_context(|| format!("patch {}: bad base64", patch.id))?;
+        let img = image::load_from_memory_with_format(&bytes, Container::Png)
+            .with_context(|| format!("patch {}: bad png", patch.id))?
+            .into_rgb8();
+        let [l, t, r, b] = patch.bbox;
+        let fits = l >= 0
+            && t >= 0
+            && r > l
+            && b > t
+            && (r as u32) <= page.width()
+            && (b as u32) <= page.height();
+        if !fits || img.dimensions() != ((r - l) as u32, (b - t) as u32) {
+            warn!(id = patch.id, bbox = ?patch.bbox, got = ?img.dimensions(), "patch does not match its box, skipped");
+            continue;
+        }
+        image::imageops::replace(page, &img, i64::from(l), i64::from(t));
+    }
+    Ok(())
+}
+
+/// Median colour of the original ink of a region (its seg mask), when it has one.
+fn sample_ink(original: &RgbImage, region: &Region) -> Option<[u8; 3]> {
+    let mask = region.mask.as_ref()?.to_gray().ok()?;
+    let [l, t, r, b] = region.bbox;
+    let (bw, bh) = ((r - l).max(1) as f32, (b - t).max(1) as f32);
+    let (mw, mh) = mask.dimensions();
+    if mw == 0 || mh == 0 {
+        return None;
+    }
+    let mut ch: [Vec<u8>; 3] = Default::default();
+    for (mx, my, v) in mask.enumerate_pixels() {
+        if v[0] < 128 {
+            continue;
+        }
+        let x = l + ((mx as f32 + 0.5) * bw / mw as f32) as i32;
+        let y = t + ((my as f32 + 0.5) * bh / mh as f32) as i32;
+        if x < 0 || y < 0 || x as u32 >= original.width() || y as u32 >= original.height() {
+            continue;
+        }
+        let p = original.get_pixel(x as u32, y as u32);
+        for (c, v) in ch.iter_mut().zip(p.0) {
+            c.push(v);
+        }
+    }
+    if ch[0].is_empty() {
+        return None;
+    }
+    let mut out = [0u8; 3];
+    for (o, c) in out.iter_mut().zip(ch.iter_mut()) {
+        c.sort_unstable();
+        *o = c[c.len() / 2];
+    }
+    Some(out)
+}
+
+/// Draw the translations onto the cleaned page.
+///
+/// Regions without a non-empty translation are left as cleaned.
+///
+/// # Errors
+/// The typesetter failed.
+pub fn compose(
+    original: &RgbImage,
+    mut cleaned: RgbImage,
+    page: &PageResult,
+    texts: &BTreeMap<usize, String>,
+    style: &RenderStyle,
+    lang: &str,
+    typesetter: &dyn Typesetter,
+) -> Result<RenderedPage> {
+    if original.dimensions() != cleaned.dimensions() {
+        bail!(
+            "cleaned page is {:?}, original is {:?}",
+            cleaned.dimensions(),
+            original.dimensions()
+        );
+    }
+    let items: Vec<TextItem> = page
+        .regions
+        .iter()
+        .filter_map(|r| {
+            let text = texts.get(&r.id)?.trim();
+            has_text(text).then(|| TextItem {
+                id: r.id,
+                text: text.to_owned(),
+                bbox: r.bbox,
+                bubble: r.bubble,
+                vertical: r.vertical,
+                ink: sample_ink(original, r),
+            })
+        })
+        .collect();
+    typesetter.typeset(
+        &TypesetInput {
+            original,
+            items: &items,
+            style,
+            lang,
+        },
+        &mut cleaned,
+    )?;
+    Ok(RenderedPage(cleaned))
+}
+
+/// A finished page image.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RenderedPage(pub RgbImage);
+
+impl RenderedPage {
+    /// Encode in `format`.
+    ///
+    /// # Errors
+    /// The encoder failed.
+    pub fn encode(&self, format: ImageFormat) -> Result<Vec<u8>> {
+        format.encode(&self.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::mask::Mask;
+    use crate::translate::{BackendKind, TranslatorSpec};
+    use image::{Luma, Rgb};
+
+    fn profile(style: RenderStyle) -> RenderProfile {
+        RenderProfile {
+            source_lang: "auto".into(),
+            target_lang: "en".into(),
+            translator: Arc::new(Translator::new(
+                TranslatorSpec::new(BackendKind::GoogleWeb),
+                reqwest::Client::new(),
+            )),
+            translator_source: TranslatorSource::Server,
+            style,
+            skip_outside_bubbles: false,
+            use_context: true,
+            glossary: vec![],
+        }
+    }
+
+    fn png_b64(img: &RgbImage) -> String {
+        let mut out = Vec::new();
+        PngEncoder::new(&mut out)
+            .write_image(
+                img.as_raw(),
+                img.width(),
+                img.height(),
+                ExtendedColorType::Rgb8,
+            )
+            .unwrap();
+        STANDARD.encode(out)
+    }
+
+    fn mask_b64(m: &image::GrayImage) -> Mask {
+        let mut out = Vec::new();
+        PngEncoder::new(&mut out)
+            .write_image(m.as_raw(), m.width(), m.height(), ExtendedColorType::L8)
+            .unwrap();
+        Mask {
+            w: m.width(),
+            h: m.height(),
+            png: STANDARD.encode(out),
+        }
+    }
+
+    #[test]
+    fn style_keys_and_validation() {
+        let a = RenderStyle::default();
+        let mut b = a.clone();
+        assert_eq!(a.cache_key(), b.cache_key());
+        b.stroke_width = 0.1;
+        assert_ne!(a.cache_key(), b.cache_key());
+        assert!(a.validate().is_ok());
+        let bad = RenderStyle {
+            font: "papyrus".into(),
+            ..RenderStyle::default()
+        };
+        let msg = bad.validate().unwrap_err().to_string();
+        assert!(
+            msg.contains("comic-neue-bold") && msg.contains("papyrus"),
+            "{msg}"
+        );
+        let bad = RenderStyle {
+            font_scale: 3.0,
+            ..RenderStyle::default()
+        };
+        assert!(bad.validate().is_err());
+        let bad = RenderStyle {
+            art_font_scale: Some(0.1),
+            ..RenderStyle::default()
+        };
+        assert!(bad.validate().is_err());
+        let mut c = a.clone();
+        c.art_font_scale = Some(1.5);
+        assert_ne!(a.cache_key(), c.cache_key());
+    }
+
+    #[test]
+    fn colours_parse() {
+        assert_eq!(parse_hex_color("#ff8000"), Ok([255, 128, 0]));
+        assert_eq!(parse_hex_color("00ff00"), Ok([0, 255, 0]));
+        assert!(parse_hex_color("#fff").is_err());
+        assert!(parse_hex_color("#gggggg").is_err());
+        assert!(parse_hex_color("#ééé").is_err());
+        assert_eq!(hex_color([1, 2, 255]), "#0102ff");
+    }
+
+    #[test]
+    fn style_change_rerenders_but_keeps_translation_key() {
+        let p1 = profile(RenderStyle::default());
+        let p2 = profile(RenderStyle {
+            stroke_width: 0.12,
+            ..RenderStyle::default()
+        });
+        let t1 = p1.translation_key(1, "en");
+        assert_eq!(t1, p2.translation_key(1, "en"));
+        assert_ne!(t1, p1.translation_key(1, "de"));
+        assert_ne!(t1, p1.translation_key(2, "en"));
+        let r1 = p1.render_key(&t1, 4, ImageFormat::Jpeg, 1);
+        assert_ne!(r1, p2.render_key(&t1, 4, ImageFormat::Jpeg, 1));
+        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Png, 1));
+        assert_ne!(r1, p1.render_key(&t1, 5, ImageFormat::Jpeg, 1));
+        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Jpeg, 2));
+        assert_eq!(r1.len(), 16);
+    }
+
+    #[test]
+    fn formats_parse_and_encode() {
+        assert_eq!("JPG".parse(), Ok(ImageFormat::Jpeg));
+        assert_eq!("webp".parse(), Ok(ImageFormat::Webp));
+        assert!("gif".parse::<ImageFormat>().is_err());
+        let img = RgbImage::from_pixel(16, 12, Rgb([10, 200, 30]));
+        for (f, magic) in [
+            (ImageFormat::Jpeg, &[0xff, 0xd8][..]),
+            (ImageFormat::Png, &[0x89, b'P'][..]),
+            (ImageFormat::Webp, &b"RIFF"[..]),
+        ] {
+            let bytes = f.encode(&img).unwrap();
+            assert!(bytes.starts_with(magic), "{f:?}");
+            let back = image::load_from_memory(&bytes).unwrap();
+            assert_eq!((back.width(), back.height()), (16, 12));
+        }
+    }
+
+    #[test]
+    fn patches_are_pasted_and_mismatches_skipped() {
+        let mut page = RgbImage::from_pixel(40, 40, Rgb([255, 255, 255]));
+        let red = RgbImage::from_pixel(10, 8, Rgb([255, 0, 0]));
+        let patches = [
+            Patch {
+                id: 1,
+                bbox: [5, 6, 15, 14],
+                png: png_b64(&red),
+            },
+            // wrong size for its box
+            Patch {
+                id: 2,
+                bbox: [20, 20, 25, 25],
+                png: png_b64(&red),
+            },
+            // outside the page
+            Patch {
+                id: 3,
+                bbox: [35, 35, 45, 43],
+                png: png_b64(&red),
+            },
+        ];
+        apply_patches(&mut page, &patches).unwrap();
+        assert_eq!(page.get_pixel(5, 6), &Rgb([255, 0, 0]));
+        assert_eq!(page.get_pixel(14, 13), &Rgb([255, 0, 0]));
+        assert_eq!(page.get_pixel(15, 14), &Rgb([255, 255, 255]));
+        assert_eq!(page.get_pixel(22, 22), &Rgb([255, 255, 255]));
+        assert_eq!(page.get_pixel(38, 38), &Rgb([255, 255, 255]));
+        let bad = Patch {
+            id: 4,
+            bbox: [0, 0, 1, 1],
+            png: "!!".into(),
+        };
+        assert!(apply_patches(&mut page, &[bad]).is_err());
+    }
+
+    fn region(id: usize, bbox: [i32; 4], bubble: Option<[i32; 4]>, mask: Option<Mask>) -> Region {
+        Region {
+            id,
+            bbox,
+            vertical: true,
+            text: "原文".into(),
+            conf: 1.0,
+            lines: vec![],
+            mask,
+            bubble,
+        }
+    }
+
+    #[test]
+    fn ink_is_the_median_of_masked_pixels() {
+        let mut original = RgbImage::from_pixel(100, 100, Rgb([255, 255, 255]));
+        let mut mask = image::GrayImage::new(20, 20);
+        for y in 5..10 {
+            for x in 5..10 {
+                original.put_pixel(30 + x, 30 + y, Rgb([30, 20, 10]));
+                mask.put_pixel(x, y, Luma([255]));
+            }
+        }
+        let r = region(1, [30, 30, 50, 50], None, Some(mask_b64(&mask)));
+        assert_eq!(sample_ink(&original, &r), Some([30, 20, 10]));
+        assert_eq!(
+            sample_ink(&original, &region(2, [30, 30, 50, 50], None, None)),
+            None
+        );
+    }
+
+    #[test]
+    fn compose_draws_only_translated_regions() {
+        let original = RgbImage::from_pixel(400, 300, Rgb([255, 255, 255]));
+        let cleaned = original.clone();
+        let page = PageResult {
+            index: 0,
+            w: 400,
+            h: 300,
+            ocr_version: 1,
+            ms: 0,
+            regions: vec![
+                region(1, [100, 80, 180, 200], Some([60, 50, 220, 240]), None),
+                region(2, [300, 20, 340, 100], None, None),
+            ],
+            error: None,
+        };
+        let texts = BTreeMap::from([(1, "Hello there".to_owned()), (2, "  ".to_owned())]);
+        let ts = LayoutTypesetter::new();
+        let out = compose(
+            &original,
+            cleaned,
+            &page,
+            &texts,
+            &RenderStyle::default(),
+            "en",
+            &ts,
+        )
+        .unwrap();
+        let changed = |x0: u32, y0: u32, x1: u32, y1: u32| {
+            (y0..y1).any(|y| (x0..x1).any(|x| out.0.get_pixel(x, y) != original.get_pixel(x, y)))
+        };
+        assert!(changed(60, 50, 220, 240));
+        assert!(!changed(250, 0, 400, 300), "untranslated region untouched");
+        assert!(
+            compose(
+                &original,
+                RgbImage::new(10, 10),
+                &page,
+                &texts,
+                &RenderStyle::default(),
+                "en",
+                &ts
+            )
+            .is_err()
+        );
+    }
+}

@@ -521,6 +521,34 @@ fn fallback_stroke_mask(page: &RgbImage, bbox: [i32; 4]) -> Option<BoxMask> {
     })
 }
 
+/// Share of a region box that must still read as strokes after cleaning to run a second pass.
+pub const LEFTOVER_MIN_SHARE: f32 = 0.004;
+
+/// Specs for a second cleaning pass over an already cleaned page: regions with a mask whose
+/// surroundings are flat (a textured surrounding would read as strokes) and where
+/// [`fallback_stroke_mask`] still finds at least [`LEFTOVER_MIN_SHARE`] of the box as strokes.
+pub fn leftover_specs(cleaned: &RgbImage, regions: &[Region]) -> Vec<CleanSpec> {
+    regions
+        .iter()
+        .filter(|r| r.mask.is_some() && !client_textured(cleaned, r.bbox))
+        .filter(|r| {
+            let area =
+                ((r.bbox[2] - r.bbox[0]).max(0) as f32) * ((r.bbox[3] - r.bbox[1]).max(0) as f32);
+            fallback_stroke_mask(cleaned, r.bbox).is_some_and(|m| {
+                let set = m.gray.pixels().filter(|p| p[0] > 0).count() as f32;
+                area > 0.0 && set >= LEFTOVER_MIN_SHARE * area
+            })
+        })
+        .map(|r| CleanSpec {
+            id: r.id,
+            patch_box: r.bbox,
+            mask_box: r.bbox,
+            mask: None,
+            force: true,
+        })
+        .collect()
+}
+
 /// Patches for caller-specified [`CleanSpec`]s; `run` is the model (see [`inpaint_region`]).
 ///
 /// # Errors
@@ -613,6 +641,34 @@ mod tests {
                 Rgb([235, 235, 235])
             }
         })
+    }
+
+    #[test]
+    fn leftover_specs_find_strokes_on_a_flat_surrounding_only() {
+        let mask = blob_mask();
+        let region = region_with_mask(7, [90, 90, 110, 110], &mask);
+        let white = RgbImage::from_pixel(200, 200, Rgb([245, 245, 245]));
+        assert!(leftover_specs(&white, std::slice::from_ref(&region)).is_empty());
+
+        let mut dirty = white.clone();
+        for y in 98..102 {
+            for x in 98..102 {
+                dirty.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
+        let specs = leftover_specs(&dirty, std::slice::from_ref(&region));
+        assert_eq!(specs.len(), 1);
+        assert_eq!((specs[0].id, specs[0].patch_box), (7, [90, 90, 110, 110]));
+        assert!(specs[0].mask.is_none() && specs[0].force);
+
+        // Hatched surroundings read as texture: skipped.
+        let mut hatched = striped_page();
+        for y in 98..102 {
+            for x in 98..102 {
+                hatched.put_pixel(x, y, Rgb([0, 0, 0]));
+            }
+        }
+        assert!(leftover_specs(&hatched, std::slice::from_ref(&region)).is_empty());
     }
 
     fn grey_model(_: &[f32], _: &[f32]) -> Result<Vec<f32>> {

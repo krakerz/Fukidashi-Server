@@ -8,9 +8,11 @@ use std::time::{Duration, Instant};
 use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 
-use super::Inner;
 use super::scheduler::{Fetched, PageId, State};
-use super::types::{BookInfo, CleanError, ImageError};
+use super::types::{
+    BookInfo, CleanError, ImageError, JobsError, PageIntent, PageWait, ProfileChange, RenderSummary,
+};
+use super::{Inner, WaiterGuard};
 use crate::cache::BookKey;
 use crate::engine::inpaint::{CleanSpec, Inpainter, Patch};
 use crate::engine::{PageRecognizer, PageResult};
@@ -76,6 +78,7 @@ impl Inner {
         key: &BookKey,
         page: usize,
         api_key: Option<ApiKey>,
+        render: ProfileChange,
     ) -> Option<BookInfo> {
         let job_id = state.jobs.iter().find(|j| j.key == *key)?.id.clone();
         // A new focus supersedes the explicit requests of earlier ones.
@@ -83,6 +86,11 @@ impl Inner {
         let job = state.job_mut(&job_id)?;
         if let Some(k) = api_key {
             job.source.set_api_key(k);
+        }
+        match render {
+            ProfileChange::Keep => {}
+            ProfileChange::Clear => job.render = None,
+            ProfileChange::Set(profile) => job.render = Some(profile),
         }
         let failed: Vec<usize> = job
             .results
@@ -99,6 +107,7 @@ impl Inner {
             job_id: job.id.clone(),
             pages: job.results.len(),
             done: job.done(),
+            render: job.render.as_deref().map(RenderSummary::of),
         })
     }
 
@@ -108,9 +117,10 @@ impl Inner {
         key: &BookKey,
         page: usize,
         api_key: Option<ApiKey>,
+        render: ProfileChange,
     ) -> Option<BookInfo> {
         let mut state = self.lock();
-        let info = Self::refocus_locked(&mut state, key, page, api_key)?;
+        let info = Self::refocus_locked(&mut state, key, page, api_key, render)?;
         drop(state);
         self.wake.notify_one();
         Some(info)
@@ -345,15 +355,8 @@ impl Inner {
     where
         F: FnOnce(image::RgbImage) -> Result<Vec<Patch>, CleanError> + Send + 'static,
     {
-        let bytes = source.fetch(url).await?;
-        tokio::task::spawn_blocking(move || {
+        self.with_page_image(source, url, move |img| {
             let start = Instant::now();
-            let img = image::load_from_memory(&bytes)
-                .map_err(|e| {
-                    debug!(error = %e, "image decode failed");
-                    CleanError::Unsupported
-                })?
-                .to_rgb8();
             let patches = work(img)?;
             info!(
                 page = index,
@@ -364,7 +367,92 @@ impl Inner {
             Ok(patches)
         })
         .await
+    }
+
+    /// Downloads and decodes a page, then runs `work` on it off the async threads.
+    pub(super) async fn with_page_image<T, F>(
+        &self,
+        source: LrrSource,
+        url: &str,
+        work: F,
+    ) -> Result<T, CleanError>
+    where
+        T: Send + 'static,
+        F: FnOnce(image::RgbImage) -> Result<T, CleanError> + Send + 'static,
+    {
+        let bytes = source.fetch(url).await?;
+        tokio::task::spawn_blocking(move || {
+            let img = image::load_from_memory(&bytes)
+                .map_err(|e| {
+                    debug!(error = %e, "image decode failed");
+                    CleanError::Unsupported
+                })?
+                .to_rgb8();
+            work(img)
+        })
+        .await
         .map_err(|_| CleanError::Inference)?
+    }
+
+    /// One page: from the job if finished, else (for [`PageIntent::Focus`])
+    /// bumps it to the front of the queue and waits up to `wait` for it.
+    pub(super) async fn page(
+        self: &Arc<Self>,
+        job_id: &str,
+        index: usize,
+        wait: Duration,
+        intent: PageIntent,
+    ) -> Result<PageWait, JobsError> {
+        let deadline = Instant::now() + wait;
+        let mut first = true;
+        let mut waiter = WaiterGuard::new(self, job_id, index);
+        if intent != PageIntent::Focus {
+            waiter.disarm();
+        }
+        loop {
+            let notified = self.progress.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let mut state = self.lock();
+                let job = state.job_mut(job_id).ok_or(JobsError::JobNotFound)?;
+                if index >= job.results.len() {
+                    return Err(JobsError::BadIndex);
+                }
+                if first {
+                    first = false;
+                    match intent {
+                        // Newest request wins: only the first look moves the focus.
+                        PageIntent::Focus => {
+                            state.request_page(job_id, index);
+                        }
+                        PageIntent::Prefetch => job.touch(None),
+                        PageIntent::Background => {}
+                    }
+                    self.wake.notify_one();
+                } else if intent != PageIntent::Background {
+                    job.touch(None);
+                }
+                let job = state.job_mut(job_id).ok_or(JobsError::JobNotFound)?;
+                if let Some(result) = &job.results[index] {
+                    waiter.disarm();
+                    return Ok(PageWait::Ready(Arc::clone(result)));
+                }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    waiter.disarm();
+                    let id = (job_id.to_owned(), index);
+                    let position = state
+                        .upcoming(usize::MAX)
+                        .iter()
+                        .position(|p| *p == id)
+                        .unwrap_or(0);
+                    return Ok(PageWait::Pending { position });
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let _ = tokio::time::timeout(remaining, notified).await;
+        }
     }
 
     /// Records a finished page if its job is still alive.

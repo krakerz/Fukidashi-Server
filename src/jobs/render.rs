@@ -1,0 +1,832 @@
+//! Translated and rendered pages: translation cache, clean + typeset pipeline, render-ahead.
+
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+
+use image::RgbImage;
+use tracing::{debug, info, warn};
+
+use super::scheduler::{PageId, RenderAhead};
+use super::types::{
+    CleanError, JobsError, MAX_RENDER_AHEAD, PageIntent, PageWait, RenderError, RenderWait,
+    Rendered, Translated, TranslatedWait,
+};
+use super::{GateId, Inner, Jobs};
+use crate::cache::BookKey;
+use crate::engine::inpaint::{CleanSpec, Inpainter, leftover_specs};
+use crate::engine::{PageResult, Region};
+use crate::lrr::LrrSource;
+use crate::render::fonts::{self, FontStatus, FontStore};
+use crate::render::{ImageFormat, RenderProfile, Typesetter, apply_patches, compose, has_text};
+use crate::translate::prompt::{MAX_CONTEXT_CHARS, clamp_context};
+use crate::translate::{Segment, TranslateError, TranslateRequest, lang};
+
+/// How often the render-ahead task looks again while a reader's request is busy.
+const AHEAD_POLL: Duration = Duration::from_millis(500);
+/// Longest the render-ahead task waits for the OCR of one page.
+const AHEAD_PAGE_WAIT: Duration = Duration::from_secs(2);
+/// Longest the render-ahead task sleeps without a window to work on.
+const AHEAD_IDLE: Duration = Duration::from_secs(30);
+/// How often a request re-checks a font that is downloading.
+const FONT_POLL: Duration = Duration::from_millis(250);
+
+/// Counts a reader's clean/render request in flight; render-ahead steps aside while any runs.
+pub(super) struct FocusGuard(Arc<Inner>);
+
+impl FocusGuard {
+    pub(super) fn new(inner: &Arc<Inner>) -> Self {
+        inner.focus_requests.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(inner))
+    }
+
+    /// A guard when `intent` is the reader's own request.
+    pub(super) fn for_intent(inner: &Arc<Inner>, intent: PageIntent) -> Option<Self> {
+        (intent == PageIntent::Focus).then(|| Self::new(inner))
+    }
+}
+
+impl Drop for FocusGuard {
+    fn drop(&mut self) {
+        self.0.focus_requests.fetch_sub(1, Ordering::AcqRel);
+        self.0.render_wake.notify_one();
+    }
+}
+
+/// One entry of [`Inner::gates`]; removed again when the last user lets go.
+struct Gate {
+    inner: Arc<Inner>,
+    id: GateId,
+    mutex: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl Gate {
+    async fn enter(&self) -> tokio::sync::MutexGuard<'_, ()> {
+        self.mutex.lock().await
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        let mut gates = self.inner.gates.lock().expect("gates lock poisoned");
+        // The map and this guard hold one reference each; more means someone else waits.
+        if Arc::strong_count(&self.mutex) <= 2 {
+            gates.remove(&self.id);
+        }
+    }
+}
+
+/// What a request needs to know about its job.
+struct Snapshot {
+    key: BookKey,
+    source: LrrSource,
+    url: String,
+    profile: Option<Arc<RenderProfile>>,
+}
+
+/// Translated texts of one page.
+struct Texts {
+    map: BTreeMap<usize, String>,
+    partial: bool,
+}
+
+fn target_lang(profile: &RenderProfile, lang: Option<&str>) -> Result<String, RenderError> {
+    let tgt = lang.unwrap_or(&profile.target_lang);
+    if lang::is_supported_target(tgt) {
+        Ok(tgt.to_owned())
+    } else {
+        Err(RenderError::BadLang(tgt.to_owned()))
+    }
+}
+
+/// The regions to translate: those with text, and in bubbles only when the profile says so.
+fn segments(profile: &RenderProfile, page: &PageResult) -> Vec<Segment> {
+    if page.error.is_some() {
+        return Vec::new();
+    }
+    page.regions
+        .iter()
+        .filter(|r| !profile.skip_outside_bubbles || r.bubble.is_some())
+        .filter_map(|r| {
+            let text = r.text.trim();
+            (!text.is_empty()).then(|| Segment {
+                id: r.id,
+                text: text.to_owned(),
+            })
+        })
+        .collect()
+}
+
+impl Inner {
+    fn snapshot(&self, job_id: &str, index: usize) -> Result<Snapshot, JobsError> {
+        let mut state = self.lock();
+        let job = state.job_mut(job_id).ok_or(JobsError::JobNotFound)?;
+        let url = job.urls.get(index).ok_or(JobsError::BadIndex)?.clone();
+        Ok(Snapshot {
+            key: job.key.clone(),
+            source: job.source.clone(),
+            url,
+            profile: job.render.clone(),
+        })
+    }
+
+    /// The text of the page before `index`, when it is finished.
+    fn previous_text(&self, job_id: &str, index: usize) -> Option<String> {
+        let prev = index.checked_sub(1)?;
+        let mut state = self.lock();
+        let job = state.job_mut(job_id)?;
+        let page = job.results.get(prev)?.as_ref()?;
+        if page.error.is_some() {
+            return None;
+        }
+        let text = page
+            .regions
+            .iter()
+            .map(|r| r.text.trim())
+            .filter(|t| !t.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (!text.is_empty()).then_some(text)
+    }
+
+    fn gate(self: &Arc<Self>, page: PageId, key: String) -> Gate {
+        let id = (page, key);
+        let mutex = {
+            let mut gates = self.gates.lock().expect("gates lock poisoned");
+            Arc::clone(gates.entry(id.clone()).or_default())
+        };
+        Gate {
+            inner: Arc::clone(self),
+            id,
+            mutex,
+        }
+    }
+
+    /// The translated texts of a page: from the disk cache, plus a translator call for the
+    /// regions that are missing.
+    async fn translate_page(
+        self: &Arc<Self>,
+        job_id: &str,
+        index: usize,
+        key: &BookKey,
+        profile: &Arc<RenderProfile>,
+        page: &PageResult,
+        tgt: &str,
+    ) -> Result<Texts, TranslateError> {
+        let tkey = profile.translation_key(self.engine.ocr_version(), tgt);
+        let gate = self.gate((job_id.to_owned(), index), format!("t:{tkey}"));
+        let _turn = gate.enter().await;
+        let cache = Arc::clone(&self.cache);
+        let (cache_key, read_key) = (key.clone(), tkey.clone());
+        let cached = tokio::task::spawn_blocking(move || {
+            cache.get_translation(&cache_key, index, &read_key)
+        })
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+        let wanted = segments(profile, page);
+        let missing: Vec<Segment> = wanted
+            .iter()
+            .filter(|s| !cached.contains_key(&s.id))
+            .cloned()
+            .collect();
+        if missing.is_empty() {
+            return Ok(Texts {
+                map: cached,
+                partial: false,
+            });
+        }
+        let context = if profile.use_context {
+            self.previous_text(job_id, index)
+                .map(|t| clamp_context(&t, MAX_CONTEXT_CHARS))
+                .filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        let _permit = self
+            .translate_gate
+            .acquire()
+            .await
+            .expect("translate gate is never closed");
+        let outcome = profile
+            .translator
+            .translate(TranslateRequest {
+                segments: &missing,
+                src: &profile.source_lang,
+                tgt,
+                context: context.as_deref(),
+                glossary: &profile.glossary,
+            })
+            .await;
+        match outcome {
+            Ok(fresh) => {
+                let mut map = cached;
+                map.extend(fresh);
+                let partial = wanted.iter().any(|s| !map.contains_key(&s.id));
+                let cache = Arc::clone(&self.cache);
+                let (cache_key, stored) = (key.clone(), map.clone());
+                let stored_ok = tokio::task::spawn_blocking(move || {
+                    cache.put_translation(&cache_key, index, &tkey, &stored)
+                })
+                .await;
+                if let Ok(Err(e)) = stored_ok {
+                    warn!(error = %e, "cannot cache translation");
+                }
+                Ok(Texts { map, partial })
+            }
+            Err(e) if cached.is_empty() => Err(e),
+            Err(e) => {
+                warn!(page = index, error = %e, "translation failed, using the cached texts");
+                Ok(Texts {
+                    map: cached,
+                    partial: true,
+                })
+            }
+        }
+    }
+
+    /// Whether the script font of the target is ready; starts its download when it is not.
+    ///
+    /// `Ok(false)`: still downloading when `deadline` passed.
+    async fn font_ready(&self, name: &'static str, deadline: Instant) -> Result<bool, RenderError> {
+        let Some(store): Option<&Arc<FontStore>> = self.fonts.as_ref() else {
+            return Err(RenderError::FontUnavailable(name.to_owned()));
+        };
+        let mut started = false;
+        loop {
+            match store.status(name) {
+                FontStatus::Ready => return Ok(true),
+                FontStatus::Failed(reason) => {
+                    // The next request retries the download.
+                    if !started {
+                        store.ensure(name);
+                    }
+                    debug!(font = name, %reason, "font download failed");
+                    return Err(RenderError::FontUnavailable(name.to_owned()));
+                }
+                FontStatus::Missing => {
+                    store.ensure(name);
+                    started = true;
+                }
+                FontStatus::Downloading => started = true,
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            tokio::time::sleep(remaining.min(FONT_POLL)).await;
+        }
+    }
+
+    /// The rendered image of a page; see [`Jobs::rendered`].
+    pub(super) async fn render(
+        self: &Arc<Self>,
+        job_id: &str,
+        index: usize,
+        wait: Duration,
+        intent: PageIntent,
+        lang: Option<&str>,
+        format: ImageFormat,
+    ) -> Result<RenderWait, RenderError> {
+        let inpainter = self.inpainter.clone().ok_or(RenderError::Unavailable)?;
+        let snap = self.snapshot(job_id, index)?;
+        let profile = snap.profile.clone().ok_or(RenderError::NoProfile)?;
+        let tgt = target_lang(&profile, lang)?;
+        if intent == PageIntent::Focus {
+            self.schedule_render_ahead(job_id, index, lang, format);
+        }
+        let deadline = Instant::now() + wait;
+        let page = match self.page(job_id, index, wait, intent).await? {
+            PageWait::Ready(page) => page,
+            PageWait::Pending { position } => return Ok(RenderWait::Pending { position }),
+        };
+        if page.error.is_none()
+            && let Some(font) = fonts::script_font_for(&tgt)
+            && !self.font_ready(font, deadline).await?
+        {
+            return Ok(RenderWait::Pending { position: 0 });
+        }
+
+        let tkey = profile.translation_key(self.engine.ocr_version(), &tgt);
+        let dilate = self.cfg.inpaint_dilate.load(Ordering::Relaxed);
+        let rkey = profile.render_key(&tkey, dilate, format, self.typesetter.version());
+        let cache_on = self.cfg.render_cache.load(Ordering::Relaxed);
+        let ext = format.extension();
+        let gate = self.gate((job_id.to_owned(), index), rkey.clone());
+        let _turn = gate.enter().await;
+        if cache_on {
+            let cache = Arc::clone(&self.cache);
+            let (key, read_key) = (snap.key.clone(), rkey.clone());
+            let hit = tokio::task::spawn_blocking(move || {
+                cache.get_rendered(&key, index, &read_key, ext)
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(bytes) = hit {
+                return Ok(RenderWait::Ready(Rendered {
+                    bytes: Arc::new(bytes),
+                    content_type: format.content_type(),
+                    key: rkey,
+                }));
+            }
+        }
+        let start = Instant::now();
+
+        if page.error.is_some() {
+            // A page that could not be read goes out as it is; not cached, so its key differs.
+            let bytes = self
+                .with_page_image(snap.source, &snap.url, move |img| {
+                    Ok(format.encode(&img).map_err(|_| RenderError::Encode))
+                })
+                .await??;
+            return Ok(RenderWait::Ready(Rendered {
+                bytes: Arc::new(bytes),
+                content_type: format.content_type(),
+                key: format!("{rkey}e"),
+            }));
+        }
+
+        let texts = self
+            .translate_page(job_id, index, &snap.key, &profile, &page, &tgt)
+            .await
+            .map_err(RenderError::Translate)?
+            .map;
+        let typesetter = Arc::clone(&self.typesetter);
+        let style = profile.style.clone();
+        let work_page = Arc::clone(&page);
+        let work_lang = tgt.clone();
+        let bytes = self
+            .with_page_image(snap.source, &snap.url, move |original| {
+                Ok(render_image(
+                    inpainter.as_ref(),
+                    typesetter.as_ref(),
+                    &original,
+                    &work_page,
+                    &texts,
+                    &style,
+                    &work_lang,
+                    dilate,
+                    format,
+                ))
+            })
+            .await??;
+        info!(
+            page = index,
+            ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
+            bytes = bytes.len(),
+            "page rendered"
+        );
+        let bytes = Arc::new(bytes);
+        if cache_on {
+            let cache = Arc::clone(&self.cache);
+            let (key, stored, store_key) = (snap.key, Arc::clone(&bytes), rkey.clone());
+            let stored = tokio::task::spawn_blocking(move || {
+                let put = cache.put_rendered(&key, index, &store_key, ext, &stored);
+                if cache.cap_check_due()
+                    && let Err(e) = cache.enforce_cap()
+                {
+                    warn!(error = %e, "cache size check failed");
+                }
+                put
+            })
+            .await;
+            if let Ok(Err(e)) = stored {
+                warn!(error = %e, "cannot cache rendered page");
+            }
+        }
+        Ok(RenderWait::Ready(Rendered {
+            bytes,
+            content_type: format.content_type(),
+            key: rkey,
+        }))
+    }
+
+    /// Records the pages after `index` that the render-ahead task should render.
+    pub(super) fn schedule_render_ahead(
+        &self,
+        job_id: &str,
+        index: usize,
+        lang: Option<&str>,
+        format: ImageFormat,
+    ) {
+        let ahead = self
+            .cfg
+            .render_ahead
+            .load(Ordering::Relaxed)
+            .min(MAX_RENDER_AHEAD);
+        // Pre-rendered pages are only reachable through the disk cache.
+        let on = ahead > 0 && self.cfg.render_cache.load(Ordering::Relaxed);
+        {
+            let mut state = self.lock();
+            let Some(job) = state.job_mut(job_id) else {
+                return;
+            };
+            let last = job.results.len().saturating_sub(1);
+            let (from, to) = (index + 1, (index + ahead).min(last));
+            job.render_ahead = (on && from <= to).then(|| RenderAhead {
+                from,
+                to,
+                lang: lang.map(str::to_owned),
+                format,
+            });
+        }
+        self.render_wake.notify_one();
+    }
+
+    /// Background task: renders the windows of [`Inner::schedule_render_ahead`], one page at a
+    /// time, only while no reader's request is waiting.
+    pub(super) async fn render_ahead_loop(self: Arc<Self>) {
+        loop {
+            let woken = self.render_wake.notified();
+            tokio::pin!(woken);
+            woken.as_mut().enable();
+            match self.next_ahead() {
+                Ahead::Idle => {
+                    let _ = tokio::time::timeout(AHEAD_IDLE, woken).await;
+                }
+                Ahead::Busy => {
+                    let _ = tokio::time::timeout(AHEAD_POLL, woken).await;
+                }
+                Ahead::Page { job_id, window } => self.render_ahead_page(&job_id, window).await,
+            }
+        }
+    }
+
+    fn next_ahead(&self) -> Ahead {
+        if self.cfg.render_ahead.load(Ordering::Relaxed) == 0
+            || !self.cfg.render_cache.load(Ordering::Relaxed)
+        {
+            return Ahead::Idle;
+        }
+        let state = self.lock();
+        let Some(job) = state
+            .jobs
+            .iter()
+            .filter(|j| j.render_ahead.is_some())
+            .max_by_key(|j| j.last_touch)
+        else {
+            return Ahead::Idle;
+        };
+        if self.focus_requests.load(Ordering::Acquire) > 0 || !state.explicit.is_empty() {
+            return Ahead::Busy;
+        }
+        match &job.render_ahead {
+            Some(window) => Ahead::Page {
+                job_id: job.id.clone(),
+                window: window.clone(),
+            },
+            None => Ahead::Idle,
+        }
+    }
+
+    async fn render_ahead_page(self: &Arc<Self>, job_id: &str, window: RenderAhead) {
+        let index = window.from;
+        let outcome = self
+            .render(
+                job_id,
+                index,
+                AHEAD_PAGE_WAIT,
+                PageIntent::Background,
+                window.lang.as_deref(),
+                window.format,
+            )
+            .await;
+        let advance = match &outcome {
+            Ok(RenderWait::Ready(_)) => true,
+            Ok(RenderWait::Pending { .. }) => false,
+            Err(e) => {
+                warn!(page = index, error = %e, "render-ahead failed");
+                true
+            }
+        };
+        if !advance {
+            tokio::time::sleep(AHEAD_POLL).await;
+            return;
+        }
+        let mut state = self.lock();
+        if let Some(job) = state.job_mut(job_id)
+            && job.render_ahead.as_ref() == Some(&window)
+        {
+            job.render_ahead = (index < window.to).then(|| RenderAhead {
+                from: index + 1,
+                ..window
+            });
+        }
+    }
+}
+
+/// What the render-ahead task does next.
+enum Ahead {
+    /// No window, or the feature is off.
+    Idle,
+    /// A reader's request is running: look again soon.
+    Busy,
+    Page {
+        job_id: String,
+        window: RenderAhead,
+    },
+}
+
+/// Cleans `specs` on `page` with the inpainter and pastes the patches.
+fn clean_pass(
+    inpainter: &dyn Inpainter,
+    page: &mut RgbImage,
+    specs: &[CleanSpec],
+    dilate: usize,
+) -> Result<(), CleanError> {
+    if specs.is_empty() {
+        return Ok(());
+    }
+    let patches = inpainter.clean_specs(page, specs, dilate).map_err(|e| {
+        warn!(error = %e, "inpainting failed");
+        CleanError::Inference
+    })?;
+    apply_patches(page, &patches).map_err(|e| {
+        warn!(error = %e, "cannot apply patches");
+        CleanError::Inference
+    })
+}
+
+/// Clean (every region with a mask, forced), leftover pass, typeset, encode.
+#[expect(clippy::too_many_arguments, reason = "one pure pipeline step")]
+fn render_image(
+    inpainter: &dyn Inpainter,
+    typesetter: &dyn Typesetter,
+    original: &RgbImage,
+    page: &PageResult,
+    texts: &BTreeMap<usize, String>,
+    style: &crate::render::RenderStyle,
+    lang: &str,
+    dilate: usize,
+    format: ImageFormat,
+) -> Result<Vec<u8>, RenderError> {
+    // A region with nothing to typeset (no translation, or only symbols such as a heart)
+    // keeps its original pixels: cleaning it would leave an empty blob.
+    let regions: Vec<Region> = page
+        .regions
+        .iter()
+        .filter(|r| texts.get(&r.id).is_some_and(|t| has_text(t)))
+        .cloned()
+        .collect();
+    let specs: Vec<CleanSpec> = regions
+        .iter()
+        .filter(|r| r.mask.is_some())
+        .map(|r| CleanSpec {
+            id: r.id,
+            patch_box: r.bbox,
+            mask_box: r.bbox,
+            mask: r.mask.clone(),
+            force: true,
+        })
+        .collect();
+    let mut cleaned = original.clone();
+    clean_pass(inpainter, &mut cleaned, &specs, dilate)?;
+    let leftover = leftover_specs(&cleaned, &regions);
+    clean_pass(inpainter, &mut cleaned, &leftover, dilate)?;
+    // A typesetter panic fails this page only (the locks it holds recover from poisoning).
+    let composed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        compose(original, cleaned, page, texts, style, lang, typesetter)
+    }));
+    let rendered = match composed {
+        Ok(result) => result.map_err(|e| {
+            warn!(page = page.index, error = %format!("{e:#}"), "typesetting failed");
+            RenderError::Encode
+        })?,
+        Err(panic) => {
+            let msg = panic
+                .downcast_ref::<String>()
+                .map(String::as_str)
+                .or_else(|| panic.downcast_ref::<&str>().copied())
+                .unwrap_or("unknown panic");
+            warn!(page = page.index, panic = msg, "typesetting panicked");
+            return Err(RenderError::Encode);
+        }
+    };
+    rendered.encode(format).map_err(|e| {
+        warn!(error = %format!("{e:#}"), "encoding failed");
+        RenderError::Encode
+    })
+}
+
+impl Jobs {
+    /// The page as a finished image: cleaned, translated and typeset with the render
+    /// profile of the job. Waits for the page's OCR like [`Jobs::page`]; the rest runs to
+    /// the end (once, however many requests ask) and is cached on disk. `lang` replaces the
+    /// profile's target language. A reader's request (`Focus`) also starts the render-ahead.
+    ///
+    /// # Errors
+    /// [`RenderError`]: no inpainter, no profile, bad language, unusable font, failed
+    /// download, translation or inference.
+    pub async fn rendered(
+        &self,
+        job_id: &str,
+        index: usize,
+        wait: Duration,
+        intent: PageIntent,
+        lang: Option<&str>,
+        format: ImageFormat,
+    ) -> Result<RenderWait, RenderError> {
+        let _focus = FocusGuard::for_intent(&self.inner, intent);
+        self.inner
+            .render(job_id, index, wait, intent, lang, format)
+            .await
+    }
+
+    /// The translated texts of a page (translating when they are not cached yet).
+    ///
+    /// # Errors
+    /// [`RenderError`]: no profile, bad language, unknown job or page, failed translation.
+    pub async fn translated(
+        &self,
+        job_id: &str,
+        index: usize,
+        wait: Duration,
+        intent: PageIntent,
+        lang: Option<&str>,
+    ) -> Result<TranslatedWait, RenderError> {
+        let _focus = FocusGuard::for_intent(&self.inner, intent);
+        let snap = self.inner.snapshot(job_id, index)?;
+        let profile = snap.profile.clone().ok_or(RenderError::NoProfile)?;
+        let tgt = target_lang(&profile, lang)?;
+        let page = match self.inner.page(job_id, index, wait, intent).await? {
+            PageWait::Ready(page) => page,
+            PageWait::Pending { position } => return Ok(TranslatedWait::Pending { position }),
+        };
+        let texts = self
+            .inner
+            .translate_page(job_id, index, &snap.key, &profile, &page, &tgt)
+            .await
+            .map_err(RenderError::Translate)?;
+        Ok(TranslatedWait::Ready(Translated {
+            texts: texts.map,
+            partial: texts.partial,
+            lang: tgt,
+            engine: profile.translator.kind().as_str(),
+        }))
+    }
+
+    /// The translated texts already stored for a page; never calls a translator.
+    pub async fn cached_translation(
+        &self,
+        job_id: &str,
+        index: usize,
+        lang: Option<&str>,
+    ) -> Option<Translated> {
+        let snap = self.inner.snapshot(job_id, index).ok()?;
+        let profile = snap.profile?;
+        let tgt = target_lang(&profile, lang).ok()?;
+        let tkey = profile.translation_key(self.inner.engine.ocr_version(), &tgt);
+        let cache = Arc::clone(&self.inner.cache);
+        let texts =
+            tokio::task::spawn_blocking(move || cache.get_translation(&snap.key, index, &tkey))
+                .await
+                .ok()
+                .flatten()
+                .filter(|t| !t.is_empty())?;
+        Some(Translated {
+            texts,
+            partial: false,
+            lang: tgt,
+            engine: profile.translator.kind().as_str(),
+        })
+    }
+
+    /// Pages rendered ahead of the reader (live setting, 0 = off).
+    pub fn render_ahead(&self) -> usize {
+        self.inner.cfg.render_ahead.load(Ordering::Relaxed)
+    }
+
+    /// The downloadable fonts, when the server has a store for them.
+    pub fn font_store(&self) -> Option<&Arc<FontStore>> {
+        self.inner.fonts.as_ref()
+    }
+
+    /// The HTTP client of the translators; settings builds profiles with it.
+    pub fn translate_client(&self) -> &reqwest::Client {
+        &self.inner.translate_client
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use image::Rgb;
+
+    use super::*;
+    use crate::engine::inpaint::Patch;
+    use crate::engine::mask::Mask;
+    use crate::render::{LayoutTypesetter, RenderStyle};
+
+    /// Paints every spec box grey and records which regions it was asked to clean.
+    #[derive(Default)]
+    struct GreyInpainter(Mutex<Vec<usize>>);
+
+    impl Inpainter for GreyInpainter {
+        fn clean(
+            &self,
+            _page: &RgbImage,
+            _regions: &[Region],
+            _extra_dilate: usize,
+        ) -> anyhow::Result<Vec<Patch>> {
+            Ok(Vec::new())
+        }
+
+        fn clean_specs(
+            &self,
+            _page: &RgbImage,
+            specs: &[CleanSpec],
+            _extra_dilate: usize,
+        ) -> anyhow::Result<Vec<Patch>> {
+            use base64::Engine as _;
+            use image::ImageEncoder;
+            let mut patches = Vec::new();
+            for s in specs {
+                self.0.lock().unwrap().push(s.id);
+                let [l, t, r, b] = s.patch_box;
+                let grey = RgbImage::from_pixel((r - l) as u32, (b - t) as u32, Rgb([128; 3]));
+                let mut png = Vec::new();
+                image::codecs::png::PngEncoder::new(&mut png).write_image(
+                    grey.as_raw(),
+                    grey.width(),
+                    grey.height(),
+                    image::ExtendedColorType::Rgb8,
+                )?;
+                patches.push(Patch {
+                    id: s.id,
+                    bbox: s.patch_box,
+                    png: base64::engine::general_purpose::STANDARD.encode(png),
+                });
+            }
+            Ok(patches)
+        }
+    }
+
+    fn region(id: usize, bbox: [i32; 4]) -> Region {
+        Region {
+            id,
+            bbox,
+            vertical: false,
+            text: "x".into(),
+            conf: 1.0,
+            lines: Vec::new(),
+            mask: Some(Mask {
+                w: 1,
+                h: 1,
+                png: String::new(),
+            }),
+            bubble: Some([bbox[0] - 10, bbox[1] - 10, bbox[2] + 10, bbox[3] + 10]),
+        }
+    }
+
+    #[test]
+    fn regions_without_readable_text_keep_their_original_pixels() {
+        let mut original = RgbImage::from_pixel(300, 200, Rgb([250, 250, 250]));
+        for y in 100..140 {
+            for x in 200..260 {
+                original.put_pixel(x, y, Rgb([10, 10, 10]));
+            }
+        }
+        let page = PageResult {
+            index: 0,
+            w: 300,
+            h: 200,
+            ocr_version: 1,
+            ms: 0,
+            regions: vec![
+                region(1, [40, 40, 120, 90]),
+                region(2, [200, 100, 260, 140]),
+                region(3, [20, 150, 60, 190]),
+            ],
+            error: None,
+        };
+        // 1: text, 2: a heart only, 3: no translation at all
+        let texts = BTreeMap::from([(1, "Hello".to_owned()), (2, "\u{2661}".to_owned())]);
+        let inpainter = GreyInpainter::default();
+        let bytes = render_image(
+            &inpainter,
+            &LayoutTypesetter::new(),
+            &original,
+            &page,
+            &texts,
+            &RenderStyle::default(),
+            "en",
+            4,
+            ImageFormat::Png,
+        )
+        .unwrap();
+        let cleaned = inpainter.0.lock().unwrap().clone();
+        assert!(cleaned.contains(&1) && !cleaned.contains(&2) && !cleaned.contains(&3));
+        let out = image::load_from_memory(&bytes).unwrap().into_rgb8();
+        // region 2 is exactly as the original (the heart stays), region 1 was cleaned
+        for y in 100..140 {
+            for x in 200..260 {
+                assert_eq!(out.get_pixel(x, y), original.get_pixel(x, y));
+            }
+        }
+        assert_ne!(out.get_pixel(45, 45), original.get_pixel(45, 45));
+    }
+}

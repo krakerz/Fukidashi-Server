@@ -1,11 +1,22 @@
 //! Public types for the job scheduler.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+use serde::Serialize;
 
 use crate::engine::PageResult;
 use crate::engine::inpaint::{DEFAULT_EXTRA_DILATE, Patch};
 use crate::lrr::LrrError;
+use crate::render::fonts::FontStore;
+use crate::render::{LayoutTypesetter, RenderProfile, TranslatorSource, Typesetter};
+use crate::translate::{BackendKind, TranslateError};
+
+/// Default for [`JobsConfig::render_ahead`].
+pub const DEFAULT_RENDER_AHEAD: usize = 3;
+/// Largest accepted `render_ahead`.
+pub const MAX_RENDER_AHEAD: usize = 10;
 
 /// Tunables of the job scheduler.
 #[derive(Debug, Clone)]
@@ -18,6 +29,10 @@ pub struct JobsConfig {
     pub max_jobs: usize,
     /// Extra dilation around detected text masks when inpainting, in page pixels.
     pub inpaint_dilate: Arc<AtomicUsize>,
+    /// Whether rendered page images are stored on disk (live setting).
+    pub render_cache: Arc<AtomicBool>,
+    /// Pages rendered ahead of the one being read, 0 = off (live setting).
+    pub render_ahead: Arc<AtomicUsize>,
 }
 
 impl Default for JobsConfig {
@@ -27,6 +42,59 @@ impl Default for JobsConfig {
             idle: std::time::Duration::from_secs(30 * 60),
             max_jobs: 4,
             inpaint_dilate: Arc::new(AtomicUsize::new(DEFAULT_EXTRA_DILATE)),
+            render_cache: Arc::new(AtomicBool::new(true)),
+            render_ahead: Arc::new(AtomicUsize::new(DEFAULT_RENDER_AHEAD)),
+        }
+    }
+}
+
+/// What the render pipeline needs besides the OCR engine.
+#[derive(Clone)]
+pub struct RenderSetup {
+    pub typesetter: Arc<dyn Typesetter>,
+    /// Downloadable script fonts; `None`: only the bundled fonts exist.
+    pub fonts: Option<Arc<FontStore>>,
+    /// Client of the translators.
+    pub client: reqwest::Client,
+}
+
+impl Default for RenderSetup {
+    fn default() -> Self {
+        Self {
+            typesetter: Arc::new(LayoutTypesetter::new()),
+            fonts: None,
+            client: reqwest::Client::new(),
+        }
+    }
+}
+
+/// What `open_book` does with the render profile of the job.
+#[derive(Debug, Clone, Default)]
+pub enum ProfileChange {
+    /// The request had no `render` field: the job keeps the profile it has.
+    #[default]
+    Keep,
+    /// `"render": null`.
+    Clear,
+    Set(Arc<RenderProfile>),
+}
+
+/// The part of a render profile that is echoed to clients (never secrets).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RenderSummary {
+    pub target_lang: String,
+    pub translator_kind: BackendKind,
+    pub translator_source: TranslatorSource,
+    pub font: String,
+}
+
+impl RenderSummary {
+    pub(super) fn of(profile: &RenderProfile) -> Self {
+        Self {
+            target_lang: profile.target_lang.clone(),
+            translator_kind: profile.translator.kind(),
+            translator_source: profile.translator_source,
+            font: profile.style.font.clone(),
         }
     }
 }
@@ -55,6 +123,8 @@ pub struct BookInfo {
     pub job_id: String,
     pub pages: usize,
     pub done: usize,
+    /// The render profile of the job after this call.
+    pub render: Option<RenderSummary>,
 }
 
 /// Outcome of asking for one page.
@@ -100,6 +170,8 @@ pub enum PageIntent {
     /// Speculative (next page): never takes the focus or demotes the focused
     /// page, the page just keeps its read-ahead priority.
     Prefetch,
+    /// The server's own render-ahead: like `Prefetch`, but the job is not kept alive by it.
+    Background,
 }
 
 /// Pages finished after a sequence number.
@@ -109,4 +181,62 @@ pub struct Batch {
     pub done: usize,
     pub total: usize,
     pub pages: Vec<Arc<PageResult>>,
+}
+
+/// Outcome of asking for a rendered page.
+#[derive(Debug, Clone)]
+pub enum RenderWait {
+    Ready(Rendered),
+    /// Not finished yet (OCR queue or font download); `position` pages are scheduled before it.
+    Pending {
+        position: usize,
+    },
+}
+
+/// An encoded rendered page.
+#[derive(Debug, Clone)]
+pub struct Rendered {
+    pub bytes: Arc<Vec<u8>>,
+    pub content_type: &'static str,
+    /// Cache key of the image, also its `ETag`.
+    pub key: String,
+}
+
+/// Outcome of asking for the translated texts of a page.
+#[derive(Debug, Clone)]
+pub enum TranslatedWait {
+    Ready(Translated),
+    Pending { position: usize },
+}
+
+/// Translated texts of one page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Translated {
+    /// Region id to translated text.
+    pub texts: BTreeMap<usize, String>,
+    /// Some regions that have text are missing.
+    pub partial: bool,
+    pub lang: String,
+    pub engine: &'static str,
+}
+
+/// Why a page could not be translated or rendered.
+#[derive(Debug, thiserror::Error)]
+pub enum RenderError {
+    #[error("rendering needs inpainting, which is not enabled")]
+    Unavailable,
+    #[error("the book was opened without a render profile")]
+    NoProfile,
+    #[error("unsupported language {0:?}")]
+    BadLang(String),
+    #[error("font download failed: {0}")]
+    FontUnavailable(String),
+    #[error(transparent)]
+    Clean(#[from] CleanError),
+    #[error(transparent)]
+    Jobs(#[from] JobsError),
+    #[error("translation failed: {0}")]
+    Translate(TranslateError),
+    #[error("rendering failed")]
+    Encode,
 }

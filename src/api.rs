@@ -1,14 +1,16 @@
 //! HTTP API (`/v1`). JSON, snake_case; errors are `{ "error": code, "message": text }`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
-use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::{Level, info_span};
@@ -18,10 +20,15 @@ use crate::engine::inpaint::{INPAINT_VERSION, Patch};
 use crate::engine::mask::Mask;
 use crate::jobs::{
     CleanError, CleanRegionInput, CleanWait, ImageError, Jobs, JobsError, PageIntent, PageWait,
+    ProfileChange, RenderError, RenderSummary, RenderWait, TranslatedWait,
 };
 use crate::lan;
 use crate::lrr::{ApiKey, LrrError, normalize_base};
+use crate::render::fonts::{self, FontStatus};
+use crate::render::request::RenderRequest;
+use crate::render::{ImageFormat, RENDER_VERSION};
 use crate::settings::{self, Settings};
+use crate::translate::TranslateError;
 
 /// Largest accepted request body (uploads).
 const MAX_BODY: usize = 25 * 1024 * 1024;
@@ -64,6 +71,16 @@ pub enum ApiError {
     ConfigFile(String),
     #[error("inpainting is not enabled on this server")]
     InpaintDisabled,
+    #[error("rendering needs inpainting, which is not enabled on this server")]
+    RenderUnavailable,
+    #[error("open the book with a render profile")]
+    NoRenderProfile,
+    #[error("translation failed: {0}")]
+    TranslateFailed(String),
+    #[error("the translation service is rate limiting requests")]
+    TranslateRateLimited,
+    #[error("font download failed: {0}")]
+    FontUnavailable(String),
 }
 
 impl ApiError {
@@ -82,6 +99,11 @@ impl ApiError {
             Self::NotLocal => (StatusCode::FORBIDDEN, "not_local"),
             Self::ConfigFile(_) => (StatusCode::INTERNAL_SERVER_ERROR, "config_file"),
             Self::InpaintDisabled => (StatusCode::NOT_FOUND, "inpaint_disabled"),
+            Self::RenderUnavailable => (StatusCode::NOT_FOUND, "render_unavailable"),
+            Self::NoRenderProfile => (StatusCode::CONFLICT, "render_profile_missing"),
+            Self::TranslateFailed(_) => (StatusCode::BAD_GATEWAY, "translate_failed"),
+            Self::TranslateRateLimited => (StatusCode::TOO_MANY_REQUESTS, "translate_rate_limited"),
+            Self::FontUnavailable(_) => (StatusCode::BAD_GATEWAY, "font_unavailable"),
         }
     }
 }
@@ -143,6 +165,22 @@ impl From<CleanError> for ApiError {
     }
 }
 
+impl From<RenderError> for ApiError {
+    fn from(e: RenderError) -> Self {
+        match e {
+            RenderError::Unavailable => Self::RenderUnavailable,
+            RenderError::NoProfile => Self::NoRenderProfile,
+            RenderError::BadLang(l) => Self::BadRequest(format!("unsupported language {l:?}")),
+            RenderError::FontUnavailable(name) => Self::FontUnavailable(name),
+            RenderError::Clean(e) => e.into(),
+            RenderError::Jobs(e) => e.into(),
+            RenderError::Translate(TranslateError::RateLimited) => Self::TranslateRateLimited,
+            RenderError::Translate(e) => Self::TranslateFailed(e.to_string()),
+            RenderError::Encode => Self::Internal,
+        }
+    }
+}
+
 /// Builds the router; the LAN guard follows the live `allow_public` setting.
 pub fn router(state: AppState) -> Router {
     let trace = TraceLayer::new_for_http()
@@ -159,6 +197,15 @@ pub fn router(state: AppState) -> Router {
             "/v1/books/{job_id}/pages/{index}/clean",
             get(get_clean).post(post_clean),
         )
+        .route(
+            "/v1/books/{job_id}/pages/{index}/rendered",
+            get(get_rendered),
+        )
+        .route(
+            "/v1/books/{job_id}/pages/{index}/translated",
+            get(get_translated),
+        )
+        .route("/v1/fonts", get(list_fonts))
         .route("/v1/books/{job_id}/pages", get(pages_since))
         .route("/v1/ocr/image", post(ocr_image))
         .route_layer(middleware::from_fn_with_state(
@@ -184,6 +231,11 @@ struct HealthResponse {
     inpaint: bool,
     /// Bumped whenever `/clean` patches change for the same page; clients key patch caches on it.
     inpaint_version: u32,
+    /// Server-side rendering of translated pages is available (it needs inpainting).
+    render: bool,
+    render_version: u32,
+    /// Pages the server renders ahead of the reader (0 = off).
+    render_ahead: usize,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -196,6 +248,9 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         paused: state.jobs.is_paused(),
         inpaint: state.jobs.inpaint_enabled(),
         inpaint_version: INPAINT_VERSION,
+        render: state.jobs.inpaint_enabled(),
+        render_version: RENDER_VERSION,
+        render_ahead: state.jobs.render_ahead(),
     })
 }
 
@@ -207,6 +262,18 @@ struct OpenBook {
     page: usize,
     #[serde(default)]
     api_key: Option<String>,
+    /// Absent keeps the job's profile, an object replaces it, `null` clears it.
+    #[serde(default, deserialize_with = "present")]
+    render: Option<Option<RenderRequest>>,
+}
+
+/// Tells an absent field (`None`) from an explicit `null` (`Some(None)`).
+fn present<'de, D, T>(d: D) -> Result<Option<Option<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Option::<T>::deserialize(d).map(Some)
 }
 
 #[derive(Serialize)]
@@ -215,6 +282,9 @@ struct OpenBookResponse {
     pages: usize,
     ocr_version: u32,
     done: usize,
+    /// The render profile of the book now (never secrets); absent when it has none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    render: Option<RenderSummary>,
 }
 
 async fn open_book(
@@ -235,12 +305,25 @@ async fn open_book(
         return Err(ApiError::BadRequest("archive_id is not a valid id".into()));
     }
     let key = body.api_key.as_deref().and_then(ApiKey::new);
-    let info = state.jobs.open_book(&base, id, body.page, key).await?;
+    let profile = match body.render {
+        None => ProfileChange::Keep,
+        Some(None) => ProfileChange::Clear,
+        Some(Some(request)) => ProfileChange::Set(
+            state
+                .settings
+                .render_profile(request, state.jobs.translate_client())?,
+        ),
+    };
+    let info = state
+        .jobs
+        .open_book(&base, id, body.page, key, profile)
+        .await?;
     Ok(Json(OpenBookResponse {
         job_id: info.job_id,
         pages: info.pages,
         ocr_version: state.jobs.ocr_version(),
         done: info.done,
+        render: info.render,
     }))
 }
 
@@ -252,6 +335,10 @@ struct WaitQuery {
     prefetch: Option<String>,
     /// `1` or `true`: bypass flat-light bubble skip on `GET .../clean`.
     force: Option<String>,
+    /// Target language of `.../rendered` and `.../translated`, instead of the profile's.
+    lang: Option<String>,
+    /// Image format of `.../rendered`: `jpeg` (default), `webp` (lossless) or `png`.
+    format: Option<String>,
 }
 
 impl WaitQuery {
@@ -279,6 +366,27 @@ struct PendingPageResponse {
     position: usize,
 }
 
+fn pending(position: usize) -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(PendingPageResponse {
+            status: "pending",
+            position,
+        }),
+    )
+        .into_response()
+}
+
+/// A page plus its translated texts, when the server already has them.
+#[derive(Serialize)]
+struct PageWithTranslation<'a> {
+    #[serde(flatten)]
+    page: &'a PageResult,
+    /// Region id to translated text.
+    translated: BTreeMap<String, String>,
+    translated_lang: String,
+}
+
 async fn get_page(
     State(state): State<AppState>,
     Path((job_id, index)): Path<(String, usize)>,
@@ -286,16 +394,150 @@ async fn get_page(
 ) -> Result<Response, ApiError> {
     let page = state.jobs.page(&job_id, index, q.wait(), q.intent());
     Ok(match page.await? {
-        PageWait::Ready(result) => Json(result).into_response(),
-        PageWait::Pending { position } => (
-            StatusCode::ACCEPTED,
-            Json(PendingPageResponse {
-                status: "pending",
-                position,
-            }),
-        )
-            .into_response(),
+        PageWait::Ready(result) => {
+            // Only what is stored: asking for a page never starts a translation.
+            match state
+                .jobs
+                .cached_translation(&job_id, index, q.lang.as_deref())
+                .await
+            {
+                Some(t) => Json(PageWithTranslation {
+                    page: &result,
+                    translated: t
+                        .texts
+                        .into_iter()
+                        .map(|(id, text)| (id.to_string(), text))
+                        .collect(),
+                    translated_lang: t.lang,
+                })
+                .into_response(),
+                None => Json(result).into_response(),
+            }
+        }
+        PageWait::Pending { position } => pending(position),
     })
+}
+
+fn image_format(q: &WaitQuery) -> Result<ImageFormat, ApiError> {
+    q.format
+        .as_deref()
+        .map_or(Ok(ImageFormat::default()), str::parse)
+        .map_err(|e: crate::render::ImageFormatError| ApiError::BadRequest(e.to_string()))
+}
+
+async fn get_rendered(
+    State(state): State<AppState>,
+    Path((job_id, index)): Path<(String, usize)>,
+    Query(q): Query<WaitQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let format = image_format(&q)?;
+    let wait = state
+        .jobs
+        .rendered(
+            &job_id,
+            index,
+            q.wait(),
+            q.intent(),
+            q.lang.as_deref(),
+            format,
+        )
+        .await?;
+    let image = match wait {
+        RenderWait::Ready(image) => image,
+        RenderWait::Pending { position } => return Ok(pending(position)),
+    };
+    let etag = format!("\"{}\"", image.key);
+    let mut out_headers = HeaderMap::new();
+    out_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    out_headers.insert(
+        "x-fukidashi-render-version",
+        HeaderValue::from(RENDER_VERSION),
+    );
+    if let Ok(v) = HeaderValue::from_str(&etag) {
+        out_headers.insert(ETAG, v);
+    }
+    let unchanged = headers
+        .get(IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| {
+            v.trim() == "*"
+                || v.split(',')
+                    .any(|t| t.trim().trim_start_matches("W/") == etag)
+        });
+    if unchanged {
+        return Ok((StatusCode::NOT_MODIFIED, out_headers).into_response());
+    }
+    out_headers.insert(CONTENT_TYPE, HeaderValue::from_static(image.content_type));
+    Ok((StatusCode::OK, out_headers, image.bytes.as_ref().clone()).into_response())
+}
+
+#[derive(Serialize)]
+struct TranslatedResponse {
+    index: usize,
+    lang: String,
+    engine: &'static str,
+    /// Region id to translated text.
+    texts: BTreeMap<String, String>,
+    /// Some regions that have text are missing.
+    partial: bool,
+}
+
+async fn get_translated(
+    State(state): State<AppState>,
+    Path((job_id, index)): Path<(String, usize)>,
+    Query(q): Query<WaitQuery>,
+) -> Result<Response, ApiError> {
+    let wait = state
+        .jobs
+        .translated(&job_id, index, q.wait(), q.intent(), q.lang.as_deref())
+        .await?;
+    Ok(match wait {
+        TranslatedWait::Ready(t) => Json(TranslatedResponse {
+            index,
+            lang: t.lang,
+            engine: t.engine,
+            texts: t
+                .texts
+                .into_iter()
+                .map(|(id, text)| (id.to_string(), text))
+                .collect(),
+            partial: t.partial,
+        })
+        .into_response(),
+        TranslatedWait::Pending { position } => pending(position),
+    })
+}
+
+#[derive(Serialize)]
+struct FontEntry {
+    name: &'static str,
+    family: &'static str,
+    scripts: &'static [&'static str],
+    bundled: bool,
+    /// Bundled fonts always; the others once their first use finished the download.
+    downloaded: bool,
+    size_bytes: u64,
+}
+
+async fn list_fonts(State(state): State<AppState>) -> Json<Vec<FontEntry>> {
+    Json(
+        fonts::FONTS
+            .iter()
+            .map(|f| FontEntry {
+                name: f.name,
+                family: f.family,
+                scripts: f.scripts,
+                bundled: f.is_bundled(),
+                downloaded: f.is_bundled()
+                    || state
+                        .jobs
+                        .font_store()
+                        .is_some_and(|s| s.status(f.name) == FontStatus::Ready),
+                size_bytes: f.size_bytes(),
+            })
+            .collect(),
+    )
 }
 
 #[derive(Serialize)]

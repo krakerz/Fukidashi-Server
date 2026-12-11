@@ -13,7 +13,9 @@ pub mod lan;
 pub mod logging;
 pub mod lrr;
 pub mod models;
+pub mod render;
 pub mod settings;
+pub mod translate;
 #[cfg(feature = "tray")]
 pub mod tray;
 pub mod update;

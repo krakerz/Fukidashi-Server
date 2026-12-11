@@ -163,7 +163,7 @@
                   <div class="field-head">
                     <label for="check_updates">Check at startup</label>
                   </div>
-                  <p class="hint">Check GitHub Releases on launch.</p>
+                  <p class="hint">Check GitHub on launch.</p>
                 </div>
                 <label class="switch" aria-label="Check for updates at startup">
                   <input type="checkbox" id="check_updates" role="switch">
@@ -171,6 +171,50 @@
                 </label>
               </div>
               <p class="note" id="note-check_updates"></p>
+            </div>
+          </section>
+
+          <!-- Inpainting -->
+          <section class="card" aria-labelledby="h-inpaint">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-inpaint">Inpainting</h2>
+                  <p class="card-sub">Text erasure over textured artwork and bubbles.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="field field-toggle" id="field-inpaint">
+              <div class="toggle-row">
+                <div class="toggle-copy">
+                  <div class="field-head">
+                    <label for="inpaint">Erase text over artwork</label>
+                    <span class="badge restart" id="badge-inpaint" hidden></span>
+                  </div>
+                  <p class="hint">Rebuilds background behind text (needs GPU, 109 MB model).</p>
+                </div>
+                <label class="switch" aria-label="Erase text over artwork">
+                  <input type="checkbox" id="inpaint" role="switch">
+                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                </label>
+              </div>
+              <p class="note" id="note-inpaint"></p>
+            </div>
+
+            <div class="field" id="field-inpaint_dilate">
+              <div class="field-head">
+                <label for="inpaint_dilate">Erase dilation</label>
+              </div>
+              <div class="input-unit">
+                <input type="number" id="inpaint_dilate" min="0" max="16" step="1" inputmode="numeric">
+                <span class="unit-tag" aria-hidden="true">px</span>
+              </div>
+              <p class="hint">Extra pixels around text mask (0–16, default 5).</p>
+              <p class="note" id="note-inpaint_dilate"></p>
             </div>
           </section>
         </aside>
@@ -290,50 +334,6 @@
             </div>
           </section>
 
-          <!-- Inpainting -->
-          <section class="card" aria-labelledby="h-inpaint">
-            <div class="card-head">
-              <div class="card-title">
-                <span class="icon-box">
-                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
-                </span>
-                <div>
-                  <h2 id="h-inpaint">Inpainting</h2>
-                  <p class="card-sub">Text erasure over textured artwork and bubbles.</p>
-                </div>
-              </div>
-            </div>
-
-            <div class="field field-toggle" id="field-inpaint">
-              <div class="toggle-row">
-                <div class="toggle-copy">
-                  <div class="field-head">
-                    <label for="inpaint">Erase text over artwork</label>
-                    <span class="badge restart" id="badge-inpaint" hidden></span>
-                  </div>
-                  <p class="hint">Rebuilds background behind text. Needs GPU and downloads a 109 MB model.</p>
-                </div>
-                <label class="switch" aria-label="Erase text over artwork">
-                  <input type="checkbox" id="inpaint" role="switch">
-                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-                </label>
-              </div>
-              <p class="note" id="note-inpaint"></p>
-            </div>
-
-            <div class="field" id="field-inpaint_dilate">
-              <div class="field-head">
-                <label for="inpaint_dilate">Erase dilation</label>
-              </div>
-              <div class="input-unit">
-                <input type="number" id="inpaint_dilate" min="0" max="16" step="1" inputmode="numeric">
-                <span class="unit-tag" aria-hidden="true">px</span>
-              </div>
-              <p class="hint">Extra pixels around detected text when erasing (0–16, default 5).</p>
-              <p class="note" id="note-inpaint_dilate"></p>
-            </div>
-          </section>
-
           <!-- Network & LANraragi -->
           <section class="card" aria-labelledby="h-network">
             <div class="card-head">
@@ -382,6 +382,116 @@
                 <textarea id="allowed_lrr_servers" rows="2" spellcheck="false" placeholder="http://lanraragi.local:3000"></textarea>
                 <p class="hint">One URL per line. Leave empty to allow any server.</p>
                 <p class="note" id="note-allowed_lrr_servers"></p>
+              </div>
+            </div>
+          </section>
+
+          <!-- Translation & Rendering -->
+          <section class="card" aria-labelledby="h-translation">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-translation">Translation &amp; Rendering</h2>
+                  <p class="card-sub">Page rendering cache and translation backend.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="field-grid">
+              <div class="field field-toggle" id="field-render_cache">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="render_cache">Cache rendered pages</label>
+                    </div>
+                    <p class="hint">Reuse rendered page images.</p>
+                  </div>
+                  <label class="switch" aria-label="Cache rendered pages">
+                    <input type="checkbox" id="render_cache" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-render_cache"></p>
+              </div>
+
+              <div class="field" id="field-render_ahead">
+                <div class="field-head">
+                  <label for="render_ahead">Render pages ahead</label>
+                </div>
+                <input type="number" id="render_ahead" min="0" max="10" step="1" inputmode="numeric">
+                <p class="hint">Pre-render next pages (0–10).</p>
+                <p class="note" id="note-render_ahead"></p>
+              </div>
+
+              <div class="field" id="field-translate_backend">
+                <div class="field-head">
+                  <label for="translate_backend">Translation backend</label>
+                </div>
+                <div class="select-wrap">
+                  <select id="translate_backend"></select>
+                  <svg class="ico-sm select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </div>
+                <p class="note" id="note-translate_backend"></p>
+              </div>
+
+              <div class="field" id="field-translate_target">
+                <div class="field-head">
+                  <label for="translate_target">Target language</label>
+                </div>
+                <div class="select-wrap">
+                  <select id="translate_target"></select>
+                  <svg class="ico-sm select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </div>
+                <p class="note" id="note-translate_target"></p>
+              </div>
+
+              <div class="field field-toggle field-full" id="field-allow_client_translator">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="allow_client_translator">Let apps use their own translator</label>
+                    </div>
+                    <p class="hint">Apps send their LLM URL and API key over plain HTTP; on an untrusted network turn this off and set a server key.</p>
+                  </div>
+                  <label class="switch" aria-label="Let apps use their own translator">
+                    <input type="checkbox" id="allow_client_translator" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-allow_client_translator"></p>
+              </div>
+
+              <div class="openai-fields" id="openai-fields" hidden>
+                <div class="field" id="field-openai_base_url">
+                  <div class="field-head">
+                    <label for="openai_base_url">OpenAI base URL</label>
+                  </div>
+                  <input type="text" id="openai_base_url" autocomplete="off" spellcheck="false" placeholder="https://api.openai.com/v1">
+                  <p class="note" id="note-openai_base_url"></p>
+                </div>
+
+                <div class="field" id="field-openai_model">
+                  <div class="field-head">
+                    <label for="openai_model">OpenAI model</label>
+                  </div>
+                  <input type="text" id="openai_model" autocomplete="off" spellcheck="false" placeholder="gpt-4o-mini">
+                  <p class="note" id="note-openai_model"></p>
+                </div>
+
+                <div class="field field-full" id="field-openai_api_key">
+                  <div class="field-head">
+                    <label for="openai_api_key">OpenAI API key</label>
+                    <span class="badge status-badge is-unset" id="badge-openai_api_key">not set</span>
+                  </div>
+                  <div class="input-action">
+                    <input type="password" id="openai_api_key" autocomplete="new-password" spellcheck="false" placeholder="Enter key to set or replace">
+                    <button type="button" id="btn-clear-api-key" class="btn btn-sm danger" hidden>Clear</button>
+                  </div>
+                  <p class="note" id="note-openai_api_key"></p>
+                </div>
               </div>
             </div>
           </section>

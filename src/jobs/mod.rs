@@ -6,12 +6,13 @@
 //! first). A prefetch stage downloads the pages at the head of that order while the
 //! worker is busy.
 
+mod render;
 mod scheduler;
 mod types;
 mod worker;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -28,9 +29,14 @@ use crate::engine::inpaint::{CleanSpec, Inpainter, Patch};
 use crate::engine::mask::Mask;
 use crate::engine::{PageRecognizer, PageResult};
 use crate::lrr::{ApiKey, LrrError, LrrSource};
+use crate::render::Typesetter;
+use crate::render::fonts::FontStore;
 
 pub use scheduler::focus_order;
 pub use types::*;
+
+/// A page plus the key of the work being gated.
+type GateId = (PageId, String);
 
 struct Inner {
     engine: Arc<dyn PageRecognizer>,
@@ -38,6 +44,19 @@ struct Inner {
     inpainter: Option<Arc<dyn Inpainter>>,
     /// One gate per page being cleaned, so concurrent requests compute once.
     cleaning: Mutex<HashMap<PageId, Arc<tokio::sync::Mutex<()>>>>,
+    /// One gate per (page, render key) being rendered, and per (page, `t:` + translation key)
+    /// being translated; shared by client requests and the render-ahead task.
+    gates: Mutex<HashMap<GateId, Arc<tokio::sync::Mutex<()>>>>,
+    typesetter: Arc<dyn Typesetter>,
+    fonts: Option<Arc<FontStore>>,
+    /// Client of the translators.
+    translate_client: reqwest::Client,
+    /// Free web endpoints rate-limit: at most two page translations at a time.
+    translate_gate: tokio::sync::Semaphore,
+    /// Focus clean/render/translate requests in flight; render-ahead waits while any runs.
+    focus_requests: AtomicUsize,
+    /// Wakes the render-ahead task.
+    render_wake: Notify,
     cache: Arc<Cache>,
     cfg: JobsConfig,
     client: reqwest::Client,
@@ -56,11 +75,13 @@ struct Inner {
 pub struct Jobs {
     inner: Arc<Inner>,
     driver: JoinHandle<()>,
+    render_ahead: JoinHandle<()>,
 }
 
 impl Drop for Jobs {
     fn drop(&mut self) {
         self.driver.abort();
+        self.render_ahead.abort();
     }
 }
 
@@ -83,10 +104,37 @@ impl Jobs {
         cfg: JobsConfig,
         client: reqwest::Client,
     ) -> Self {
+        Self::with_render(
+            engine,
+            inpainter,
+            cache,
+            cfg,
+            client,
+            RenderSetup::default(),
+        )
+    }
+
+    /// Like [`Jobs::with_inpainter`], with the typesetter, fonts and translator client of
+    /// the render pipeline.
+    pub fn with_render(
+        engine: Arc<dyn PageRecognizer>,
+        inpainter: Option<Arc<dyn Inpainter>>,
+        cache: Arc<Cache>,
+        cfg: JobsConfig,
+        client: reqwest::Client,
+        render: RenderSetup,
+    ) -> Self {
         let inner = Arc::new(Inner {
             engine,
             inpainter,
             cleaning: Mutex::new(HashMap::new()),
+            gates: Mutex::new(HashMap::new()),
+            typesetter: render.typesetter,
+            fonts: render.fonts,
+            translate_client: render.client,
+            translate_gate: tokio::sync::Semaphore::new(2),
+            focus_requests: AtomicUsize::new(0),
+            render_wake: Notify::new(),
             cache,
             cfg,
             client,
@@ -97,7 +145,12 @@ impl Jobs {
             pages_read: AtomicU64::new(0),
         });
         let driver = tokio::spawn(Arc::clone(&inner).drive());
-        Self { inner, driver }
+        let render_ahead = tokio::spawn(Arc::clone(&inner).render_ahead_loop());
+        Self {
+            inner,
+            driver,
+            render_ahead,
+        }
     }
 
     pub fn ocr_version(&self) -> u32 {
@@ -155,15 +208,22 @@ impl Jobs {
         archive_id: &str,
         page: usize,
         api_key: Option<ApiKey>,
+        render: ProfileChange,
     ) -> Result<BookInfo, LrrError> {
         let key = BookKey::new(base, archive_id);
-        if let Some(info) = self.inner.refocus(&key, page, api_key.clone()) {
+        if let Some(info) = self
+            .inner
+            .refocus(&key, page, api_key.clone(), render.clone())
+        {
             return Ok(info);
         }
         let source = LrrSource::new(base.to_owned(), api_key.clone(), self.inner.client.clone());
         let urls = source.page_urls(archive_id).await?;
         // Another request may have opened the same book meanwhile.
-        if let Some(info) = self.inner.refocus(&key, page, api_key.clone()) {
+        if let Some(info) = self
+            .inner
+            .refocus(&key, page, api_key.clone(), render.clone())
+        {
             return Ok(info);
         }
         let cache = Arc::clone(&self.inner.cache);
@@ -205,16 +265,22 @@ impl Jobs {
             finished,
             focus: page,
             last_touch: Instant::now(),
+            render: match &render {
+                ProfileChange::Set(profile) => Some(Arc::clone(profile)),
+                ProfileChange::Keep | ProfileChange::Clear => None,
+            },
+            render_ahead: None,
         };
         let info = BookInfo {
             job_id: job.id.clone(),
             pages: job.results.len(),
             done: job.done(),
+            render: job.render.as_deref().map(RenderSummary::of),
         };
         {
             let mut state = self.inner.lock();
             // Two concurrent open_book calls can both miss the early refocus before scanning cache.
-            if let Some(existing) = Inner::refocus_locked(&mut state, &key, page, api_key) {
+            if let Some(existing) = Inner::refocus_locked(&mut state, &key, page, api_key, render) {
                 drop(state);
                 self.inner.wake.notify_one();
                 return Ok(existing);
@@ -251,55 +317,7 @@ impl Jobs {
         wait: Duration,
         intent: PageIntent,
     ) -> Result<PageWait, JobsError> {
-        let deadline = Instant::now() + wait;
-        let mut first = true;
-        let mut waiter = WaiterGuard::new(&self.inner, job_id, index);
-        if intent == PageIntent::Prefetch {
-            waiter.disarm();
-        }
-        loop {
-            let notified = self.inner.progress.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            {
-                let mut state = self.inner.lock();
-                let job = state.job_mut(job_id).ok_or(JobsError::JobNotFound)?;
-                if index >= job.results.len() {
-                    return Err(JobsError::BadIndex);
-                }
-                if first {
-                    first = false;
-                    match intent {
-                        // Newest request wins: only the first look moves the focus.
-                        PageIntent::Focus => {
-                            state.request_page(job_id, index);
-                        }
-                        PageIntent::Prefetch => job.touch(None),
-                    }
-                    self.inner.wake.notify_one();
-                } else {
-                    job.touch(None);
-                }
-                let job = state.job_mut(job_id).ok_or(JobsError::JobNotFound)?;
-                if let Some(result) = &job.results[index] {
-                    waiter.disarm();
-                    return Ok(PageWait::Ready(Arc::clone(result)));
-                }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    waiter.disarm();
-                    let id = (job_id.to_owned(), index);
-                    let position = state
-                        .upcoming(usize::MAX)
-                        .iter()
-                        .position(|p| *p == id)
-                        .unwrap_or(0);
-                    return Ok(PageWait::Pending { position });
-                }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            let _ = tokio::time::timeout(remaining, notified).await;
-        }
+        self.inner.page(job_id, index, wait, intent).await
     }
 
     /// The inpainted patches of a page: waits for its OCR like [`Jobs::page`], then
@@ -410,6 +428,7 @@ impl Jobs {
         let Some(inpainter) = self.inner.inpainter.clone() else {
             return Err(CleanError::Disabled);
         };
+        let _focus = render::FocusGuard::for_intent(&self.inner, intent);
         let page = match self.page(job_id, index, wait, intent).await? {
             PageWait::Ready(page) => page,
             PageWait::Pending { position } => return Ok(CleanWait::Pending { position }),
@@ -620,6 +639,8 @@ mod tests {
             finished: Vec::new(),
             focus: 0,
             last_touch: Instant::now(),
+            render: None,
+            render_ahead: None,
         }
     }
 

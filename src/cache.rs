@@ -2,10 +2,13 @@
 //!
 //! Layout: `<cache_dir>/v<ocr_version>/<book key>/<index>.json` plus `pages.json`
 //! (the LANraragi page list) and `<index>.clean<inpaint_version>.json` (inpainted
-//! patches) per book, and `img/<sha256>.json` for uploads.
+//! patches), `<index>.tr<translate_version>_<key>.json` (translated texts) and
+//! `<index>.r<render_version>_<key>.<ext>` (rendered page images) per book, and
+//! `img/<sha256>.json` for uploads.
 //! The book key is a hash of the normalised LANraragi URL and the archive id,
 //! so neither is readable on disk and the API key never takes part.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -16,6 +19,8 @@ use sha2::{Digest, Sha256};
 
 use crate::engine::PageResult;
 use crate::engine::inpaint::{INPAINT_VERSION, Patch};
+use crate::render::RENDER_VERSION;
+use crate::translate::TRANSLATE_VERSION;
 
 /// Writes between two size-cap checks.
 const CAP_CHECK_EVERY: usize = 100;
@@ -113,6 +118,78 @@ impl Cache {
             fs::create_dir_all(parent)?;
         }
         crate::fs_util::write_atomic(&path, &serde_json::to_vec(patches)?)?;
+        self.record_write();
+        Ok(())
+    }
+
+    fn translation_path(&self, key: &BookKey, index: usize, tkey: &str) -> PathBuf {
+        self.book_dir(key)
+            .join(format!("{index}.tr{TRANSLATE_VERSION}_{tkey}.json"))
+    }
+
+    fn rendered_path(&self, key: &BookKey, index: usize, rkey: &str, ext: &str) -> PathBuf {
+        self.book_dir(key)
+            .join(format!("{index}.r{RENDER_VERSION}_{rkey}.{ext}"))
+    }
+
+    /// The cached translated texts (region id to text) of a page, `None` when absent or unreadable.
+    pub fn get_translation(
+        &self,
+        key: &BookKey,
+        index: usize,
+        tkey: &str,
+    ) -> Option<BTreeMap<usize, String>> {
+        serde_json::from_slice(&fs::read(self.translation_path(key, index, tkey)).ok()?).ok()
+    }
+
+    /// Stores the translated texts of a page.
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_translation(
+        &self,
+        key: &BookKey,
+        index: usize,
+        tkey: &str,
+        texts: &BTreeMap<usize, String>,
+    ) -> io::Result<()> {
+        let path = self.translation_path(key, index, tkey);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        crate::fs_util::write_atomic(&path, &serde_json::to_vec(texts)?)?;
+        self.record_write();
+        Ok(())
+    }
+
+    /// The cached image bytes of a rendered page, `None` when absent.
+    pub fn get_rendered(
+        &self,
+        key: &BookKey,
+        index: usize,
+        rkey: &str,
+        ext: &str,
+    ) -> Option<Vec<u8>> {
+        fs::read(self.rendered_path(key, index, rkey, ext)).ok()
+    }
+
+    /// Stores the encoded image of a rendered page.
+    ///
+    /// # Errors
+    /// The file cannot be written.
+    pub fn put_rendered(
+        &self,
+        key: &BookKey,
+        index: usize,
+        rkey: &str,
+        ext: &str,
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let path = self.rendered_path(key, index, rkey, ext);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        crate::fs_util::write_atomic(&path, bytes)?;
         self.record_write();
         Ok(())
     }
@@ -439,5 +516,31 @@ mod tests {
         assert_eq!(cache.get_clean(&key, 0, 5), Some(p5));
         assert_eq!(cache.get_clean(&key, 0, 8), Some(p8));
         assert!(cache.get_clean(&key, 0, 2).is_none());
+    }
+
+    #[test]
+    fn translations_and_renders_are_keyed_and_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path(), 1, 100);
+        let key = BookKey::new("http://x", "a");
+        let texts = BTreeMap::from([(1, "hi".to_owned())]);
+        cache.put_translation(&key, 0, "aa", &texts).unwrap();
+        assert_eq!(cache.get_translation(&key, 0, "aa"), Some(texts));
+        assert!(cache.get_translation(&key, 0, "bb").is_none());
+        let before = cache.size_bytes();
+        cache
+            .put_rendered(&key, 0, "k1", "jpg", &[7; 4096])
+            .unwrap();
+        assert_eq!(
+            cache.get_rendered(&key, 0, "k1", "jpg"),
+            Some(vec![7; 4096])
+        );
+        assert!(cache.get_rendered(&key, 0, "k1", "png").is_none());
+        assert!(cache.get_rendered(&key, 0, "k2", "jpg").is_none());
+        assert!(cache.size_bytes() >= before + 4096);
+        let urls = vec!["a".to_owned()];
+        cache.sync_page_list(&key, &urls).unwrap();
+        cache.sync_page_list(&key, &[]).unwrap();
+        assert!(cache.get_rendered(&key, 0, "k1", "jpg").is_none());
     }
 }
