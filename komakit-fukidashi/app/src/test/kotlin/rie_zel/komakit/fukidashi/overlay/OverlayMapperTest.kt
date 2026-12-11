@@ -3,6 +3,7 @@ package rie_zel.komakit.fukidashi.overlay
 import io.kotest.assertions.throwables.shouldThrow
 import io.kotest.matchers.floats.plusOrMinus
 import io.kotest.matchers.shouldBe
+import io.kotest.matchers.shouldNotBe
 import org.junit.jupiter.api.Test
 import rie_zel.komakit.fukidashi.FukidashiConfig
 import rie_zel.komakit.fukidashi.Look
@@ -40,9 +41,46 @@ class OverlayMapperTest {
     }
 
     @Test
-    fun `a vertical region keeps its direction`() {
-        val box = map(result(region(1).copy(vertical = true))).boxes.single()
-        box.style.vertical shouldBe true
+    fun `a vertical region keeps its direction only while it shows the original text`() {
+        map(result(region(1, translated = null).copy(vertical = true))).boxes.single().style.vertical shouldBe true
+        map(result(region(1).copy(vertical = true))).boxes.single().style.vertical shouldBe false
+    }
+
+    @Test
+    fun `a translation uses the inset bubble and moves the mask to a patch at the text box`() {
+        val bubbled = region(1, box = listOf(200, 250, 300, 450), mask = true).copy(bubble = listOf(50, 100, 500, 600))
+        val box = map(result(bubbled)).boxes.single()
+        // Bubble 450x500 inset 15% per side -> [117, 175, 433, 525].
+        box.rect.left shouldBe (0.117f plusOrMinus 1e-6f)
+        box.rect.top shouldBe (0.0875f plusOrMinus 1e-6f)
+        box.rect.right shouldBe (0.433f plusOrMinus 1e-6f)
+        box.rect.bottom shouldBe (0.2625f plusOrMinus 1e-6f)
+        box.mask shouldBe null
+        box.patch shouldNotBe null
+        box.patchRect!!.left shouldBe (0.2f plusOrMinus 1e-6f)
+        box.patchRect!!.bottom shouldBe (0.225f plusOrMinus 1e-6f)
+    }
+
+    @Test
+    fun `bubble inset never shrinks below the text box`() {
+        val tight = region(1, box = listOf(100, 200, 300, 400)).copy(bubble = listOf(95, 195, 305, 405))
+        OverlayMapper.translationArea(tight, 1000, 2000) shouldBe listOf(100, 200, 300, 400)
+    }
+
+    @Test
+    fun `a narrow translation box without a bubble is widened around its centre inside the page`() {
+        // 40 x 400 column: widened to 300 wide, centred on x = 120, then kept inside the 1000 px page.
+        OverlayMapper.translationArea(region(1, box = listOf(100, 200, 140, 600)), 1000, 2000) shouldBe listOf(0, 200, 300, 600)
+        OverlayMapper.translationArea(region(1, box = listOf(400, 200, 440, 600)), 1000, 2000) shouldBe listOf(270, 200, 570, 600)
+        OverlayMapper.translationArea(region(1), 1000, 2000) shouldBe null
+    }
+
+    @Test
+    fun `original text keeps its own box even with a bubble`() {
+        val box = map(result(region(1, translated = null, mask = true).copy(bubble = listOf(50, 100, 500, 600)))).boxes.single()
+        box.rect.left shouldBe (0.1f plusOrMinus 1e-6f)
+        box.mask shouldNotBe null
+        box.patch shouldBe null
     }
 
     @Test

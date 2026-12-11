@@ -24,10 +24,9 @@ const INTERIOR: f32 = 0.78;
 const PAD: f32 = 0.06;
 /// Growth of a box around text on art (no bubble), as a share of its smaller side.
 const ART_GROW: f32 = 0.10;
-/// Vertical source text is widened to at least this share of the box height.
-const VERTICAL_MIN_ASPECT: f32 = 0.6;
-/// Widening cap for text on art, as a multiple of the original width.
-const ART_MAX_WIDEN: f32 = 1.5;
+/// Vertical source text gets a layout area at least this wide, as a share of its height
+/// (the KomaKit plugin's minimum aspect). The text never shrinks to fit; the area grows.
+const VERTICAL_MIN_ASPECT: f32 = 0.75;
 /// A bubble may grow its text to this multiple of the page's shared dialogue size.
 const GROW_LIMIT: f32 = 1.3;
 /// Art text counts as clearly larger than the dialogue when its box is this many times
@@ -161,7 +160,7 @@ impl LayoutTypesetter {
 
 impl Typesetter for LayoutTypesetter {
     fn version(&self) -> u32 {
-        4
+        5
     }
 
     fn typeset(&self, input: &TypesetInput<'_>, out: &mut RgbImage) -> Result<Vec<Drawn>> {
@@ -265,8 +264,8 @@ impl Typesetter for LayoutTypesetter {
     }
 }
 
-/// The clip box of an item. A fit that had to overflow (a word wider than the box at the
-/// minimum size) is drawn whole, so the box grows around the text instead of cutting it.
+/// The clip box of an item. It always covers the laid-out text including its stroke (a word
+/// wider than the box at the minimum size, hyphen pieces, the outline), so no glyph is cut.
 fn overflow_clip(
     m: &mut Measurer<'_>,
     geo: &Geometry,
@@ -274,16 +273,18 @@ fn overflow_clip(
     style: &RenderStyle,
     (pw, ph): (u32, u32),
 ) -> Rect {
-    if !fit.forced {
-        return geo.clip;
-    }
     let widest = fit.lines.iter().map(|l| m.width(l)).fold(0.0_f32, f32::max) * fit.px / REF_PX;
     let height = fit.lines.len() as f32 * fit.px * style.line_spacing;
     let margin = fit.px * style.stroke_width + 2.0;
     let (cx, cy) = geo.inner.centre();
-    let w = geo.clip.width().max(widest + 2.0 * margin);
-    let h = geo.clip.height().max(height + 2.0 * margin);
-    Rect::with_size(cx, cy, w, h).clamped(pw, ph)
+    let text = Rect::with_size(cx, cy, widest + 2.0 * margin, height + 2.0 * margin);
+    Rect {
+        l: geo.clip.l.min(text.l),
+        t: geo.clip.t.min(text.t),
+        r: geo.clip.r.max(text.r),
+        b: geo.clip.b.max(text.b),
+    }
+    .clamped(pw, ph)
 }
 
 /// Whether a text has anything to read: at least one letter or digit. Symbol-only text
@@ -503,36 +504,44 @@ struct Geometry {
 
 fn target_box(item: &TextItem, pw: u32, ph: u32) -> Geometry {
     let bbox = Rect::from_i32(item.bbox);
-    let (mut outer, limit_w) = match item.bubble {
+    let mut outer = match item.bubble {
         Some(b) => {
             let b = Rect::from_i32(b);
             let (cx, cy) = b.centre();
-            (
-                Rect::with_size(cx, cy, b.width() * INTERIOR, b.height() * INTERIOR),
-                b.width(),
-            )
+            Rect::with_size(cx, cy, b.width() * INTERIOR, b.height() * INTERIOR)
         }
         None => {
             let g = bbox.width().min(bbox.height()) * ART_GROW;
             let (cx, cy) = bbox.centre();
-            (
-                Rect::with_size(cx, cy, bbox.width() + 2.0 * g, bbox.height() + 2.0 * g),
-                bbox.width() * ART_MAX_WIDEN,
-            )
+            Rect::with_size(cx, cy, bbox.width() + 2.0 * g, bbox.height() + 2.0 * g)
         }
     };
-    // Horizontal output from vertical source: a tall narrow box is widened.
+    // Horizontal output from vertical source: a tall narrow area is widened, centred and
+    // kept on the page, not capped by the bubble or the art widening limit.
+    let mut widened = false;
     if item.vertical && outer.width() < VERTICAL_MIN_ASPECT * outer.height() {
         let (cx, cy) = outer.centre();
-        let w = (VERTICAL_MIN_ASPECT * outer.height())
-            .min(limit_w)
-            .max(outer.width());
+        let w = (VERTICAL_MIN_ASPECT * outer.height()).min(pw as f32);
+        let cx = cx.clamp(w / 2.0, (pw as f32 - w / 2.0).max(w / 2.0));
         outer = Rect::with_size(cx, cy, w, outer.height());
+        widened = true;
     }
     let outer = outer.clamped(pw, ph);
     let pad = outer.width().min(outer.height()) * PAD;
     let clip = match item.bubble {
-        Some(b) => Rect::from_i32(b).clamped(pw, ph),
+        Some(b) => {
+            let b = Rect::from_i32(b).clamped(pw, ph);
+            if widened {
+                Rect {
+                    l: b.l.min(outer.l),
+                    t: b.t.min(outer.t),
+                    r: b.r.max(outer.r),
+                    b: b.b.max(outer.b),
+                }
+            } else {
+                b
+            }
+        }
         None => outer,
     };
     Geometry {
@@ -1421,10 +1430,11 @@ mod tests {
             target_box(&item, 400, 400)
         };
         assert!(wide.inner.width() >= plain.inner.width());
-        // bubble 140 wide x 240 tall: interior 109 x 187; 0.6 * 187 = 112 > 109 but capped at 140
+        // bubble 140 wide x 240 tall: interior 109 x 187; widened to 0.75 * 187 = 140.4
         let w = wide.clip.width();
-        assert!(w <= 140.0 + 0.01);
-        // art text is widened at most 1.5x
+        assert!((w - 0.75 * 187.2).abs() < 0.5, "{w}");
+        assert!(wide.inner.width() > plain.inner.width());
+        // art text is widened to the minimum aspect, not capped at the original width
         let art = TextItem {
             bubble: None,
             vertical: true,
@@ -1432,8 +1442,81 @@ mod tests {
             ..item
         };
         let g = target_box(&art, 400, 400);
-        assert!(g.clip.width() <= 20.0 * 1.5 + 0.01);
-        assert!(g.clip.width() >= 20.0 * 1.2);
+        assert!(
+            (g.clip.width() - 0.75 * 204.0).abs() < 0.5,
+            "{}",
+            g.clip.width()
+        );
+        assert!(g.clip.width() > 20.0 * 1.5);
+    }
+
+    #[test]
+    fn vertical_widening_is_centred_and_stays_on_the_page() {
+        let item = TextItem {
+            id: 1,
+            text: "x".into(),
+            bbox: [2, 100, 30, 300],
+            bubble: Some([0, 80, 40, 320]),
+            vertical: true,
+            ink: None,
+        };
+        let g = target_box(&item, 400, 400);
+        assert!(g.clip.l >= 0.0 && g.clip.r <= 400.0);
+        assert!(g.clip.width() > 100.0, "{}", g.clip.width());
+        // the bubble itself stays inside the clip
+        assert!(g.clip.l <= 0.0 + 0.01 && g.clip.r >= 40.0);
+    }
+
+    /// A narrow vertical bubble: the text area widens past the bubble and nothing is cut.
+    fn narrow_vertical_render() -> (RgbImage, Vec<Drawn>, Geometry) {
+        let page = RgbImage::from_pixel(400, 1400, Rgb([255, 255, 255]));
+        let item = TextItem {
+            id: 1,
+            text: "YOU'RE VERY POPULAR, AMY.".into(),
+            bbox: [165, 650, 195, 840],
+            bubble: Some([150, 640, 220, 860]),
+            vertical: true,
+            ink: Some([10, 10, 10]),
+        };
+        let geo = target_box(&item, 400, 1400);
+        let st = style();
+        let input = TypesetInput {
+            original: &page.clone(),
+            items: std::slice::from_ref(&item),
+            style: &st,
+            lang: "en",
+        };
+        let mut out = page;
+        let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
+        (out, drawn, geo)
+    }
+
+    #[test]
+    fn narrow_vertical_bubble_widens_and_cuts_no_glyph() {
+        let (_, drawn, geo) = narrow_vertical_render();
+        assert!(geo.clip.width() > 70.0 * 1.5, "{}", geo.clip.width());
+        let r = drawn[0].rect;
+        assert!(r[2] - r[0] > 70, "ink wider than the bubble: {r:?}");
+        // ink stays strictly inside the clip, so nothing was discarded at its edge
+        assert!(
+            r[0] as f32 > geo.clip.l && (r[2] as f32) < geo.clip.r,
+            "{r:?} {geo:?}"
+        );
+        assert!(
+            r[1] as f32 > geo.clip.t && (r[3] as f32) < geo.clip.b,
+            "{r:?} {geo:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_vertical_sample_png() {
+        let Some(dir) = std::env::var_os("FUKIDASHI_RENDER_SAMPLE_DIR") else {
+            return;
+        };
+        let (out, _, _) = narrow_vertical_render();
+        let crop = image::imageops::crop_imm(&out, 60, 600, 280, 300).to_image();
+        crop.save(std::path::Path::new(&dir).join("narrow_vertical.png"))
+            .unwrap();
     }
 
     fn bubble_page() -> (RgbImage, TextItem) {

@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.7.1] — 2026-12-11
+
+### Fixed
+- KomaKit plugin: translated text in vertical bubbles is no longer stacked letter by letter.
+- Server-typeset text in narrow vertical bubbles is no longer cut off: the text area widens instead of clipping letters.
+
 ## [0.7.0] — 2026-12-11
 
 ### Added

@@ -33,6 +33,8 @@ data class Region(
     val text: String = "",
     val mask: RegionMask? = null,
     val translated: String? = null,
+    /** The speech bubble around [box], `[left, top, right, bottom]`, when the detector found one. */
+    val bubble: List<Int>? = null,
 )
 
 /** `POST /v1/ocr/image`. */
