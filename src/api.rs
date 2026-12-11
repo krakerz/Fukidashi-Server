@@ -15,12 +15,13 @@ use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
 use tracing::{Level, info_span};
 
-use crate::engine::PageResult;
 use crate::engine::inpaint::{INPAINT_VERSION, Patch};
 use crate::engine::mask::Mask;
+use crate::engine::{PageResult, Region};
 use crate::jobs::{
-    CleanError, CleanRegionInput, CleanWait, ImageError, Jobs, JobsError, PageIntent, PageWait,
-    ProfileChange, RenderError, RenderSummary, RenderWait, TranslatedWait,
+    CleanError, CleanRegionInput, CleanWait, ImageError, ImageOutput, ImageParts, ImageRenderWait,
+    ImageRequest, ImageWait, Jobs, JobsError, PageIntent, PageWait, ProfileChange, RenderError,
+    RenderSummary, RenderWait, Rendered, TranslatedWait,
 };
 use crate::lan;
 use crate::lrr::{ApiKey, LrrError, normalize_base};
@@ -81,6 +82,8 @@ pub enum ApiError {
     TranslateRateLimited,
     #[error("font download failed: {0}")]
     FontUnavailable(String),
+    #[error("unknown or evicted image, upload it again")]
+    ImageNotFound,
 }
 
 impl ApiError {
@@ -104,6 +107,7 @@ impl ApiError {
             Self::TranslateFailed(_) => (StatusCode::BAD_GATEWAY, "translate_failed"),
             Self::TranslateRateLimited => (StatusCode::TOO_MANY_REQUESTS, "translate_rate_limited"),
             Self::FontUnavailable(_) => (StatusCode::BAD_GATEWAY, "font_unavailable"),
+            Self::ImageNotFound => (StatusCode::NOT_FOUND, "image_not_found"),
         }
     }
 }
@@ -177,6 +181,9 @@ impl From<RenderError> for ApiError {
             RenderError::Translate(TranslateError::RateLimited) => Self::TranslateRateLimited,
             RenderError::Translate(e) => Self::TranslateFailed(e.to_string()),
             RenderError::Encode => Self::Internal,
+            RenderError::ImageNotFound => Self::ImageNotFound,
+            RenderError::Image(e) => e.into(),
+            RenderError::Paused => Self::Paused,
         }
     }
 }
@@ -208,6 +215,12 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/fonts", get(list_fonts))
         .route("/v1/books/{job_id}/pages", get(pages_since))
         .route("/v1/ocr/image", post(ocr_image))
+        .route("/v1/images/translate", post(translate_image))
+        .route(
+            "/v1/images/{image_id}/translated",
+            get(get_image_translated),
+        )
+        .route("/v1/images/{image_id}/rendered", get(get_image_rendered))
         .route_layer(middleware::from_fn_with_state(
             Arc::clone(&state.settings),
             lan::guard,
@@ -236,6 +249,9 @@ struct HealthResponse {
     render_version: u32,
     /// Pages the server renders ahead of the reader (0 = off).
     render_ahead: usize,
+    /// `POST /v1/images/translate` is available (the engine is loaded); its rendered parts
+    /// still need `render`.
+    image_translate: bool,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -251,6 +267,7 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         render: state.jobs.inpaint_enabled(),
         render_version: RENDER_VERSION,
         render_ahead: state.jobs.render_ahead(),
+        image_translate: true,
     })
 }
 
@@ -339,6 +356,10 @@ struct WaitQuery {
     lang: Option<String>,
     /// Image format of `.../rendered`: `jpeg` (default), `webp` (lossless) or `png`.
     format: Option<String>,
+    /// `1` or `true`: image translation also answers with clean patches.
+    clean: Option<String>,
+    /// `1` or `true`: image translation also answers with per-region crops of the render.
+    rendered: Option<String>,
 }
 
 impl WaitQuery {
@@ -357,6 +378,14 @@ impl WaitQuery {
 
     fn force(&self) -> bool {
         matches!(self.force.as_deref(), Some("1" | "true"))
+    }
+
+    fn image_parts(&self) -> ImageParts {
+        let on = |v: &Option<String>| matches!(v.as_deref(), Some("1" | "true"));
+        ImageParts {
+            clean: on(&self.clean),
+            rendered: on(&self.rendered),
+        }
     }
 }
 
@@ -443,10 +472,14 @@ async fn get_rendered(
             format,
         )
         .await?;
-    let image = match wait {
-        RenderWait::Ready(image) => image,
-        RenderWait::Pending { position } => return Ok(pending(position)),
-    };
+    match wait {
+        RenderWait::Ready(image) => Ok(image_response(&image, &headers)),
+        RenderWait::Pending { position } => Ok(pending(position)),
+    }
+}
+
+/// A rendered image with its `ETag`; 304 when the client already has it.
+fn image_response(image: &Rendered, headers: &HeaderMap) -> Response {
     let etag = format!("\"{}\"", image.key);
     let mut out_headers = HeaderMap::new();
     out_headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
@@ -466,10 +499,10 @@ async fn get_rendered(
                     .any(|t| t.trim().trim_start_matches("W/") == etag)
         });
     if unchanged {
-        return Ok((StatusCode::NOT_MODIFIED, out_headers).into_response());
+        return (StatusCode::NOT_MODIFIED, out_headers).into_response();
     }
     out_headers.insert(CONTENT_TYPE, HeaderValue::from_static(image.content_type));
-    Ok((StatusCode::OK, out_headers, image.bytes.as_ref().clone()).into_response())
+    (StatusCode::OK, out_headers, image.bytes.as_ref().clone()).into_response()
 }
 
 #[derive(Serialize)]
@@ -663,4 +696,154 @@ async fn ocr_image(
     Err(ApiError::BadRequest(
         "multipart field `image` is missing".into(),
     ))
+}
+
+/// A region as in a page result, plus its translation (`null` when it has none).
+#[derive(Serialize)]
+struct TranslatedRegion<'a> {
+    #[serde(flatten)]
+    region: &'a Region,
+    translated: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct ImageTranslateResponse<'a> {
+    image_id: &'a str,
+    w: u32,
+    h: u32,
+    lang: &'a str,
+    engine: &'static str,
+    /// Some regions that have text are missing a translation.
+    partial: bool,
+    regions: Vec<TranslatedRegion<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    patches: Option<&'a [Patch]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rendered: Option<&'a [Patch]>,
+}
+
+fn image_response_json(out: &ImageOutput) -> Response {
+    Json(ImageTranslateResponse {
+        image_id: &out.image_id,
+        w: out.page.w,
+        h: out.page.h,
+        lang: &out.lang,
+        engine: out.engine,
+        partial: out.partial,
+        regions: out
+            .page
+            .regions
+            .iter()
+            .map(|region| TranslatedRegion {
+                region,
+                translated: out.texts.get(&region.id).map(String::as_str),
+            })
+            .collect(),
+        patches: out.patches.as_deref(),
+        rendered: out.rendered.as_deref(),
+    })
+    .into_response()
+}
+
+#[derive(Serialize)]
+struct PendingImageResponse {
+    status: &'static str,
+    image_id: String,
+    position: usize,
+}
+
+fn image_wait_response(wait: ImageWait) -> Response {
+    match wait {
+        ImageWait::Ready(out) => image_response_json(&out),
+        ImageWait::Pending { image_id } => (
+            StatusCode::ACCEPTED,
+            Json(PendingImageResponse {
+                status: "pending",
+                image_id,
+                position: 0,
+            }),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /v1/images/translate`: multipart `image`, optional `render` (JSON) and `context`.
+async fn translate_image(
+    State(state): State<AppState>,
+    Query(q): Query<WaitQuery>,
+    mut form: Multipart,
+) -> Result<Response, ApiError> {
+    let bad = |e: axum::extract::multipart::MultipartError| ApiError::BadRequest(e.to_string());
+    let (mut image, mut render, mut context) = (None, None, None);
+    while let Some(field) = form.next_field().await.map_err(bad)? {
+        match field.name() {
+            Some("image") => image = Some(field.bytes().await.map_err(bad)?),
+            Some("render") => render = Some(field.text().await.map_err(bad)?),
+            Some("context") => context = Some(field.text().await.map_err(bad)?),
+            _ => {}
+        }
+    }
+    let image =
+        image.ok_or_else(|| ApiError::BadRequest("multipart field `image` is missing".into()))?;
+    let request: RenderRequest = match render.as_deref().map(str::trim) {
+        None | Some("") => serde_json::from_str("{}").map_err(|_| ApiError::Internal)?,
+        Some(json) => {
+            serde_json::from_str(json).map_err(|e| ApiError::BadRequest(format!("render: {e}")))?
+        }
+    };
+    let profile = state
+        .settings
+        .render_profile(request, state.jobs.translate_client())?;
+    let wait = state
+        .jobs
+        .translate_image(
+            ImageRequest {
+                bytes: image.to_vec(),
+                profile,
+                context,
+            },
+            q.image_parts(),
+            q.wait(),
+        )
+        .await?;
+    Ok(image_wait_response(wait))
+}
+
+async fn get_image_translated(
+    State(state): State<AppState>,
+    Path(image_id): Path<String>,
+    Query(q): Query<WaitQuery>,
+) -> Result<Response, ApiError> {
+    let wait = state
+        .jobs
+        .translated_image(&image_id, q.image_parts(), q.wait())
+        .await?;
+    Ok(image_wait_response(wait))
+}
+
+async fn get_image_rendered(
+    State(state): State<AppState>,
+    Path(image_id): Path<String>,
+    Query(q): Query<WaitQuery>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let format = image_format(&q)?;
+    Ok(
+        match state
+            .jobs
+            .rendered_image(&image_id, format, q.wait())
+            .await?
+        {
+            ImageRenderWait::Ready(image) => image_response(&image, &headers),
+            ImageRenderWait::Pending => (
+                StatusCode::ACCEPTED,
+                Json(PendingImageResponse {
+                    status: "pending",
+                    image_id,
+                    position: 0,
+                }),
+            )
+                .into_response(),
+        },
+    )
 }

@@ -99,13 +99,13 @@ JSON, `snake_case`. Errors: `{ "error": "<code>", "message": "..." }` with
 `lrr_unreachable` (502), `busy` (503), `internal` (500), `forbidden` (403,
 peer outside the LAN), `lrr_not_allowed` (403, server not in
 `allowed_lrr_servers`), `paused` (503, OCR paused), `not_local` (403, settings
-endpoints from another computer), `config_file` (500, `config.toml` not writable),
+endpoints from another computer), `config_file` (500, `config.toml` not writable), `image_not_found` (404),
 `render_unavailable` (404), `render_profile_missing` (409), `translate_failed`
 (502), `translate_rate_limited` (429), `font_unavailable` (502), see below.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/health` | `{name, version, ocr_version, device, queue, paused, inpaint, inpaint_version, render, render_version, render_ahead}`; `render` is true when pages can be rendered (inpainting is on), `render_version` changes when the typesetting changes, `render_ahead` is the number of pages rendered ahead; `inpaint` is true only when inpainting is enabled and its model loaded on a GPU. `inpaint_version` changes whenever `/clean` patches for the same page change: key cached patches on it. |
+| `GET /v1/health` | `{name, version, ocr_version, device, queue, paused, inpaint, inpaint_version, render, render_version, render_ahead, image_translate}`; `image_translate` is true when the single-image endpoints exist; `render` is true when pages can be rendered (inpainting is on), `render_version` changes when the typesetting changes, `render_ahead` is the number of pages rendered ahead; `inpaint` is true only when inpainting is enabled and its model loaded on a GPU. `inpaint_version` changes whenever `/clean` patches for the same page change: key cached patches on it. |
 | `POST /v1/books` | body `{lrr_url, archive_id, page, api_key}` (`api_key` optional, kept in memory only). Returns `{job_id, pages, ocr_version, done}` (plus `render`, see below, when the book has a render profile). Idempotent per server + archive: re-focuses the job on `page` and retries failed pages. An optional `render` object sets the [translation profile](#translated-pages). |
 | `GET /v1/books/{job_id}/pages/{index}?wait=0..30&prefetch=1` | `200` page result when ready, else bumps the page to the front of the queue (the newest such request wins; older ones fall back to read-ahead) and waits up to `wait` s, then `202 {status: "pending", position}`. With `prefetch=1` (or `true`) the request is speculative: it never takes the front or demotes the page being read, the page just stays at read-ahead priority. `404 job_not_found` after a restart: post the book again. |
 | `GET /v1/books/{job_id}/pages/{index}/clean?wait=0..30&prefetch=1` | `200 {index, inpaint_version, patches: [{id, box: [l, t, r, b], png}]}`: the region's box area with its text erased (base64 RGB PNG of exactly `box`, clamped to the page), only for regions on textured backgrounds (may be empty). Waits for the page's OCR like the page endpoint, then answers the same `202 {status: "pending", position}` on timeout. `404 inpaint_disabled` when inpainting is off, `404 job_not_found`, `400` for an index out of range. |
@@ -114,6 +114,9 @@ endpoints from another computer), `config_file` (500, `config.toml` not writable
 | `GET /v1/fonts` | `[{name, family, scripts, bundled, downloaded, size_bytes}]`: the names `style.font` accepts. |
 | `GET /v1/books/{job_id}/pages?since=<seq>&wait=0..30` | `{seq, done, total, pages: [...]}`: pages finished after `seq` (pages that were already cached count as finished when the job opens). Waits when there are none. |
 | `POST /v1/ocr/image` | multipart field `image` (up to 25 MB): one page, `index` 0, `200` result or `415 unsupported_image`. Cached by the sha256 of the bytes. `503 paused` while OCR is paused. |
+| `POST /v1/images/translate?wait=0..30&clean=0\|1&rendered=0\|1` | Translate one uploaded image without LANraragi, see [Single images](#single-images). |
+| `GET /v1/images/{image_id}/translated?wait=&clean=&rendered=` | The same answer by id, without re-uploading. `404 image_not_found` when unknown or evicted. |
+| `GET /v1/images/{image_id}/rendered?wait=0..30&format=jpeg\|webp\|png` | The full rendered page, with `ETag` / `304` and `202` like the book `/rendered`. |
 | `GET /v1/settings`, `PUT /v1/settings` | Settings page data and update (this computer only). |
 | `POST /v1/settings/clear-cache` | Deletes all cached results, answers `{freed_bytes}` (this computer only). |
 | `POST /v1/settings/pause` | body `{paused: bool}`: pause or resume OCR (this computer only). |
@@ -201,6 +204,49 @@ and can break without notice.
 Config keys (all optional, also on the settings page): `render_cache` (true),
 `translate_backend` (`google_web`), `translate_target` (`en`), `openai_base_url`,
 `openai_model`, `openai_api_key`, `allow_client_translator` (true), `render_ahead` (3).
+
+## Single images
+
+For clients without LANraragi (e.g. the KomaKit plugin): `POST /v1/images/translate` takes
+multipart `image` (up to 25 MB, required), `render` (optional JSON, the same object as
+above, same validation, `allow_client_translator` applies) and `context` (optional text:
+the previous page's source text). `wait` (0..30 s) is how long the request waits;
+`clean=1` adds patches, `rendered=1` adds crops of the rendered page.
+
+```json
+{ "image_id": "<64 hex>", "w": 1280, "h": 1817, "lang": "en", "engine": "openai", "partial": false,
+  "regions": [ { "id": 1, "box": [l, t, r, b], "text": "...", "translated": "..." } ],
+  "patches": [ { "id": 1, "box": [l, t, r, b], "png": "<base64>" } ],
+  "rendered": [ { "id": 1, "box": [l, t, r, b], "png": "<base64>" } ] }
+```
+
+- `regions` are the page-result regions plus `translated` (`null` when a region has no
+  text or no translation). `patches` (only with `clean=1`) are the clean patches of the
+  book `/clean` answer; they are left out when inpainting is off. `rendered` (only with
+  `rendered=1`) holds a crop of the final page per typeset region: the box is the union
+  of the cleaned area and the text rectangle, clamped to the page; regions with nothing
+  to typeset are left out. `rendered=1` and `/rendered` need inpainting (`404
+  render_unavailable`).
+- `image_id` is the sha256 over the bytes, the translation settings, the style and the
+  context: the same upload with the same settings gives the same id and is served from the
+  cache. Identical concurrent uploads share one run; the work goes on after `wait` ends:
+  `202 {status: "pending", image_id, position}`, then `GET /v1/images/{image_id}/translated`.
+- The image is stored in the cache (`images/`, within `cache_max_mb`). The profile
+  (with a client's key) is kept in memory only, so an id is unknown (`404 image_not_found`)
+  after a restart or eviction: upload again.
+- Errors as above: `translate_failed`, `translate_rate_limited`, `paused` (only when OCR
+  has to run), `unsupported_image`, `413` too large, `400` bad profile.
+
+## KomaKit plugin
+
+Each release carries `fukidashi-komakit-plugin-v<version>-release.apk`, a plugin for
+live translation in KomaKit, next to the server bundles.
+
+1. Download the `.apk` from the release and install it.
+2. In KomaKit, open Settings → Plugins and trust the plugin.
+3. Set the server address in the plugin settings.
+4. Choose the look: KomaKit text or the server's typeset. The reader toolbar has a
+   Translate toggle.
 
 ## Inpainting
 

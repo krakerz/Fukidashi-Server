@@ -86,12 +86,22 @@ struct Snapshot {
 }
 
 /// Translated texts of one page.
-struct Texts {
-    map: BTreeMap<usize, String>,
-    partial: bool,
+pub(super) struct Texts {
+    pub(super) map: BTreeMap<usize, String>,
+    pub(super) partial: bool,
 }
 
-fn target_lang(profile: &RenderProfile, lang: Option<&str>) -> Result<String, RenderError> {
+/// Outcome of [`Inner::translate_missing`].
+pub(super) struct Fetched {
+    pub(super) texts: Texts,
+    /// New texts were fetched: the caller stores them.
+    pub(super) fresh: bool,
+}
+
+pub(super) fn target_lang(
+    profile: &RenderProfile,
+    lang: Option<&str>,
+) -> Result<String, RenderError> {
     let tgt = lang.unwrap_or(&profile.target_lang);
     if lang::is_supported_target(tgt) {
         Ok(tgt.to_owned())
@@ -186,6 +196,38 @@ impl Inner {
         .ok()
         .flatten()
         .unwrap_or_default();
+        let context = || {
+            self.previous_text(job_id, index)
+                .map(|t| clamp_context(&t, MAX_CONTEXT_CHARS))
+                .filter(|c| !c.is_empty())
+        };
+        let fetched = self
+            .translate_missing(profile, page, tgt, context, cached)
+            .await?;
+        if fetched.fresh {
+            let cache = Arc::clone(&self.cache);
+            let (cache_key, stored) = (key.clone(), fetched.texts.map.clone());
+            let stored_ok = tokio::task::spawn_blocking(move || {
+                cache.put_translation(&cache_key, index, &tkey, &stored)
+            })
+            .await;
+            if let Ok(Err(e)) = stored_ok {
+                warn!(error = %e, "cannot cache translation");
+            }
+        }
+        Ok(fetched.texts)
+    }
+
+    /// Translates the regions of `page` that `cached` has no text for. `context` is asked for
+    /// only when a translator call is needed (and the profile uses context).
+    pub(super) async fn translate_missing(
+        &self,
+        profile: &RenderProfile,
+        page: &PageResult,
+        tgt: &str,
+        context: impl FnOnce() -> Option<String>,
+        cached: BTreeMap<usize, String>,
+    ) -> Result<Fetched, TranslateError> {
         let wanted = segments(profile, page);
         let missing: Vec<Segment> = wanted
             .iter()
@@ -193,18 +235,15 @@ impl Inner {
             .cloned()
             .collect();
         if missing.is_empty() {
-            return Ok(Texts {
-                map: cached,
-                partial: false,
+            return Ok(Fetched {
+                texts: Texts {
+                    map: cached,
+                    partial: false,
+                },
+                fresh: false,
             });
         }
-        let context = if profile.use_context {
-            self.previous_text(job_id, index)
-                .map(|t| clamp_context(&t, MAX_CONTEXT_CHARS))
-                .filter(|c| !c.is_empty())
-        } else {
-            None
-        };
+        let context = if profile.use_context { context() } else { None };
         let _permit = self
             .translate_gate
             .acquire()
@@ -225,23 +264,20 @@ impl Inner {
                 let mut map = cached;
                 map.extend(fresh);
                 let partial = wanted.iter().any(|s| !map.contains_key(&s.id));
-                let cache = Arc::clone(&self.cache);
-                let (cache_key, stored) = (key.clone(), map.clone());
-                let stored_ok = tokio::task::spawn_blocking(move || {
-                    cache.put_translation(&cache_key, index, &tkey, &stored)
+                Ok(Fetched {
+                    texts: Texts { map, partial },
+                    fresh: true,
                 })
-                .await;
-                if let Ok(Err(e)) = stored_ok {
-                    warn!(error = %e, "cannot cache translation");
-                }
-                Ok(Texts { map, partial })
             }
             Err(e) if cached.is_empty() => Err(e),
             Err(e) => {
-                warn!(page = index, error = %e, "translation failed, using the cached texts");
-                Ok(Texts {
-                    map: cached,
-                    partial: true,
+                warn!(error = %e, "translation failed, using the cached texts");
+                Ok(Fetched {
+                    texts: Texts {
+                        map: cached,
+                        partial: true,
+                    },
+                    fresh: false,
                 })
             }
         }
@@ -250,7 +286,11 @@ impl Inner {
     /// Whether the script font of the target is ready; starts its download when it is not.
     ///
     /// `Ok(false)`: still downloading when `deadline` passed.
-    async fn font_ready(&self, name: &'static str, deadline: Instant) -> Result<bool, RenderError> {
+    pub(super) async fn font_ready(
+        &self,
+        name: &'static str,
+        deadline: Instant,
+    ) -> Result<bool, RenderError> {
         let Some(store): Option<&Arc<FontStore>> = self.fonts.as_ref() else {
             return Err(RenderError::FontUnavailable(name.to_owned()));
         };
@@ -530,15 +570,16 @@ enum Ahead {
     },
 }
 
-/// Cleans `specs` on `page` with the inpainter and pastes the patches.
+/// Cleans `specs` on `page` with the inpainter and pastes the patches; returns the boxes
+/// that were cleaned, by region id.
 fn clean_pass(
     inpainter: &dyn Inpainter,
     page: &mut RgbImage,
     specs: &[CleanSpec],
     dilate: usize,
-) -> Result<(), CleanError> {
+) -> Result<Vec<(usize, [i32; 4])>, CleanError> {
     if specs.is_empty() {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let patches = inpainter.clean_specs(page, specs, dilate).map_err(|e| {
         warn!(error = %e, "inpainting failed");
@@ -547,7 +588,15 @@ fn clean_pass(
     apply_patches(page, &patches).map_err(|e| {
         warn!(error = %e, "cannot apply patches");
         CleanError::Inference
-    })
+    })?;
+    Ok(patches.iter().map(|p| (p.id, p.bbox)).collect())
+}
+
+/// A finished page and what is needed to cut per-region crops out of it.
+pub(super) struct Composed {
+    pub(super) page: crate::render::RenderedPage,
+    /// Region id to the union of the boxes cleaned for it.
+    pub(super) cleaned: BTreeMap<usize, [i32; 4]>,
 }
 
 /// Clean (every region with a mask, forced), leftover pass, typeset, encode.
@@ -563,6 +612,27 @@ fn render_image(
     dilate: usize,
     format: ImageFormat,
 ) -> Result<Vec<u8>, RenderError> {
+    let composed = compose_page(
+        inpainter, typesetter, original, page, texts, style, lang, dilate,
+    )?;
+    composed.page.encode(format).map_err(|e| {
+        warn!(error = %format!("{e:#}"), "encoding failed");
+        RenderError::Encode
+    })
+}
+
+/// The clean and typeset steps of [`render_image`], before encoding.
+#[expect(clippy::too_many_arguments, reason = "one pure pipeline step")]
+pub(super) fn compose_page(
+    inpainter: &dyn Inpainter,
+    typesetter: &dyn Typesetter,
+    original: &RgbImage,
+    page: &PageResult,
+    texts: &BTreeMap<usize, String>,
+    style: &crate::render::RenderStyle,
+    lang: &str,
+    dilate: usize,
+) -> Result<Composed, RenderError> {
     // A region with nothing to typeset (no translation, or only symbols such as a heart)
     // keeps its original pixels: cleaning it would leave an empty blob.
     let regions: Vec<Region> = page
@@ -583,9 +653,23 @@ fn render_image(
         })
         .collect();
     let mut cleaned = original.clone();
-    clean_pass(inpainter, &mut cleaned, &specs, dilate)?;
+    let mut boxes = clean_pass(inpainter, &mut cleaned, &specs, dilate)?;
     let leftover = leftover_specs(&cleaned, &regions);
-    clean_pass(inpainter, &mut cleaned, &leftover, dilate)?;
+    boxes.extend(clean_pass(inpainter, &mut cleaned, &leftover, dilate)?);
+    let mut union: BTreeMap<usize, [i32; 4]> = BTreeMap::new();
+    for (id, b) in boxes {
+        union
+            .entry(id)
+            .and_modify(|u| {
+                *u = [
+                    u[0].min(b[0]),
+                    u[1].min(b[1]),
+                    u[2].max(b[2]),
+                    u[3].max(b[3]),
+                ];
+            })
+            .or_insert(b);
+    }
     // A typesetter panic fails this page only (the locks it holds recover from poisoning).
     let composed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         compose(original, cleaned, page, texts, style, lang, typesetter)
@@ -605,9 +689,9 @@ fn render_image(
             return Err(RenderError::Encode);
         }
     };
-    rendered.encode(format).map_err(|e| {
-        warn!(error = %format!("{e:#}"), "encoding failed");
-        RenderError::Encode
+    Ok(Composed {
+        page: rendered,
+        cleaned: union,
     })
 }
 

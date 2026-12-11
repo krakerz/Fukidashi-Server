@@ -1,0 +1,8 @@
+# Plugin-only dependencies; the shared aliases (Kotlin, coroutines, test libraries) come from the
+# contract's catalog, included as "libs" in settings.gradle.kts.
+[versions]
+okhttp = "5.5.1"
+
+[libraries]
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+okhttp-mockwebserver = { module = "com.squareup.okhttp3:mockwebserver3", version.ref = "okhttp" }

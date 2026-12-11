@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <application
+        android:allowBackup="false"
+        android:label="Fukidashi for KomaKit"
+        android:networkSecurityConfig="@xml/network_security_config">
+
+        <!-- The host finds the plugin by this service: exported, with the BIND action and the meta-data below. -->
+        <service
+            android:name=".FukidashiPluginService"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="rie_zel.komakit.plugin.BIND" />
+            </intent-filter>
+
+            <meta-data
+                android:name="rie_zel.komakit.plugin.API_VERSION"
+                android:value="1" />
+            <meta-data
+                android:name="rie_zel.komakit.plugin.CAPABILITIES"
+                android:value="reader_overlay,reader_action,settings" />
+            <meta-data
+                android:name="rie_zel.komakit.plugin.CONTENT_TYPES"
+                android:value="manga,webtoon" />
+            <meta-data
+                android:name="rie_zel.komakit.plugin.DESCRIPTION"
+                android:value="Live translation of manga pages through your Fukidashi Server." />
+        </service>
+    </application>
+</manifest>

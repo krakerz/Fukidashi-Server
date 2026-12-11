@@ -381,6 +381,18 @@ impl Inner {
         F: FnOnce(image::RgbImage) -> Result<T, CleanError> + Send + 'static,
     {
         let bytes = source.fetch(url).await?;
+        Self::with_image_bytes(Arc::new(bytes), work).await
+    }
+
+    /// Decodes an image, then runs `work` on it off the async threads.
+    pub(super) async fn with_image_bytes<T, F>(
+        bytes: Arc<Vec<u8>>,
+        work: F,
+    ) -> Result<T, CleanError>
+    where
+        T: Send + 'static,
+        F: FnOnce(image::RgbImage) -> Result<T, CleanError> + Send + 'static,
+    {
         tokio::task::spawn_blocking(move || {
             let img = image::load_from_memory(&bytes)
                 .map_err(|e| {
