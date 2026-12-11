@@ -8,8 +8,20 @@ use std::time::Instant;
 use crate::cache::BookKey;
 use crate::engine::PageResult;
 use crate::lrr::LrrSource;
+use crate::render::{ImageFormat, RenderProfile};
 
 pub(super) type PageId = (String, usize);
+
+/// Pages the server renders in the background after the reader's page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct RenderAhead {
+    /// Next page to render.
+    pub(super) from: usize,
+    /// Last page of the window (inclusive).
+    pub(super) to: usize,
+    pub(super) lang: Option<String>,
+    pub(super) format: ImageFormat,
+}
 
 pub(super) struct Job {
     pub(super) id: String,
@@ -22,6 +34,9 @@ pub(super) struct Job {
     pub(super) finished: Vec<(u64, usize)>,
     pub(super) focus: usize,
     pub(super) last_touch: Instant,
+    /// Translation + typesetting settings from the latest `open_book`, `None` when the client sent none.
+    pub(super) render: Option<Arc<RenderProfile>>,
+    pub(super) render_ahead: Option<RenderAhead>,
 }
 
 impl Job {
@@ -201,6 +216,8 @@ mod tests {
             finished: Vec::new(),
             focus: 0,
             last_touch: Instant::now(),
+            render: None,
+            render_ahead: None,
         }
     }
 

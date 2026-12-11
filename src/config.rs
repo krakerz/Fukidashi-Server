@@ -5,12 +5,15 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use directories::ProjectDirs;
 use serde::Deserialize;
 
 use crate::engine::inpaint::{DEFAULT_EXTRA_DILATE, MAX_EXTRA_DILATE};
+use crate::jobs::{DEFAULT_RENDER_AHEAD, MAX_RENDER_AHEAD};
 use crate::lrr;
+use crate::translate::lang;
+use crate::translate::{BackendKind, Secret};
 
 /// Port the server listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 8790;
@@ -88,6 +91,21 @@ pub struct Config {
     pub inpaint_dilate: usize,
     /// Check for updates on startup (installed release builds only).
     pub check_updates: bool,
+    /// Keep rendered page images on disk.
+    pub render_cache: bool,
+    /// Translation service used when a book's render profile names none.
+    pub translate_backend: BackendKind,
+    /// Target language used when a book's render profile names none.
+    pub translate_target: String,
+    /// OpenAI-compatible server of the default translator.
+    pub openai_base_url: String,
+    pub openai_model: String,
+    /// Stored in plain text in the config file.
+    pub openai_api_key: Option<Secret>,
+    /// Let clients bring their own translator (and API key).
+    pub allow_client_translator: bool,
+    /// Pages rendered ahead of the reader, 0 = off.
+    pub render_ahead: usize,
 }
 
 impl Default for Config {
@@ -113,6 +131,14 @@ impl Default for Config {
             inpaint: false,
             inpaint_dilate: DEFAULT_EXTRA_DILATE,
             check_updates: true,
+            render_cache: true,
+            translate_backend: BackendKind::GoogleWeb,
+            translate_target: "en".to_owned(),
+            openai_base_url: String::new(),
+            openai_model: String::new(),
+            openai_api_key: None,
+            allow_client_translator: true,
+            render_ahead: DEFAULT_RENDER_AHEAD,
         }
     }
 }
@@ -134,6 +160,14 @@ pub struct FileConfig {
     pub(crate) inpaint: Option<bool>,
     pub(crate) inpaint_dilate: Option<usize>,
     pub(crate) check_updates: Option<bool>,
+    pub(crate) render_cache: Option<bool>,
+    pub(crate) translate_backend: Option<BackendKind>,
+    pub(crate) translate_target: Option<String>,
+    pub(crate) openai_base_url: Option<String>,
+    pub(crate) openai_model: Option<String>,
+    pub(crate) openai_api_key: Option<Secret>,
+    pub(crate) allow_client_translator: Option<bool>,
+    pub(crate) render_ahead: Option<usize>,
 }
 
 impl FileConfig {
@@ -209,6 +243,7 @@ impl Config {
         config.apply_overrides(overrides);
         config.fetch_concurrency = config.fetch_concurrency.max(1);
         config.inpaint_dilate = config.inpaint_dilate.min(MAX_EXTRA_DILATE);
+        config.render_ahead = config.render_ahead.min(MAX_RENDER_AHEAD);
         Ok(config)
     }
 
@@ -227,6 +262,26 @@ impl Config {
         self.inpaint = f.inpaint.unwrap_or(self.inpaint);
         self.inpaint_dilate = f.inpaint_dilate.unwrap_or(self.inpaint_dilate);
         self.check_updates = f.check_updates.unwrap_or(self.check_updates);
+        self.render_cache = f.render_cache.unwrap_or(self.render_cache);
+        self.translate_backend = f.translate_backend.unwrap_or(self.translate_backend);
+        if let Some(target) = f.translate_target {
+            if !lang::is_supported_target(&target) {
+                bail!("translate_target: unsupported language `{target}`");
+            }
+            self.translate_target = target;
+        }
+        self.openai_base_url = f
+            .openai_base_url
+            .unwrap_or_else(|| self.openai_base_url.clone());
+        self.openai_model = f.openai_model.unwrap_or_else(|| self.openai_model.clone());
+        self.openai_api_key = f
+            .openai_api_key
+            .filter(|k| !k.is_empty())
+            .or(self.openai_api_key.take());
+        self.allow_client_translator = f
+            .allow_client_translator
+            .unwrap_or(self.allow_client_translator);
+        self.render_ahead = f.render_ahead.unwrap_or(self.render_ahead);
         if let Some(list) = f.allowed_lrr_servers {
             self.allowed_lrr_servers = normalize_lrr_list(&list)?;
         }
@@ -289,6 +344,38 @@ mod tests {
         )
         .unwrap();
         assert_eq!(overridden.inpaint_dilate, 8);
+    }
+
+    #[test]
+    fn translate_keys_load_validate_and_hide_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let c = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert!(c.render_cache && c.allow_client_translator);
+        assert_eq!(
+            (c.translate_backend, c.translate_target.as_str()),
+            (BackendKind::GoogleWeb, "en")
+        );
+        assert_eq!(c.render_ahead, DEFAULT_RENDER_AHEAD);
+        std::fs::write(
+            &path,
+            "render_cache = false\ntranslate_backend = \"openai\"\ntranslate_target = \"de\"\n\
+             openai_base_url = \"http://h:1\"\nopenai_model = \"m\"\nopenai_api_key = \"sk-top-secret\"\n\
+             allow_client_translator = false\nrender_ahead = 99\n",
+        )
+        .unwrap();
+        let c = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert!(!c.render_cache && !c.allow_client_translator);
+        assert_eq!(c.translate_backend, BackendKind::Openai);
+        assert_eq!(c.translate_target, "de");
+        assert_eq!(c.render_ahead, MAX_RENDER_AHEAD);
+        assert_eq!(
+            c.openai_api_key.as_ref().map(Secret::expose),
+            Some("sk-top-secret")
+        );
+        assert!(!format!("{c:?}").contains("sk-top-secret"));
+        std::fs::write(&path, "translate_target = \"xx\"\n").unwrap();
+        assert!(Config::load(Some(&path), Overrides::default()).is_err());
     }
 
     #[test]

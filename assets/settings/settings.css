@@ -307,8 +307,35 @@ form {
 .rail {
   display: flex;
   flex-direction: column;
-  gap: 0.85rem;
+  gap: 0.55rem;
   min-width: 0;
+}
+
+.rail .card {
+  padding: 0.58rem 0.85rem;
+}
+
+.rail .card-head {
+  margin-bottom: 0.42rem;
+}
+
+.rail .card > .field + .field {
+  margin-top: 0.45rem;
+  padding-top: 0.45rem;
+}
+
+.rail .hint {
+  font-size: 0.71rem;
+  line-height: 1.3;
+}
+
+.rail .btn-block {
+  padding: 0.36rem 0.75rem;
+  font-size: 0.79rem;
+}
+
+.rail input[type="number"] {
+  padding: 0.34rem 2.4rem 0.34rem 0.55rem;
 }
 
 .config-grid {
@@ -323,7 +350,7 @@ form {
 .card {
   display: flex;
   flex-direction: column;
-  padding: 0.9rem 1rem;
+  padding: 0.8rem 0.95rem;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
@@ -345,7 +372,7 @@ body.paused .ocr-card {
   align-items: flex-start;
   justify-content: space-between;
   gap: 0.5rem;
-  margin-bottom: 0.75rem;
+  margin-bottom: 0.6rem;
 }
 
 .card-title {
@@ -391,15 +418,15 @@ h2 {
 .metrics {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.5rem;
-  margin-bottom: 0.7rem;
+  gap: 0.45rem;
+  margin-bottom: 0.4rem;
 }
 
 .metric {
   display: flex;
   flex-direction: column;
-  gap: 0.15rem;
-  padding: 0.5rem 0.65rem;
+  gap: 0.1rem;
+  padding: 0.36rem 0.55rem;
   background: var(--inset);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -408,14 +435,14 @@ h2 {
 
 .metric-label {
   color: var(--text-subtle);
-  font-size: 0.68rem;
+  font-size: 0.66rem;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
 }
 
 .metric-value {
-  font-size: 1rem;
+  font-size: 0.94rem;
   font-weight: 700;
   font-variant-numeric: tabular-nums;
   line-height: 1.2;
@@ -424,7 +451,7 @@ h2 {
 
 /* ---------- Cache Progress Bar ---------- */
 .usage {
-  margin-bottom: 0.7rem;
+  margin-bottom: 0.4rem;
 }
 
 .usage-meta {
@@ -432,7 +459,7 @@ h2 {
   align-items: baseline;
   justify-content: space-between;
   gap: 0.4rem;
-  margin-bottom: 0.4rem;
+  margin-bottom: 0.3rem;
 }
 
 .usage-label {
@@ -526,9 +553,9 @@ h2 {
 .update-box {
   display: flex;
   flex-direction: column;
-  gap: 0.55rem;
-  margin-bottom: 0.7rem;
-  padding: 0.6rem 0.75rem;
+  gap: 0.45rem;
+  margin-bottom: 0.4rem;
+  padding: 0.45rem 0.6rem;
   background: var(--inset);
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -543,11 +570,12 @@ h2 {
   align-items: center;
   justify-content: space-between;
   gap: 0.5rem;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
 }
 
 .update-status {
-  font-size: 0.79rem;
+  font-size: 0.75rem;
+  line-height: 1.3;
   color: var(--text-secondary);
   overflow-wrap: anywhere;
   min-width: 0;
@@ -562,12 +590,22 @@ h2 {
 .field-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 0.75rem 0.85rem;
+  gap: 0.65rem 0.85rem;
   align-items: start;
 }
 
 .field-full {
   grid-column: 1 / -1;
+}
+
+.openai-fields {
+  grid-column: 1 / -1;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.65rem 0.85rem;
+  align-items: start;
+  padding-top: 0.65rem;
+  border-top: 1px solid var(--border);
 }
 
 .field {
@@ -620,6 +658,7 @@ h2 {
 
 /* Inputs, Select, Textarea */
 input[type="text"],
+input[type="password"],
 input[type="number"],
 select,
 textarea {
@@ -636,6 +675,7 @@ textarea {
 }
 
 input[type="text"],
+input[type="password"],
 textarea {
   font-family: var(--mono);
   font-size: 0.8rem;
@@ -676,6 +716,21 @@ textarea:focus-visible {
 .field.invalid select:focus-visible,
 .field.invalid textarea:focus-visible {
   box-shadow: 0 0 0 3px var(--danger-soft);
+}
+
+.input-action {
+  display: flex;
+  align-items: stretch;
+  gap: 0.4rem;
+}
+
+.input-action input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.input-action .btn {
+  flex: none;
 }
 
 /* Custom Select Wrapper (no data: URI) */
@@ -820,6 +875,24 @@ textarea:focus-visible {
   border-radius: 50%;
   background: currentColor;
   flex: none;
+}
+
+.badge.is-set {
+  color: var(--ok);
+  background: var(--ok-soft);
+  border-color: var(--ok-border);
+}
+
+.badge.is-unset {
+  color: var(--text-secondary);
+  background: var(--inset);
+  border-color: var(--border-strong);
+}
+
+.badge.is-clearing {
+  color: var(--warn);
+  background: var(--warn-soft);
+  border-color: var(--warn-border);
 }
 
 /* ---------- Hints & Notes ---------- */
@@ -1076,20 +1149,12 @@ body.paused #btn-pause:hover:not(:disabled) {
 
   .rail {
     display: grid;
-    grid-template-columns: repeat(3, minmax(0, 1fr));
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 0.85rem;
   }
 }
 
 @media (max-width: 859px) {
-  .rail {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .rail > :last-child {
-    grid-column: 1 / -1;
-  }
-
   .config-grid {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -1118,7 +1183,8 @@ body.paused #btn-pause:hover:not(:disabled) {
     grid-column: auto;
   }
 
-  .field-grid {
+  .field-grid,
+  .openai-fields {
     grid-template-columns: minmax(0, 1fr);
   }
 
@@ -1131,6 +1197,7 @@ body.paused #btn-pause:hover:not(:disabled) {
   }
 
   input[type="text"],
+  input[type="password"],
   input[type="number"],
   select,
   textarea {

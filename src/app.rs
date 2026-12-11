@@ -11,9 +11,11 @@ use crate::config::{Config, Device, Overrides};
 use crate::engine::device::Provider;
 use crate::engine::inpaint::{Inpainter, LamaInpainter};
 use crate::engine::{Engine, OCR_VERSION, PageRecognizer, default_threads};
-use crate::jobs::{Jobs, JobsConfig};
+use crate::jobs::{Jobs, JobsConfig, RenderSetup};
 use crate::lrr;
 use crate::models::{self, Fetch};
+use crate::render::LayoutTypesetter;
+use crate::render::fonts::FontStore;
 use crate::settings::Settings;
 use anyhow::{Context, Result};
 use clap::{Args, Parser, Subcommand};
@@ -232,7 +234,9 @@ async fn serve(
             let _ = updater.check(true).await;
         });
     }
-    let jobs = Arc::new(Jobs::with_inpainter(
+    let translate_client = crate::translate::http_client()?;
+    let fonts = FontStore::new(&config.models_dir, translate_client.clone());
+    let jobs = Arc::new(Jobs::with_render(
         engine,
         inpainter,
         cache,
@@ -240,9 +244,16 @@ async fn serve(
             fetch_concurrency: config.fetch_concurrency,
             idle: Duration::from_secs(config.job_idle_minutes.max(1).saturating_mul(60)),
             inpaint_dilate: settings.inpaint_dilate_shared(),
+            render_cache: settings.render_cache_shared(),
+            render_ahead: settings.render_ahead_shared(),
             ..JobsConfig::default()
         },
         lrr::http_client()?,
+        RenderSetup {
+            typesetter: Arc::new(LayoutTypesetter::new().with_font_store(Arc::clone(&fonts))),
+            fonts: Some(fonts),
+            client: translate_client,
+        },
     ));
     let app = api::router(AppState {
         jobs: Arc::clone(&jobs),

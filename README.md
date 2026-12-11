@@ -8,7 +8,8 @@ NVIDIA) and falls back to the CPU. [BunkoRead](https://github.com/krakerz/BunkoR
 It runs on a PC in your network, reads whole
 [LANraragi](https://github.com/Difegue/LANraragi) books ahead of the reader and
 hands the client the speech bubbles (box, reading order, vertical or
-horizontal, Japanese text).
+horizontal, Japanese text). It can also translate and typeset a page on the PC
+and serve the finished image (see [Translated pages](#translated-pages)).
 
 Models: [comic-text-detector](https://github.com/dmMaze/comic-text-detector)
 (bubble and text-line detection) and
@@ -98,14 +99,19 @@ JSON, `snake_case`. Errors: `{ "error": "<code>", "message": "..." }` with
 `lrr_unreachable` (502), `busy` (503), `internal` (500), `forbidden` (403,
 peer outside the LAN), `lrr_not_allowed` (403, server not in
 `allowed_lrr_servers`), `paused` (503, OCR paused), `not_local` (403, settings
-endpoints from another computer), `config_file` (500, `config.toml` not writable).
+endpoints from another computer), `config_file` (500, `config.toml` not writable),
+`render_unavailable` (404), `render_profile_missing` (409), `translate_failed`
+(502), `translate_rate_limited` (429), `font_unavailable` (502), see below.
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/health` | `{name, version, ocr_version, device, queue, paused, inpaint, inpaint_version}`; `inpaint` is true only when inpainting is enabled and its model loaded on a GPU. `inpaint_version` changes whenever `/clean` patches for the same page change: key cached patches on it. |
-| `POST /v1/books` | body `{lrr_url, archive_id, page, api_key}` (`api_key` optional, kept in memory only). Returns `{job_id, pages, ocr_version, done}`. Idempotent per server + archive: re-focuses the job on `page` and retries failed pages. |
+| `GET /v1/health` | `{name, version, ocr_version, device, queue, paused, inpaint, inpaint_version, render, render_version, render_ahead}`; `render` is true when pages can be rendered (inpainting is on), `render_version` changes when the typesetting changes, `render_ahead` is the number of pages rendered ahead; `inpaint` is true only when inpainting is enabled and its model loaded on a GPU. `inpaint_version` changes whenever `/clean` patches for the same page change: key cached patches on it. |
+| `POST /v1/books` | body `{lrr_url, archive_id, page, api_key}` (`api_key` optional, kept in memory only). Returns `{job_id, pages, ocr_version, done}` (plus `render`, see below, when the book has a render profile). Idempotent per server + archive: re-focuses the job on `page` and retries failed pages. An optional `render` object sets the [translation profile](#translated-pages). |
 | `GET /v1/books/{job_id}/pages/{index}?wait=0..30&prefetch=1` | `200` page result when ready, else bumps the page to the front of the queue (the newest such request wins; older ones fall back to read-ahead) and waits up to `wait` s, then `202 {status: "pending", position}`. With `prefetch=1` (or `true`) the request is speculative: it never takes the front or demotes the page being read, the page just stays at read-ahead priority. `404 job_not_found` after a restart: post the book again. |
 | `GET /v1/books/{job_id}/pages/{index}/clean?wait=0..30&prefetch=1` | `200 {index, inpaint_version, patches: [{id, box: [l, t, r, b], png}]}`: the region's box area with its text erased (base64 RGB PNG of exactly `box`, clamped to the page), only for regions on textured backgrounds (may be empty). Waits for the page's OCR like the page endpoint, then answers the same `202 {status: "pending", position}` on timeout. `404 inpaint_disabled` when inpainting is off, `404 job_not_found`, `400` for an index out of range. |
+| `GET /v1/books/{job_id}/pages/{index}/rendered?wait=0..30&prefetch=1&format=jpeg\|webp\|png&lang=xx` | The page cleaned, translated and typeset: `200` image (`jpeg` q90 by default, `webp` is lossless), headers `ETag` (changes with every setting that changes the image; `If-None-Match` answers `304`), `X-Fukidashi-Render-Version`. `202 {status: "pending", position}` while the page's OCR or a font download is pending. See [Translated pages](#translated-pages). |
+| `GET /v1/books/{job_id}/pages/{index}/translated?wait=0..30&prefetch=1&lang=xx` | `200 {index, lang, engine, texts: {"<region id>": "text"}, partial}`; `202 {status: "pending", position}` like `/rendered`. Works without inpainting. |
+| `GET /v1/fonts` | `[{name, family, scripts, bundled, downloaded, size_bytes}]`: the names `style.font` accepts. |
 | `GET /v1/books/{job_id}/pages?since=<seq>&wait=0..30` | `{seq, done, total, pages: [...]}`: pages finished after `seq` (pages that were already cached count as finished when the job opens). Waits when there are none. |
 | `POST /v1/ocr/image` | multipart field `image` (up to 25 MB): one page, `index` 0, `200` result or `415 unsupported_image`. Cached by the sha256 of the bytes. `503 paused` while OCR is paused. |
 | `GET /v1/settings`, `PUT /v1/settings` | Settings page data and update (this computer only). |
@@ -131,6 +137,71 @@ it to the box. A page that failed has `error` set (`unsupported_image`,
 regions, and is not cached. `index` is the position in LANraragi's
 `/api/archives/{id}/files` list, 0-based.
 
+## Translated pages
+
+Open the book with a `render` object (every part is optional; missing parts use the
+server defaults from `config.toml`) and ask for `/rendered`:
+
+```json
+"render": {
+  "source_lang": "ja", "target_lang": "en",
+  "translator": { "kind": "openai", "base_url": "http://192.168.1.10:1234",
+                  "model": "plamo-2-translate", "prompt_style": "plamo", "json_mode": false,
+                  "disable_thinking": true, "unload_other_models": false,
+                  "timeout_s": 20, "api_key": "sk-..." },
+  "style": { "font": "comic-neue-bold", "text_color": "#000000", "stroke_color": "#ffffff",
+             "stroke_width": 0.07, "art_text_color": "#ffffff", "font_scale": 1.0,
+             "art_font_scale": 1.0, "min_size_px": null, "max_size_px": null,
+             "line_spacing": 1.1, "uppercase": true },
+  "skip_outside_bubbles": false, "use_context": true,
+  "glossary": [["先輩", "senpai"]]
+}
+```
+
+- `kind` is `google_web`, `bing_web`, `deepl_web` (the public web endpoints, no key) or
+  `openai` (any OpenAI-compatible server; `prompt_style` `plamo` or `chat_json`).
+  Unknown fields inside `render` are rejected. `text_color` left out means "the
+  colour of the original ink".
+- Re-opening a book without a `render` field keeps its profile, an object replaces
+  it, `"render": null` removes it. The answer echoes `render: {target_lang,
+  translator_kind, translator_source, font}` (never a key); `translator_source` is
+  `server` when `allow_client_translator = false` made the server ignore the
+  client's translator.
+- Rendering needs inpainting (`render_unavailable` otherwise): the server erases the
+  text of every region (LaMa), runs a second pass over leftover strokes on flat
+  backgrounds, then typesets the translation. `render_profile_missing` means the book
+  was opened without a profile. A translator that fails answers `translate_failed`
+  (`translate_rate_limited` for HTTP 429); when some texts are cached they are used.
+- Two cache levels: translated texts (keyed by the translation settings) and images
+  (additionally by style, format, inpaint settings and typesetter version), so a style
+  change re-renders without translating again. The API key is never part of a key or
+  written to the cache. `render_cache = false` keeps images off the disk.
+- `render_ahead` (default 3, max 10, 0 = off) renders the following pages in the
+  background at low priority, only while no reader request waits, within the book and
+  while the book is in use. A client's `prefetch=1` request for such a page shares the
+  work. The page JSON gets `translated` (`{"<region id>": "text"}`) and
+  `translated_lang` once the texts of that page are cached; it never starts a
+  translation.
+- Fonts: Comic Neue (default) and Noto Sans are built in (SIL OFL 1.1, licences in
+  `assets/fonts/`). Chinese, Japanese, Korean and Thai targets use Noto Sans CJK / Thai,
+  downloaded on first use (sha256 pinned, into `<models_dir>/fonts/`); until then the
+  request answers `202`, and `502 font_unavailable` when the download failed.
+
+**Security.** `translator.api_key` travels over plain HTTP on your LAN and is held in
+memory only. On a network you do not trust, set `allow_client_translator = false` and
+keep the key on the server (`openai_api_key`, stored in plain text in `config.toml`;
+the settings page only shows whether one is set). A client-supplied `base_url` makes the
+server call that address, which is why the switch exists. The server's own key is never
+sent to a client-chosen `base_url`. The free web translators are unofficial endpoints
+and can break without notice.
+
+**LLM on `localhost`.** The server now calls the LLM, so `localhost` in a client's
+`base_url` means the PC the server runs on, not the phone.
+
+Config keys (all optional, also on the settings page): `render_cache` (true),
+`translate_backend` (`google_web`), `translate_target` (`en`), `openai_base_url`,
+`openai_model`, `openai_api_key`, `allow_client_translator` (true), `render_ahead` (3).
+
 ## Inpainting
 
 Opt-in (`inpaint = true` in `config.toml`, `--inpaint`, or the settings page; needs a
@@ -146,7 +217,8 @@ the OCR engine lock, but both share the GPU.
 ## Cache
 
 `<cache_dir>/v<ocr_version>/<hash>/<index>.json` (and `<index>.clean<n>.json` for
-inpainted patches, `<n>` = the inpaint version). The folder name is a hash of
+inpainted patches, `<n>` = the inpaint version; `<index>.tr<n>_<key>.json` for
+translated texts and `<index>.r<n>_<key>.<ext>` for rendered images). The folder name is a hash of
 the LANraragi URL and the archive id; the API key is never part of it or
 stored. When a book's page count changes its cache is dropped. Above
 `cache_max_mb` the least recently modified books are deleted. Bumping
@@ -182,6 +254,12 @@ WantedBy=default.target
 ```
 
 `systemctl --user enable --now fukidashi-server`.
+
+## Fonts and licences
+
+Comic Neue (Craig Rozynski) and Noto Sans / Noto Sans CJK / Noto Sans Thai (Google, the
+Noto Project Authors) are used under the SIL Open Font License 1.1; the licence texts are
+in `assets/fonts/`.
 
 ## Development
 

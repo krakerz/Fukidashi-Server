@@ -3,17 +3,20 @@
 use std::io::Cursor;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::extract::connect_info::MockConnectInfo;
 use axum::extract::{Path, State};
-use axum::http::header::{AUTHORIZATION, CONTENT_TYPE};
+use axum::http::header::{AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::{Json, Router};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use fukidashi_server::api::{AppState, router};
 use fukidashi_server::cache::Cache;
 use fukidashi_server::config::{Config, Overrides};
@@ -766,4 +769,576 @@ async fn clear_cache_frees_space() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert!(body["freed_bytes"].as_u64().unwrap() > 0, "{body}");
+}
+
+// ---- translation and rendering -------------------------------------------------------------
+
+/// Reads every page as one Japanese region covering the whole image.
+struct TextEngine;
+
+impl PageRecognizer for TextEngine {
+    fn recognize(&self, img: &DynamicImage) -> anyhow::Result<PageResult> {
+        Ok(PageResult {
+            index: 0,
+            w: img.width(),
+            h: img.height(),
+            ocr_version: OCR_VERSION,
+            ms: 1,
+            regions: vec![Region {
+                id: 1,
+                bbox: [0, 0, img.width() as i32, img.height() as i32],
+                vertical: false,
+                text: "こんにちは".into(),
+                conf: 1.0,
+                lines: Vec::new(),
+                mask: Some(Mask {
+                    w: 2,
+                    h: 1,
+                    png: "iVBORw0KGgo=".into(),
+                }),
+                bubble: None,
+            }],
+            error: None,
+        })
+    }
+
+    fn ocr_version(&self) -> u32 {
+        OCR_VERSION
+    }
+
+    fn device(&self) -> &str {
+        "cpu"
+    }
+}
+
+/// Patches that are valid white PNGs of the requested boxes; counts its calls.
+#[derive(Default)]
+struct WhiteInpainter {
+    calls: AtomicUsize,
+}
+
+impl WhiteInpainter {
+    fn white(box_: [i32; 4], id: usize) -> Patch {
+        let (w, h) = ((box_[2] - box_[0]) as u32, (box_[3] - box_[1]) as u32);
+        let mut out = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(RgbImage::from_pixel(w, h, image::Rgb([255, 255, 255])))
+            .write_to(&mut out, ImageFormat::Png)
+            .unwrap();
+        Patch {
+            id,
+            bbox: box_,
+            png: STANDARD.encode(out.into_inner()),
+        }
+    }
+}
+
+impl Inpainter for WhiteInpainter {
+    fn clean(&self, _: &RgbImage, regions: &[Region], _: usize) -> anyhow::Result<Vec<Patch>> {
+        Ok(regions.iter().map(|r| Self::white(r.bbox, r.id)).collect())
+    }
+
+    fn clean_specs(
+        &self,
+        _: &RgbImage,
+        specs: &[CleanSpec],
+        _: usize,
+    ) -> anyhow::Result<Vec<Patch>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(specs
+            .iter()
+            .map(|s| Self::white(s.patch_box, s.id))
+            .collect())
+    }
+}
+
+/// A fake OpenAI-compatible server; counts the chat requests it answers.
+#[derive(Default)]
+struct LlmState {
+    calls: AtomicUsize,
+    fail: AtomicBool,
+    last_auth: Mutex<Option<String>>,
+}
+
+async fn llm_chat(
+    State(llm): State<Arc<LlmState>>,
+    headers: HeaderMap,
+    Json(_body): Json<Value>,
+) -> axum::response::Response {
+    llm.calls.fetch_add(1, Ordering::SeqCst);
+    *llm.last_auth.lock().unwrap() = headers
+        .get(AUTHORIZATION)
+        .map(|v| v.to_str().unwrap().to_owned());
+    if llm.fail.load(Ordering::SeqCst) {
+        return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
+    Json(json!({
+        "choices": [{ "message": { "content": "{\"1\": \"hello there\"}" }, "finish_reason": "stop" }]
+    }))
+    .into_response()
+}
+
+async fn start_llm() -> (String, Arc<LlmState>) {
+    let llm = Arc::new(LlmState::default());
+    let app = Router::new()
+        .route("/v1/chat/completions", post(llm_chat))
+        .with_state(Arc::clone(&llm));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    (url, llm)
+}
+
+fn render_app(inpainter: Option<Arc<dyn Inpainter>>) -> TestApp {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = Arc::new(Cache::new(dir.path(), OCR_VERSION, 100));
+    let config_file = dir.path().join("config.toml");
+    let config = Config {
+        cache_dir: dir.path().to_path_buf(),
+        ..Config::default()
+    };
+    let settings = Arc::new(Settings::new(
+        &config,
+        Some(config_file.clone()),
+        Overrides::default(),
+        Arc::clone(&cache),
+    ));
+    let jobs = Arc::new(Jobs::with_inpainter(
+        Arc::new(TextEngine),
+        inpainter,
+        cache,
+        JobsConfig {
+            fetch_concurrency: 1,
+            render_cache: settings.render_cache_shared(),
+            render_ahead: settings.render_ahead_shared(),
+            ..JobsConfig::default()
+        },
+        http_client().unwrap(),
+    ));
+    let state = AppState {
+        jobs: Arc::clone(&jobs),
+        settings,
+    };
+    let app = app_for(&state, "127.0.0.1:5000");
+    TestApp {
+        app,
+        engine: Arc::new(FakeEngine::default()),
+        _jobs: jobs,
+        state,
+        config_file,
+        _dir: dir,
+    }
+}
+
+fn profile(llm: &str) -> Value {
+    json!({
+        "target_lang": "en",
+        "translator": { "kind": "openai", "base_url": llm, "model": "test-model",
+                        "api_key": "sk-test-secret", "timeout_s": 5 },
+        "style": { "text_color": "#000000" }
+    })
+}
+
+async fn open_with(
+    app: &Router,
+    lrr: &str,
+    id: &str,
+    page: usize,
+    extra: Value,
+) -> (StatusCode, Value) {
+    let mut body = json!({ "lrr_url": lrr, "archive_id": id, "page": page });
+    for (k, v) in extra.as_object().unwrap() {
+        body[k] = v.clone();
+    }
+    post_json(app, "/v1/books", body).await
+}
+
+async fn get_raw(
+    app: &Router,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, Vec<u8>) {
+    let mut req = Request::get(uri);
+    for (k, v) in headers {
+        req = req.header(*k, *v);
+    }
+    let response = app
+        .clone()
+        .oneshot(req.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (status, headers) = (response.status(), response.headers().clone());
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    (status, headers, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn open_without_render_keeps_the_old_answer_and_health_announces_rendering() {
+    let (lrr, _) = start_lrr().await;
+    let t = test_app_with("127.0.0.1:5000", Some(Arc::new(FakeInpainter::default())));
+    let (status, book) = open(&t.app, &lrr, "arc1", 0, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    let mut keys: Vec<&str> = book
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(keys, ["done", "job_id", "ocr_version", "pages"]);
+
+    let (_, health) = get_json(&t.app, "/v1/health").await;
+    assert_eq!(health["render"], true);
+    assert!(health["render_version"].as_u64().is_some_and(|v| v > 0));
+    assert_eq!(health["render_ahead"], 3);
+    let off = test_app("127.0.0.1:5000");
+    let (_, health) = get_json(&off.app, "/v1/health").await;
+    assert_eq!(health["render"], false);
+
+    // Page JSON stays as it was while nothing is translated.
+    let job = book["job_id"].as_str().unwrap();
+    let (_, page) = get_json(&t.app, &format!("/v1/books/{job}/pages/0?wait=10")).await;
+    assert!(page.get("translated").is_none() && page.get("translated_lang").is_none());
+}
+
+#[tokio::test]
+async fn fonts_are_listed() {
+    let t = test_app("127.0.0.1:5000");
+    let (status, fonts) = get_json(&t.app, "/v1/fonts").await;
+    assert_eq!(status, StatusCode::OK);
+    let list = fonts.as_array().unwrap();
+    let comic = list
+        .iter()
+        .find(|f| f["name"] == "comic-neue-bold")
+        .unwrap();
+    assert_eq!(
+        (comic["bundled"].as_bool(), comic["downloaded"].as_bool()),
+        (Some(true), Some(true))
+    );
+    assert!(comic["size_bytes"].as_u64().unwrap() > 0);
+    let cjk = list
+        .iter()
+        .find(|f| f["name"] == "noto-sans-cjk-jp")
+        .unwrap();
+    assert_eq!(
+        (cjk["bundled"].as_bool(), cjk["downloaded"].as_bool()),
+        (Some(false), Some(false))
+    );
+}
+
+#[tokio::test]
+async fn invalid_render_profile_is_a_bad_request() {
+    let (lrr, _) = start_lrr().await;
+    let t = test_app_with("127.0.0.1:5000", Some(Arc::new(FakeInpainter::default())));
+    for render in [
+        json!({ "style": { "font": "papyrus" } }),
+        json!({ "style": { "text_color": "red" } }),
+        json!({ "target_lang": "xx" }),
+        json!({ "translator": { "kind": "openai" } }),
+    ] {
+        let (status, body) = open_with(&t.app, &lrr, "arc1", 0, json!({ "render": render })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(body["error"], "bad_request");
+    }
+    let (status, body) =
+        open_with(&t.app, &lrr, "arc1", 0, json!({ "render": { "bogus": 1 } })).await;
+    assert!(
+        status.is_client_error(),
+        "unknown render fields are refused: {body}"
+    );
+}
+
+#[tokio::test]
+async fn rendered_needs_inpainting_and_a_profile() {
+    let (lrr, _) = start_lrr().await;
+    let off = test_app("127.0.0.1:5000");
+    let (_, book) = open(&off.app, &lrr, "arc1", 0, Value::Null).await;
+    let job = book["job_id"].as_str().unwrap();
+    let (status, body) = get_json(&off.app, &format!("/v1/books/{job}/pages/0/rendered")).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::NOT_FOUND, Some("render_unavailable"))
+    );
+
+    let on = test_app_with("127.0.0.1:5000", Some(Arc::new(FakeInpainter::default())));
+    let (_, book) = open(&on.app, &lrr, "arc1", 0, Value::Null).await;
+    let job = book["job_id"].as_str().unwrap();
+    let (status, body) = get_json(&on.app, &format!("/v1/books/{job}/pages/0/rendered")).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("render_profile_missing"))
+    );
+    let (status, body) = get_json(&on.app, &format!("/v1/books/{job}/pages/0/translated")).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("render_profile_missing"))
+    );
+}
+
+#[tokio::test]
+async fn translated_and_rendered_pages_are_built_once_and_cached() {
+    let (lrr, _) = start_lrr().await;
+    let (llm_url, llm) = start_llm().await;
+    let inpainter = Arc::new(WhiteInpainter::default());
+    let t = render_app(Some(Arc::clone(&inpainter) as Arc<dyn Inpainter>));
+    let (status, book) = open_with(
+        &t.app,
+        &lrr,
+        "arc1",
+        2,
+        json!({ "render": profile(&llm_url) }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        book["render"],
+        json!({ "target_lang": "en", "translator_kind": "openai",
+                "translator_source": "client", "font": "comic-neue-bold" })
+    );
+    assert!(!book.to_string().contains("sk-test-secret"));
+    let job = book["job_id"].as_str().unwrap();
+
+    let (status, tr) = get_json(
+        &t.app,
+        &format!("/v1/books/{job}/pages/2/translated?wait=10"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{tr}");
+    assert_eq!(
+        tr,
+        json!({ "index": 2, "lang": "en", "engine": "openai",
+                "texts": { "1": "hello there" }, "partial": false })
+    );
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        llm.last_auth.lock().unwrap().as_deref(),
+        Some("Bearer sk-test-secret")
+    );
+
+    // The page JSON now carries the stored texts.
+    let (_, page) = get_json(&t.app, &format!("/v1/books/{job}/pages/2?wait=10")).await;
+    assert_eq!(page["translated"], json!({ "1": "hello there" }));
+    assert_eq!(page["translated_lang"], "en");
+    assert_eq!(page["regions"][0]["text"], "こんにちは");
+
+    let uri = format!("/v1/books/{job}/pages/2/rendered?wait=10");
+    let (status, headers, bytes) = get_raw(&t.app, &uri, &[]).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    assert_eq!(headers[CONTENT_TYPE], "image/jpeg");
+    assert_eq!(&bytes[..2], [0xff, 0xd8]);
+    assert!(headers.contains_key("x-fukidashi-render-version"));
+    let etag = headers[ETAG].to_str().unwrap().to_owned();
+    assert_eq!(
+        llm.calls.load(Ordering::SeqCst),
+        1,
+        "texts come from the cache"
+    );
+    let cleaned = inpainter.calls.load(Ordering::SeqCst);
+    assert!(cleaned >= 1);
+
+    // Same request: served from disk, and a matching ETag gives 304.
+    let (status, headers, again) = get_raw(&t.app, &uri, &[]).await;
+    assert_eq!((status, again), (StatusCode::OK, bytes));
+    assert_eq!(headers[ETAG].to_str().unwrap(), etag);
+    assert_eq!(inpainter.calls.load(Ordering::SeqCst), cleaned);
+    let (status, _, body) = get_raw(&t.app, &uri, &[(IF_NONE_MATCH.as_str(), &etag)]).await;
+    assert_eq!((status, body.len()), (StatusCode::NOT_MODIFIED, 0));
+
+    // Another format re-renders from the cached texts; a bad one is refused.
+    let (status, headers, png_bytes) = get_raw(
+        &t.app,
+        &format!("/v1/books/{job}/pages/2/rendered?wait=10&format=png"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[CONTENT_TYPE], "image/png");
+    assert_eq!(&png_bytes[1..4], b"PNG");
+    assert_ne!(headers[ETAG].to_str().unwrap(), etag);
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+    let (status, body) = get_json(
+        &t.app,
+        &format!("/v1/books/{job}/pages/2/rendered?format=gif"),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_request"))
+    );
+    let (status, body) =
+        get_json(&t.app, &format!("/v1/books/{job}/pages/2/rendered?lang=xx")).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_REQUEST, Some("bad_request"))
+    );
+}
+
+#[tokio::test]
+async fn reopening_keeps_replaces_or_clears_the_profile() {
+    let (lrr, _) = start_lrr().await;
+    let (llm_url, _) = start_llm().await;
+    let t = render_app(Some(Arc::new(WhiteInpainter::default())));
+    let (_, book) = open_with(
+        &t.app,
+        &lrr,
+        "arc1",
+        0,
+        json!({ "render": profile(&llm_url) }),
+    )
+    .await;
+    let job = book["job_id"].as_str().unwrap().to_owned();
+    // Field absent: the profile stays.
+    let (_, again) = open_with(&t.app, &lrr, "arc1", 0, json!({})).await;
+    assert_eq!(again["job_id"], job.as_str());
+    assert_eq!(again["render"]["target_lang"], "en");
+    // An object replaces it.
+    let mut german = profile(&llm_url);
+    german["target_lang"] = json!("de");
+    let (_, again) = open_with(&t.app, &lrr, "arc1", 0, json!({ "render": german })).await;
+    assert_eq!(again["render"]["target_lang"], "de");
+    // null clears it.
+    let (_, again) = open_with(&t.app, &lrr, "arc1", 0, json!({ "render": null })).await;
+    assert!(again.get("render").is_none());
+    let (status, body) = get_json(&t.app, &format!("/v1/books/{job}/pages/0/rendered")).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::CONFLICT, Some("render_profile_missing"))
+    );
+}
+
+#[tokio::test]
+async fn pending_translation_and_failed_translators_are_reported() {
+    let (lrr, _) = start_lrr().await;
+    let (llm_url, llm) = start_llm().await;
+    let t = render_app(Some(Arc::new(WhiteInpainter::default())));
+    let (_, book) = open_with(
+        &t.app,
+        &lrr,
+        "arc1",
+        0,
+        json!({ "render": profile(&llm_url) }),
+    )
+    .await;
+    let job = book["job_id"].as_str().unwrap();
+    // Page 9 is not read yet: both answer 202 with a position.
+    for what in ["translated", "rendered"] {
+        let (status, body) = get_json(&t.app, &format!("/v1/books/{job}/pages/9/{what}")).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{what}");
+        assert_eq!(body["status"], "pending");
+        assert!(body["position"].is_u64());
+    }
+    llm.fail.store(true, Ordering::SeqCst);
+    let (status, body) = get_json(
+        &t.app,
+        &format!("/v1/books/{job}/pages/0/translated?wait=10"),
+    )
+    .await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("translate_failed"))
+    );
+    assert!(!body.to_string().contains("sk-test-secret"));
+    let (status, body) =
+        get_json(&t.app, &format!("/v1/books/{job}/pages/0/rendered?wait=10")).await;
+    assert_eq!(
+        (status, body["error"].as_str()),
+        (StatusCode::BAD_GATEWAY, Some("translate_failed"))
+    );
+}
+
+async fn wait_for_calls(llm: &LlmState, want: usize) -> bool {
+    for _ in 0..100 {
+        if llm.calls.load(Ordering::SeqCst) >= want {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+#[tokio::test]
+async fn render_ahead_prepares_the_next_pages_and_stops_at_the_window_and_the_book_end() {
+    let (lrr, _) = start_lrr().await;
+    let (llm_url, llm) = start_llm().await;
+    let t = render_app(Some(Arc::new(WhiteInpainter::default())));
+    let (_, book) = open_with(
+        &t.app,
+        &lrr,
+        "arc1",
+        2,
+        json!({ "render": profile(&llm_url) }),
+    )
+    .await;
+    let job = book["job_id"].as_str().unwrap();
+    let (status, _, _) = get_raw(
+        &t.app,
+        &format!("/v1/books/{job}/pages/2/rendered?wait=10"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    // Pages 2 (asked for) and 3..=5 (render_ahead = 3), nothing beyond.
+    assert!(
+        wait_for_calls(&llm, 4).await,
+        "pages 3-5 are rendered in the background"
+    );
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 4);
+    // The prepared pages are served from the cache without another translation.
+    let (status, _, _) = get_raw(&t.app, &format!("/v1/books/{job}/pages/5/rendered"), &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 4);
+
+    // Near the book end the window is clamped to the last page.
+    let (llm_url, llm) = start_llm().await;
+    let t = render_app(Some(Arc::new(WhiteInpainter::default())));
+    let (_, book) = open_with(
+        &t.app,
+        &lrr,
+        "arc2",
+        8,
+        json!({ "render": profile(&llm_url) }),
+    )
+    .await;
+    let job = book["job_id"].as_str().unwrap();
+    let (status, _, _) = get_raw(
+        &t.app,
+        &format!("/v1/books/{job}/pages/8/rendered?wait=10"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(wait_for_calls(&llm, 2).await);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 2);
+
+    // Off: nothing is prepared.
+    let (llm_url, llm) = start_llm().await;
+    let t = render_app(Some(Arc::new(WhiteInpainter::default())));
+    t.state
+        .settings
+        .render_ahead_shared()
+        .store(0, Ordering::Relaxed);
+    let (_, book) = open_with(
+        &t.app,
+        &lrr,
+        "arc3",
+        0,
+        json!({ "render": profile(&llm_url) }),
+    )
+    .await;
+    let job = book["job_id"].as_str().unwrap();
+    let (status, _, _) = get_raw(
+        &t.app,
+        &format!("/v1/books/{job}/pages/0/rendered?wait=10"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
 }

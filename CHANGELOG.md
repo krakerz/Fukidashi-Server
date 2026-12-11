@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-12-10
+
+### Added
+- Server-side translated page rendering: translate, clean and typeset pages, served from `/v1/books/{job_id}/pages/{index}/rendered`.
+- Translation backends: public Google, Bing and DeepL web translators and OpenAI-compatible LLM APIs.
+- Optional `render` profile in `POST /v1/books` for target language, translator and text style.
+- `/translated` per-region texts endpoint and `/v1/fonts` font list.
+- Pre-rendering of upcoming pages (`render_ahead`) and on-demand CJK/Thai font downloads.
+
 ## [0.5.1] — 2026-12-06
 
 ### Added

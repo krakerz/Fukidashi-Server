@@ -1,6 +1,6 @@
 [package]
 name = "fukidashi-server"
-version = "0.5.1"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Manga OCR server (comic text detection + manga-ocr)"
@@ -22,9 +22,11 @@ anyhow = "1"
 axum = { version = "0.8.9", features = ["multipart"] }
 base64 = "0.23.1"
 clap = { version = "4", features = ["derive"] }
+cosmic-text = { version = "0.19.0", default-features = false, features = ["std", "swash"] }
 directories = "6.0.0"
 futures-util = "0.3.34"
 hex = "0.4.3"
+hypher = { version = "0.1.8", default-features = false, features = ["alloc", "english"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 ndarray = "0.17"
 open = { version = "5.4.5", optional = true }
