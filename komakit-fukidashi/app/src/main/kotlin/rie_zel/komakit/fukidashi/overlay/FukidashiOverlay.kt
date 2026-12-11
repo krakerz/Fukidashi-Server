@@ -40,7 +40,8 @@ class FukidashiOverlay(
             mime = "image/jpeg"
         }
 
-        val keyBase = "${ResultCache.sha256Hex(bytes)}|${cfg.cacheKey()}"
+        // CACHE_FORMAT changes whenever ImageTranslateResult gains fields, so older entries are not reused.
+        val keyBase = "$CACHE_FORMAT|${ResultCache.sha256Hex(bytes)}|${cfg.cacheKey()}"
         val rebuild = { result: ImageTranslateResult -> pageOf(page, result, cfg) }
         cache.get("$keyBase|$MODE_TRANSLATE", rebuild)?.let { return remember(page, it) }
 
@@ -126,6 +127,9 @@ class FukidashiOverlay(
         const val JPEG_QUALITY = 90
         const val DEADLINE_MS = 55_000L
         const val MODE_TRANSLATE = "t"
+
+        /** v2: regions carry `bubble`. */
+        const val CACHE_FORMAT = "v2"
         const val MODE_OCR = "o"
     }
 }
