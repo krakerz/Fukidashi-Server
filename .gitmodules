@@ -1,0 +1,3 @@
+[submodule "komakit-plugin-api"]
+	path = komakit-plugin-api
+	url = https://github.com/krakerz/komakit-plugin-api
