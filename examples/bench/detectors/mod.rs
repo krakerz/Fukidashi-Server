@@ -327,6 +327,9 @@ impl Spike {
                 lines: lines.iter().map(|l| l.map(|v| v.round() as i32)).collect(),
                 mask: None,
                 bubble: None,
+                outline: None,
+                room: None,
+                lobes: Vec::new(),
             });
             region_diag.push(RegionDiag {
                 id: regions.len(),
@@ -344,6 +347,7 @@ impl Spike {
             w: img.width(),
             h: img.height(),
             ocr_version: OCR_VERSION,
+            tuning: None,
             ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             regions,
             error: None,

@@ -9,7 +9,13 @@ use fukidashi_server::engine::{Engine, PageRecognizer};
 fn cpu_engine_reads_text_from_a_page() {
     let models = std::env::var("FUKIDASHI_SERVER_MODELS").expect("FUKIDASHI_SERVER_MODELS");
     let page = std::env::var("FUKIDASHI_SERVER_PAGE").expect("FUKIDASHI_SERVER_PAGE");
-    let engine = Engine::load(std::path::Path::new(&models), Device::Cpu, None).unwrap();
+    let engine = Engine::load(
+        std::path::Path::new(&models),
+        Device::Cpu,
+        None,
+        std::sync::Arc::default(),
+    )
+    .unwrap();
     assert_eq!(engine.device(), "cpu");
     let img = image::open(page).unwrap();
     let result = engine.recognize(&img).unwrap();

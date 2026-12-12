@@ -216,4 +216,41 @@ class FukidashiClientTest {
         reply(200, """{"name":"x"}""")
         client.health(base.removePrefix("http://")).name shouldBe "x"
     }
+
+    @Test
+    fun `parses region outline, room, and parts with backwards-compatible defaults`() {
+        val legacy = ApiJson.decodeFromString<Region>("""{"id":1,"box":[1,2,3,4],"text":"a"}""")
+        legacy.outline shouldBe null
+        legacy.room shouldBe null
+        legacy.parts shouldBe null
+
+        val modern = ApiJson.decodeFromString<Region>(
+            """{"id":2,"box":[10,20,30,40],"text":"ab","translated":"AB","outline":[5,10,50,60],"room":[0,0,60,60],"parts":[{"box":[10,20,20,40],"outline":[5,10,25,60],"text":"A"},{"box":[20,20,30,40],"text":"B"}]}""",
+        )
+        modern.outline shouldBe listOf(5, 10, 50, 60)
+        modern.room shouldBe listOf(0, 0, 60, 60)
+        modern.parts?.size shouldBe 2
+        modern.parts?.get(0) shouldBe Part(listOf(10, 20, 20, 40), listOf(5, 10, 25, 60), "A")
+        modern.parts?.get(1) shouldBe Part(listOf(20, 20, 30, 40), null, "B")
+    }
+
+    @Test
+    fun `parses health with and without server version fields`() {
+        val legacy = ApiJson.decodeFromString<Health>("""{"name":"fk","ocr_version":2}""")
+        legacy.ocrVersion shouldBe 2
+        legacy.inpaintVersion shouldBe 0
+        legacy.renderVersion shouldBe 0
+        legacy.typesetterVersion shouldBe 0
+        legacy.translateVersion shouldBe 0
+
+        val modern = ApiJson.decodeFromString<Health>(
+            """{"name":"fk","ocr_version":3,"inpaint_version":4,"render_version":5,"typesetter_version":6,"translate_version":7,"image_translate":true}""",
+        )
+        modern.ocrVersion shouldBe 3
+        modern.inpaintVersion shouldBe 4
+        modern.renderVersion shouldBe 5
+        modern.typesetterVersion shouldBe 6
+        modern.translateVersion shouldBe 7
+        modern.imageTranslate shouldBe true
+    }
 }

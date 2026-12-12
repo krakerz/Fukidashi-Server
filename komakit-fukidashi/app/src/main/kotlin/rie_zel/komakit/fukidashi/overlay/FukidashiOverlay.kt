@@ -6,12 +6,14 @@ import rie_zel.komakit.fukidashi.FukidashiConfig
 import rie_zel.komakit.fukidashi.Look
 import rie_zel.komakit.fukidashi.api.FukidashiApi
 import rie_zel.komakit.fukidashi.api.FukidashiException
+import rie_zel.komakit.fukidashi.api.Health
 import rie_zel.komakit.fukidashi.api.ImageTranslateResult
 import rie_zel.komakit.plugin.api.capability.ReaderOverlayPlugin
 import rie_zel.komakit.plugin.api.model.OverlayResult
 import rie_zel.komakit.plugin.api.model.PageContext
 import rie_zel.komakit.plugin.api.model.PageImage
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -25,6 +27,16 @@ class FukidashiOverlay(
     private val masks: MaskEncoder,
     private val clock: () -> Long = System::currentTimeMillis,
 ) : ReaderOverlayPlugin {
+
+    private data class CachedHealth(val health: Health, val fetchedAtMs: Long)
+
+    private val healthCache = ConcurrentHashMap<String, CachedHealth>()
+    private val lastVersions = ConcurrentHashMap<String, String>()
+
+    /** Forces the next page check to fetch fresh server health/versions. */
+    fun invalidateHealth() {
+        healthCache.clear()
+    }
 
     override suspend fun processPage(page: PageContext, image: PageImage): OverlayResult {
         if (paused.get()) return OverlayResult()
@@ -40,12 +52,33 @@ class FukidashiOverlay(
             mime = "image/jpeg"
         }
 
+        val cachedHealth = healthCache[cfg.serverUrl]?.takeIf { clock() - it.fetchedAtMs < HEALTH_TTL_MS }
+        var health: Health? = cachedHealth?.health
+        var healthError: FukidashiException? = null
+        if (health == null) {
+            try {
+                health = client.health(cfg.serverUrl).also {
+                    healthCache[cfg.serverUrl] = CachedHealth(it, clock())
+                    lastVersions[cfg.serverUrl] = it.versionKey()
+                }
+            } catch (e: FukidashiException) {
+                healthError = e
+            }
+        }
+
+        val versionSegment = health?.versionKey() ?: lastVersions[cfg.serverUrl]
         // CACHE_FORMAT changes whenever ImageTranslateResult gains fields, so older entries are not reused.
-        val keyBase = "$CACHE_FORMAT|${ResultCache.sha256Hex(bytes)}|${cfg.cacheKey()}"
+        val base = "$CACHE_FORMAT|${ResultCache.sha256Hex(bytes)}|${cfg.cacheKey()}"
+        val keyBase = if (versionSegment != null) "$base|$versionSegment" else base
         val rebuild = { result: ImageTranslateResult -> pageOf(page, result, cfg) }
         cache.get("$keyBase|$MODE_TRANSLATE", rebuild)?.let { return remember(page, it) }
 
-        val translate = client.health(cfg.serverUrl).imageTranslate
+        if (health == null) {
+            cache.get("$keyBase|$MODE_OCR", rebuild)?.let { return remember(page, it) }
+            throw healthError!!
+        }
+
+        val translate = health.imageTranslate
         if (!translate) {
             cache.get("$keyBase|$MODE_OCR", rebuild)?.let { return remember(page, it) }
         }
@@ -121,15 +154,18 @@ class FukidashiOverlay(
         throw FukidashiException("The page image is too large to send")
     }
 
+    private fun Health.versionKey(): String = "$ocrVersion.$inpaintVersion.$renderVersion.$typesetterVersion.$translateVersion"
+
     private companion object {
         const val MAX_UPLOAD_BYTES = 24 * 1024 * 1024
         const val MAX_SAMPLE = 32
         const val JPEG_QUALITY = 90
         const val DEADLINE_MS = 55_000L
+        const val HEALTH_TTL_MS = 5 * 60 * 1000L
         const val MODE_TRANSLATE = "t"
 
-        /** v2: regions carry `bubble`. */
-        const val CACHE_FORMAT = "v2"
+        /** v3: regions carry `outline`, `room`, `parts`; key includes server versions. */
+        const val CACHE_FORMAT = "v3"
         const val MODE_OCR = "o"
     }
 }

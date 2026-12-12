@@ -1,6 +1,6 @@
 'use strict';
 
-const KEYS = [
+const BASE_KEYS = [
   'listen',
   'device',
   'threads',
@@ -22,6 +22,47 @@ const KEYS = [
   'openai_model',
   'openai_api_key',
   'allow_client_translator',
+];
+/**
+ * Layout knobs: [key, min, max, integer?]. Same ranges as the server's `LayoutTuning::validate`.
+ * `split_bubbles` is a plain toggle and has no range.
+ */
+const LAYOUT_RANGES = {
+  split_waist_ratio: [0.4, 0.9, false, 'Waist ratio'],
+  split_min_lobe: [0.1, 0.45, false, 'Minimum lobe size'],
+  bubble_color_tolerance: [8, 60, true, 'Bubble colour tolerance'],
+  bubble_seal_gap: [0, 3, true, 'Outline gap sealing'],
+  bubble_border_inset: [0, 16, true, 'Bubble border inset'],
+  bubble_leak_area_max: [4, 40, false, 'Leak area limit'],
+  bubble_outside_min: [0, 1, false, 'Minimum fill outside the text'],
+  room_max_aspect: [0.3, 1.5, false, 'Free-space width'],
+  room_clean: [0.8, 1, false, 'Free-space cleanliness'],
+  text_padding: [0, 0.2, false, 'Text padding'],
+  text_vertical_min_aspect: [0.3, 1.5, false, 'Vertical text minimum aspect'],
+  text_art_grow: [0, 0.5, false, 'Art text growth'],
+  text_bubble_grow_limit: [1, 2, false, 'Bubble text growth limit'],
+  text_art_max_factor: [1, 3, false, 'Art text size limit'],
+};
+/** Layout knobs that make already-read pages stale (the server re-reads them). */
+const OCR_LAYOUT_KEYS = [
+  'split_waist_ratio',
+  'split_min_lobe',
+  'bubble_color_tolerance',
+  'bubble_seal_gap',
+  'bubble_border_inset',
+  'bubble_leak_area_max',
+  'bubble_outside_min',
+  'room_max_aspect',
+  'room_clean',
+];
+const OCR_LAYOUT_NOTE =
+  'Applies to pages read after saving; open books keep their current layout until reopened.';
+/** Layout keys are only bound when the page has their markup, so an older page never breaks. */
+const KEYS = [
+  ...BASE_KEYS,
+  ...['split_bubbles', ...Object.keys(LAYOUT_RANGES)].filter(
+    (key) => document.getElementById(key) && document.getElementById(`field-${key}`),
+  ),
 ];
 const BACKEND_LABELS = {
   google_web: 'Google (web)',
@@ -71,6 +112,7 @@ function readInput(key) {
     case 'inpaint':
     case 'check_updates':
     case 'render_cache':
+    case 'split_bubbles':
     case 'allow_client_translator':
       return el.checked;
     case 'threads': {
@@ -82,12 +124,18 @@ function readInput(key) {
     case 'fetch_concurrency':
     case 'job_idle_minutes':
     case 'render_ahead':
+    case 'bubble_color_tolerance':
+    case 'bubble_seal_gap':
+    case 'bubble_border_inset':
       return el.value.trim() === '' ? null : Number(el.value);
     case 'openai_api_key':
       return clearApiKey ? null : el.value.trim();
     case 'allowed_lrr_servers':
       return el.value.split('\n').map((line) => line.trim()).filter(Boolean);
     default:
+      if (key in LAYOUT_RANGES) {
+        return el.value.trim() === '' ? null : parseFloat(el.value);
+      }
       return el.value.trim();
   }
 }
@@ -99,6 +147,7 @@ function writeInput(key, value) {
     case 'inpaint':
     case 'check_updates':
     case 'render_cache':
+    case 'split_bubbles':
     case 'allow_client_translator':
       el.checked = Boolean(value);
       break;
@@ -188,7 +237,8 @@ function clearInvalid() {
 
 /** Marks the field a server error message starts with (`key: ...` or `key must ...`). */
 function markInvalid(message) {
-  const key = KEYS.find((k) => message.startsWith(`${k}:`) || message.startsWith(`${k} `));
+  const bare = message.replace(/^`/, '');
+  const key = KEYS.find((k) => bare.startsWith(`${k}:`) || bare.startsWith(`${k} `) || bare.startsWith(`${k}\``));
   if (key) {
     $(`field-${key}`).classList.add('invalid');
   }
@@ -243,6 +293,9 @@ function updateDirty() {
 
 function renderNote(key, field) {
   const note = $(`note-${key}`);
+  if (!note) {
+    return;
+  }
   note.replaceChildren();
   if (field.flag) {
     const p = document.createElement('span');
@@ -565,6 +618,17 @@ function validateChanges(changes) {
   if ('render_ahead' in changes && (!Number.isInteger(changes.render_ahead) || changes.render_ahead < 0 || changes.render_ahead > 10)) {
     return ['render_ahead', 'Render pages ahead must be a whole number from 0 to 10.'];
   }
+  for (const [key, [min, max, integer, label]] of Object.entries(LAYOUT_RANGES)) {
+    if (!(key in changes)) {
+      continue;
+    }
+    const v = changes[key];
+    if (!Number.isFinite(v) || (integer && !Number.isInteger(v)) || v < min || v > max) {
+      const shape = integer ? 'a whole number' : 'a number';
+      const fmt = (n) => (integer ? String(n) : n.toFixed(2));
+      return [key, `${label} must be ${shape} from ${fmt(min)} to ${fmt(max)}.`];
+    }
+  }
   return null;
 }
 
@@ -589,7 +653,8 @@ async function save(event) {
   }
   try {
     renderView(await api('PUT', '/v1/settings', changes), true);
-    setMessage('Settings saved.', false);
+    const readsPages = OCR_LAYOUT_KEYS.some((key) => key in changes);
+    setMessage(readsPages ? `Settings saved. ${OCR_LAYOUT_NOTE}` : 'Settings saved.', false);
   } catch (e) {
     setMessage(e.message, true);
     markInvalid(e.message);

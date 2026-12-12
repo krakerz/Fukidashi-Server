@@ -6,7 +6,7 @@
 //! biggest size wins. Dialogue sizes are then capped to the page median so a page looks even.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anyhow::Result;
 use cosmic_text::{
@@ -17,23 +17,11 @@ use tracing::debug;
 
 use super::RenderStyle;
 use super::fonts::{self, FontInfo, FontStatus, FontStore};
+use crate::layout::{LayoutTuning, SharedLayout, TypesetTuning};
 
-/// Share of a bubble's box that text may use (the inscribed ellipse's rectangle).
-const INTERIOR: f32 = 0.78;
-/// Padding inside the target box, as a share of its smaller side.
-const PAD: f32 = 0.06;
-/// Growth of a box around text on art (no bubble), as a share of its smaller side.
-const ART_GROW: f32 = 0.10;
-/// Vertical source text gets a layout area at least this wide, as a share of its height
-/// (the KomaKit plugin's minimum aspect). The text never shrinks to fit; the area grows.
-const VERTICAL_MIN_ASPECT: f32 = 0.75;
-/// A bubble may grow its text to this multiple of the page's shared dialogue size.
-const GROW_LIMIT: f32 = 1.3;
 /// Art text counts as clearly larger than the dialogue when its box is this many times
 /// wider (in the square root of the area) than the median bubble.
 const ART_LARGER: f32 = 1.5;
-/// Largest multiple of the dialogue size art text may reach.
-const ART_MAX_FACTOR: f32 = 1.6;
 /// Hyphenation must make the text at least this much bigger to be used.
 const HYPHEN_GAIN: f32 = 1.20;
 /// Letters that must stay on each side of a hyphen.
@@ -58,6 +46,10 @@ pub struct TextItem {
     pub bbox: [i32; 4],
     /// Inscribed rectangle of the surrounding bubble; `None` for text on art.
     pub bubble: Option<[i32; 4]>,
+    /// Bounding box of the traced bubble interior.
+    pub outline: Option<[i32; 4]>,
+    /// Light-background widening room for text without a bubble.
+    pub room: Option<[i32; 4]>,
     /// The source text was vertical (columns).
     pub vertical: bool,
     /// Median colour of the original ink, when it could be sampled.
@@ -88,6 +80,11 @@ pub trait Typesetter: Send + Sync {
     /// Bumped whenever the output for the same input changes (part of the render cache key).
     fn version(&self) -> u32;
 
+    /// Key of the layout settings in use (empty at defaults); part of the render cache key.
+    fn tuning_key(&self) -> String {
+        String::new()
+    }
+
     /// Draw every item onto `out`, the cleaned page; returns where each item was drawn
     /// (items with nothing to draw are absent).
     ///
@@ -102,6 +99,7 @@ pub struct LayoutTypesetter {
     swash: Mutex<SwashCache>,
     store: Option<Arc<FontStore>>,
     loaded: Mutex<HashSet<&'static str>>,
+    tuning: SharedLayout,
 }
 
 impl std::fmt::Debug for LayoutTypesetter {
@@ -124,7 +122,15 @@ impl LayoutTypesetter {
             swash: Mutex::new(SwashCache::new()),
             store: None,
             loaded: Mutex::new(HashSet::new()),
+            tuning: Arc::new(RwLock::new(LayoutTuning::default())),
         }
+    }
+
+    /// Read layout knobs from the live settings.
+    #[must_use]
+    pub fn with_tuning(mut self, tuning: SharedLayout) -> Self {
+        self.tuning = tuning;
+        self
     }
 
     /// Also use downloaded script fonts (CJK, Thai) once the store has them.
@@ -160,7 +166,11 @@ impl LayoutTypesetter {
 
 impl Typesetter for LayoutTypesetter {
     fn version(&self) -> u32 {
-        5
+        7
+    }
+
+    fn tuning_key(&self) -> String {
+        self.tuning.read().expect("lock poisoned").typeset_key()
     }
 
     fn typeset(&self, input: &TypesetInput<'_>, out: &mut RgbImage) -> Result<Vec<Drawn>> {
@@ -195,12 +205,13 @@ impl Typesetter for LayoutTypesetter {
             .collect();
         let mut measurer = Measurer::new(&mut fs, font);
 
+        let tune = self.tuning.read().expect("lock poisoned").typeset;
         let mut planned = Vec::new();
         for (item, text) in input.items.iter().zip(texts) {
             if !has_text(&text) {
                 continue;
             }
-            let mut geo = target_box(item, pw, ph);
+            let mut geo = target_box(item, pw, ph, &tune);
             if geo.inner.width() < 1.0 || geo.inner.height() < 1.0 {
                 continue;
             }
@@ -224,7 +235,7 @@ impl Typesetter for LayoutTypesetter {
         }
 
         // One dialogue size per page: the median fitted bubble size is the baseline; a bubble
-        // may grow up to GROW_LIMIT times it, art text stays at it unless its box is larger.
+        // may grow up to `grow_limit` times it, art text stays at it unless its box is larger.
         let basis: Vec<(bool, f32, f32)> = planned
             .iter()
             .map(|p| {
@@ -235,7 +246,7 @@ impl Typesetter for LayoutTypesetter {
                 )
             })
             .collect();
-        for (p, cap) in planned.iter_mut().zip(size_caps(&basis)) {
+        for (p, cap) in planned.iter_mut().zip(size_caps(&basis, &tune)) {
             let Some(cap) = cap else { continue };
             if p.fit.px > cap {
                 p.fit = fit_text(
@@ -401,7 +412,7 @@ struct Planned<'a> {
 
 /// The size cap of every item, from `(is_art, fitted size, box area)` per item. The
 /// baseline is the median fitted size of the bubbles; `None` (no cap) when there are none.
-fn size_caps(items: &[(bool, f32, f32)]) -> Vec<Option<f32>> {
+fn size_caps(items: &[(bool, f32, f32)], tune: &TypesetTuning) -> Vec<Option<f32>> {
     let bubbles = || items.iter().filter(|i| !i.0);
     let mut sizes: Vec<f32> = bubbles().map(|i| i.1).collect();
     let mut areas: Vec<f32> = bubbles().map(|i| i.2).collect();
@@ -413,9 +424,9 @@ fn size_caps(items: &[(bool, f32, f32)]) -> Vec<Option<f32>> {
         .map(|&(art, _, a)| {
             Some(if art {
                 let larger = (a / area.max(1.0)).sqrt() / ART_LARGER;
-                baseline * larger.clamp(1.0, ART_MAX_FACTOR)
+                baseline * larger.clamp(1.0, tune.art_max_factor)
             } else {
-                baseline * GROW_LIMIT
+                baseline * tune.grow_limit
             })
         })
         .collect()
@@ -502,47 +513,56 @@ struct Geometry {
     clip: Rect,
 }
 
-fn target_box(item: &TextItem, pw: u32, ph: u32) -> Geometry {
+fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geometry {
     let bbox = Rect::from_i32(item.bbox);
-    let mut outer = match item.bubble {
-        Some(b) => {
-            let b = Rect::from_i32(b);
-            let (cx, cy) = b.centre();
-            Rect::with_size(cx, cy, b.width() * INTERIOR, b.height() * INTERIOR)
-        }
-        None => {
-            let g = bbox.width().min(bbox.height()) * ART_GROW;
+    let outline = item.outline.map(Rect::from_i32);
+    let room = item.room.map(Rect::from_i32);
+    let mut outer = match (item.bubble, room) {
+        (Some(b), _) => Rect::from_i32(b),
+        (None, Some(room)) => room,
+        (None, None) => {
+            let g = bbox.width().min(bbox.height()) * tune.art_grow;
             let (cx, cy) = bbox.centre();
             Rect::with_size(cx, cy, bbox.width() + 2.0 * g, bbox.height() + 2.0 * g)
         }
     };
-    // Horizontal output from vertical source: a tall narrow area is widened, centred and
-    // kept on the page, not capped by the bubble or the art widening limit.
-    let mut widened = false;
-    if item.vertical && outer.width() < VERTICAL_MIN_ASPECT * outer.height() {
+    // How far widening may reach: the bubble's outline, else the room, else nowhere.
+    let limit = match (item.bubble, outline, room) {
+        (Some(_), Some(o), _) => {
+            let inset = outer.height().min(outer.width()) * tune.padding;
+            Some(o.inset(inset))
+        }
+        (None, _, Some(room)) => Some(room),
+        _ => None,
+    };
+    // Horizontal output from vertical source: a tall narrow area is widened toward
+    // the plugin's minimum aspect, centred and kept inside the limit.
+    if item.vertical
+        && outer.width() < tune.vertical_min_aspect * outer.height()
+        && let Some(limit) = limit
+    {
         let (cx, cy) = outer.centre();
-        let w = (VERTICAL_MIN_ASPECT * outer.height()).min(pw as f32);
-        let cx = cx.clamp(w / 2.0, (pw as f32 - w / 2.0).max(w / 2.0));
+        let w = (tune.vertical_min_aspect * outer.height())
+            .min(limit.width())
+            .max(outer.width());
+        let lo = limit.l + w / 2.0;
+        let hi = limit.r - w / 2.0;
+        let cx = if hi >= lo { cx.clamp(lo, hi) } else { cx };
         outer = Rect::with_size(cx, cy, w, outer.height());
-        widened = true;
     }
     let outer = outer.clamped(pw, ph);
-    let pad = outer.width().min(outer.height()) * PAD;
-    let clip = match item.bubble {
-        Some(b) => {
-            let b = Rect::from_i32(b).clamped(pw, ph);
-            if widened {
-                Rect {
-                    l: b.l.min(outer.l),
-                    t: b.t.min(outer.t),
-                    r: b.r.max(outer.r),
-                    b: b.b.max(outer.b),
-                }
-            } else {
-                b
-            }
-        }
-        None => outer,
+    let pad = outer.width().min(outer.height()) * tune.padding;
+    let clip = match (item.bubble, outline, room) {
+        (Some(_), Some(o), _) => o,
+        (None, _, Some(room)) => room,
+        _ => outer,
+    };
+    let clip = clip.clamped(pw, ph);
+    let clip = Rect {
+        l: clip.l.min(outer.l),
+        t: clip.t.min(outer.t),
+        r: clip.r.max(outer.r),
+        b: clip.b.max(outer.b),
     };
     Geometry {
         inner: outer.inset(pad),
@@ -1081,6 +1101,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn larger_padding_shrinks_the_inner_box() {
+        let item = TextItem {
+            id: 1,
+            text: "Hello".into(),
+            bbox: [100, 100, 140, 200],
+            bubble: Some([60, 80, 200, 320]),
+            outline: None,
+            room: None,
+            vertical: false,
+            ink: None,
+        };
+        let loose = target_box(&item, 400, 400, &TypesetTuning::default());
+        let tight = target_box(
+            &item,
+            400,
+            400,
+            &TypesetTuning {
+                padding: 0.15,
+                ..TypesetTuning::default()
+            },
+        );
+        assert!(tight.inner.width() < loose.inner.width());
+        assert!(tight.inner.height() < loose.inner.height());
+    }
+    #[test]
     fn translator_pauses_and_marks_are_tidied() {
         let t = |s| normalize_text(s, true);
         assert_eq!(
@@ -1325,6 +1370,8 @@ mod tests {
             text: "SUPERCALIFRAGILISTICEXPIALIDOCIOUS".into(),
             bbox: [280, 300, 320, 340],
             bubble: Some([260, 280, 340, 360]),
+            outline: None,
+            room: None,
             vertical: false,
             ink: None,
         };
@@ -1421,33 +1468,61 @@ mod tests {
             text: "x".into(),
             bbox: [100, 100, 130, 300],
             bubble: Some([60, 80, 200, 320]),
+            outline: Some([40, 70, 220, 330]),
+            room: None,
             vertical: true,
             ink: None,
         };
-        let wide = target_box(&item, 400, 400);
+        let wide = target_box(&item, 400, 400, &TypesetTuning::default());
         let plain = {
             item.vertical = false;
-            target_box(&item, 400, 400)
+            target_box(&item, 400, 400, &TypesetTuning::default())
         };
-        assert!(wide.inner.width() >= plain.inner.width());
-        // bubble 140 wide x 240 tall: interior 109 x 187; widened to 0.75 * 187 = 140.4
-        let w = wide.clip.width();
-        assert!((w - 0.75 * 187.2).abs() < 0.5, "{w}");
+        // the bubble is not shrunk; the clip is the outline
+        assert!(
+            (plain.clip.width() - 180.0).abs() < 0.5,
+            "{}",
+            plain.clip.width()
+        );
         assert!(wide.inner.width() > plain.inner.width());
-        // art text is widened to the minimum aspect, not capped at the original width
+        // widened toward 0.75 * 240 = 180, capped by the outline inset by the padding
+        // (180 - 2 * 8.4): the clip is the outline itself
+        let pad = 140.0 * TypesetTuning::default().padding;
+        let area = 180.0 - 2.0 * pad;
+        let inner = area - 2.0 * area.min(240.0) * TypesetTuning::default().padding;
+        assert!(
+            (wide.inner.width() - inner).abs() < 0.5,
+            "{}",
+            wide.inner.width()
+        );
+        assert!(
+            (wide.clip.width() - 180.0).abs() < 0.5,
+            "{}",
+            wide.clip.width()
+        );
+        // without an outline nothing limits the widening, so the bubble is used as is
+        item.vertical = true;
+        item.outline = None;
+        let g = target_box(&item, 400, 400, &TypesetTuning::default());
+        assert!((g.clip.width() - 140.0).abs() < 0.5, "{}", g.clip.width());
+        // art text is not widened over the art: bbox plus `art_grow` only
         let art = TextItem {
             bubble: None,
+            outline: None,
+            room: None,
             vertical: true,
             bbox: [100, 100, 120, 300],
-            ..item
+            ..item.clone()
         };
-        let g = target_box(&art, 400, 400);
-        assert!(
-            (g.clip.width() - 0.75 * 204.0).abs() < 0.5,
-            "{}",
-            g.clip.width()
-        );
-        assert!(g.clip.width() > 20.0 * 1.5);
+        let g = target_box(&art, 400, 400, &TypesetTuning::default());
+        assert!((g.clip.width() - 24.0).abs() < 0.5, "{}", g.clip.width());
+        // text with room widens inside it, toward the minimum aspect
+        let roomy = TextItem {
+            room: Some([60, 100, 160, 300]),
+            ..art
+        };
+        let g = target_box(&roomy, 400, 400, &TypesetTuning::default());
+        assert!((g.clip.width() - 100.0).abs() < 0.5, "{}", g.clip.width());
     }
 
     #[test]
@@ -1457,10 +1532,12 @@ mod tests {
             text: "x".into(),
             bbox: [2, 100, 30, 300],
             bubble: Some([0, 80, 40, 320]),
+            outline: Some([0, 60, 200, 340]),
+            room: None,
             vertical: true,
             ink: None,
         };
-        let g = target_box(&item, 400, 400);
+        let g = target_box(&item, 400, 400, &TypesetTuning::default());
         assert!(g.clip.l >= 0.0 && g.clip.r <= 400.0);
         assert!(g.clip.width() > 100.0, "{}", g.clip.width());
         // the bubble itself stays inside the clip
@@ -1475,10 +1552,12 @@ mod tests {
             text: "YOU'RE VERY POPULAR, AMY.".into(),
             bbox: [165, 650, 195, 840],
             bubble: Some([150, 640, 220, 860]),
+            outline: Some([100, 620, 300, 880]),
+            room: None,
             vertical: true,
             ink: Some([10, 10, 10]),
         };
-        let geo = target_box(&item, 400, 1400);
+        let geo = target_box(&item, 400, 1400, &TypesetTuning::default());
         let st = style();
         let input = TypesetInput {
             original: &page.clone(),
@@ -1526,6 +1605,8 @@ mod tests {
             text: "Where do you think you are going with that?".into(),
             bbox: [220, 260, 380, 440],
             bubble: Some([150, 200, 450, 500]),
+            outline: None,
+            room: None,
             vertical: true,
             ink: Some([20, 20, 20]),
         };
@@ -1573,6 +1654,8 @@ mod tests {
             text: "edge".into(),
             bbox: [590, 790, 700, 900],
             bubble: None,
+            outline: None,
+            room: None,
             ..item.clone()
         };
         let ts = LayoutTypesetter::new();
@@ -1616,11 +1699,11 @@ mod tests {
             (true, 70.0, 12_000.0),
             (true, 70.0, 90_000.0),
         ];
-        let caps = size_caps(&items);
+        let caps = size_caps(&items, &TypesetTuning::default());
         let baseline = 31.0; // median of 28, 30, 32, 60 is 31
         for c in &caps[..4] {
             assert!(
-                (c.unwrap() - baseline * GROW_LIMIT).abs() < 0.01,
+                (c.unwrap() - baseline * TypesetTuning::default().grow_limit).abs() < 0.01,
                 "{caps:?}"
             );
         }
@@ -1630,11 +1713,14 @@ mod tests {
         assert!((caps[4].unwrap() - baseline).abs() < 0.01, "{caps:?}");
         assert!(
             caps[5].unwrap() > baseline * 1.3
-                && caps[5].unwrap() <= baseline * ART_MAX_FACTOR + 0.01
+                && caps[5].unwrap() <= baseline * TypesetTuning::default().art_max_factor + 0.01
         );
         // no bubbles on the page: nothing is capped
-        assert_eq!(size_caps(&[(true, 50.0, 1.0)]), vec![None]);
-        assert!(size_caps(&[]).is_empty());
+        assert_eq!(
+            size_caps(&[(true, 50.0, 1.0)], &TypesetTuning::default()),
+            vec![None]
+        );
+        assert!(size_caps(&[], &TypesetTuning::default()).is_empty());
     }
 
     #[test]
@@ -1645,6 +1731,8 @@ mod tests {
             text: text.into(),
             bbox,
             bubble,
+            outline: None,
+            room: None,
             vertical: false,
             ink: None,
         };
@@ -1653,14 +1741,14 @@ mod tests {
             mk(
                 2,
                 "THIS IS A MUCH LONGER LINE OF DIALOGUE THAT NEEDS A SMALLER SIZE",
-                [400, 50, 700, 300],
-                Some([400, 50, 750, 330]),
+                [400, 50, 600, 200],
+                Some([400, 50, 650, 230]),
             ),
             mk(
                 3,
                 "THIS IS A MUCH LONGER LINE OF DIALOGUE THAT NEEDS A SMALLER SIZE",
-                [400, 400, 700, 650],
-                Some([400, 400, 750, 680]),
+                [400, 400, 600, 550],
+                Some([400, 400, 650, 580]),
             ),
             mk(4, "OK", [100, 800, 400, 1100], None),
         ];
@@ -1674,15 +1762,21 @@ mod tests {
             let nat: Vec<f32> = items
                 .iter()
                 .map(|it| {
-                    let g = target_box(it, pw, ph);
+                    let g = target_box(it, pw, ph, &TypesetTuning::default());
                     let b = size_bounds(ph, &st, it.bubble.is_none());
                     fit_text(&mut m, &it.text, &g.inner, 1.1, b, true).px
                 })
                 .collect();
             nat
         };
-        assert!(sizes[0] > sizes[1] * GROW_LIMIT, "{sizes:?}");
-        assert!(sizes[3] > sizes[1] * GROW_LIMIT, "{sizes:?}");
+        assert!(
+            sizes[0] > sizes[1] * TypesetTuning::default().grow_limit,
+            "{sizes:?}"
+        );
+        assert!(
+            sizes[3] > sizes[1] * TypesetTuning::default().grow_limit,
+            "{sizes:?}"
+        );
         let input = TypesetInput {
             original: &page,
             items: &items,
@@ -1750,6 +1844,8 @@ mod tests {
                 text: "Where do you think you are going with that extraordinary thing?".into(),
                 bbox: [120, 100, 280, 220],
                 bubble: Some([95, 82, 305, 238]),
+                outline: None,
+                room: None,
                 vertical: true,
                 ink: Some([10, 10, 10]),
             },
@@ -1758,6 +1854,8 @@ mod tests {
                 text: "Привет! Việt Nam đẹp quá, ¿verdad?".into(),
                 bbox: [430, 270, 570, 390],
                 bubble: Some([390, 250, 610, 410]),
+                outline: None,
+                room: None,
                 vertical: false,
                 ink: None,
             },
@@ -1766,6 +1864,8 @@ mod tests {
                 text: "BOOM".into(),
                 bbox: [30, 380, 160, 460],
                 bubble: None,
+                outline: None,
+                room: None,
                 vertical: false,
                 ink: Some([250, 250, 250]),
             },

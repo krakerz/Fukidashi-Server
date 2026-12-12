@@ -62,6 +62,16 @@ class ResultCache(
         }
     }
 
+    fun clear() {
+        synchronized(memory) { memory.clear() }
+        synchronized(trimLock) {
+            if (!dir.isDirectory) return
+            dir.listFiles()?.forEach { file ->
+                if (file.isFile) file.delete()
+            }
+        }
+    }
+
     private fun trim() = synchronized(trimLock) {
         val files = dir.listFiles { f -> f.isFile && f.name.endsWith(".json") }.orEmpty().sortedBy { it.lastModified() }
         var total = files.sumOf { it.length() }

@@ -11,6 +11,7 @@ use serde::Deserialize;
 
 use crate::engine::inpaint::{DEFAULT_EXTRA_DILATE, MAX_EXTRA_DILATE};
 use crate::jobs::{DEFAULT_RENDER_AHEAD, MAX_RENDER_AHEAD};
+use crate::layout::LayoutTuning;
 use crate::lrr;
 use crate::translate::lang;
 use crate::translate::{BackendKind, Secret};
@@ -106,6 +107,8 @@ pub struct Config {
     pub allow_client_translator: bool,
     /// Pages rendered ahead of the reader, 0 = off.
     pub render_ahead: usize,
+    /// Bubble tracing, joined-bubble split and text-fitting knobs.
+    pub layout: LayoutTuning,
 }
 
 impl Default for Config {
@@ -139,6 +142,7 @@ impl Default for Config {
             openai_api_key: None,
             allow_client_translator: true,
             render_ahead: DEFAULT_RENDER_AHEAD,
+            layout: LayoutTuning::default(),
         }
     }
 }
@@ -168,6 +172,21 @@ pub struct FileConfig {
     pub(crate) openai_api_key: Option<Secret>,
     pub(crate) allow_client_translator: Option<bool>,
     pub(crate) render_ahead: Option<usize>,
+    pub(crate) split_bubbles: Option<bool>,
+    pub(crate) split_waist_ratio: Option<f32>,
+    pub(crate) split_min_lobe: Option<f32>,
+    pub(crate) bubble_color_tolerance: Option<u8>,
+    pub(crate) bubble_seal_gap: Option<u32>,
+    pub(crate) bubble_border_inset: Option<u32>,
+    pub(crate) bubble_leak_area_max: Option<f32>,
+    pub(crate) bubble_outside_min: Option<f32>,
+    pub(crate) room_max_aspect: Option<f32>,
+    pub(crate) room_clean: Option<f32>,
+    pub(crate) text_padding: Option<f32>,
+    pub(crate) text_vertical_min_aspect: Option<f32>,
+    pub(crate) text_art_grow: Option<f32>,
+    pub(crate) text_bubble_grow_limit: Option<f32>,
+    pub(crate) text_art_max_factor: Option<f32>,
 }
 
 impl FileConfig {
@@ -250,6 +269,7 @@ impl Config {
     /// # Errors
     /// An `allowed_lrr_servers` entry is not an http(s) URL.
     pub(crate) fn apply_file(&mut self, f: FileConfig) -> Result<()> {
+        self.apply_layout(&f)?;
         self.listen = f.listen.unwrap_or(self.listen);
         self.device = f.device.unwrap_or(self.device);
         self.models_dir = f.models_dir.unwrap_or_else(|| self.models_dir.clone());
@@ -286,6 +306,29 @@ impl Config {
             self.allowed_lrr_servers = normalize_lrr_list(&list)?;
         }
         Ok(())
+    }
+
+    /// Layers the layout keys of `f` over `self.layout` and range-checks the result.
+    fn apply_layout(&mut self, f: &FileConfig) -> Result<()> {
+        let l = &mut self.layout;
+        l.split = f.split_bubbles.unwrap_or(l.split);
+        let t = &mut l.trace;
+        t.waist_ratio = f.split_waist_ratio.unwrap_or(t.waist_ratio);
+        t.min_lobe = f.split_min_lobe.unwrap_or(t.min_lobe);
+        t.color_tol = f.bubble_color_tolerance.unwrap_or(t.color_tol);
+        t.seal_radius = f.bubble_seal_gap.unwrap_or(t.seal_radius);
+        t.border_inset = f.bubble_border_inset.unwrap_or(t.border_inset);
+        t.leak_area_max = f.bubble_leak_area_max.unwrap_or(t.leak_area_max);
+        t.outside_min = f.bubble_outside_min.unwrap_or(t.outside_min);
+        t.room_max_aspect = f.room_max_aspect.unwrap_or(t.room_max_aspect);
+        t.room_clean = f.room_clean.unwrap_or(t.room_clean);
+        let s = &mut l.typeset;
+        s.padding = f.text_padding.unwrap_or(s.padding);
+        s.vertical_min_aspect = f.text_vertical_min_aspect.unwrap_or(s.vertical_min_aspect);
+        s.art_grow = f.text_art_grow.unwrap_or(s.art_grow);
+        s.grow_limit = f.text_bubble_grow_limit.unwrap_or(s.grow_limit);
+        s.art_max_factor = f.text_art_max_factor.unwrap_or(s.art_max_factor);
+        l.validate()
     }
 
     fn apply_overrides(&mut self, o: Overrides) {
@@ -344,6 +387,28 @@ mod tests {
         )
         .unwrap();
         assert_eq!(overridden.inpaint_dilate, 8);
+    }
+
+    #[test]
+    fn layout_keys_load_and_validate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let c = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert_eq!(c.layout, LayoutTuning::default());
+        std::fs::write(
+            &path,
+            "split_waist_ratio = 0.5\ntext_padding = 0.1\nsplit_bubbles = false\n",
+        )
+        .unwrap();
+        let c = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert!((c.layout.trace.waist_ratio - 0.5).abs() < f32::EPSILON);
+        assert!((c.layout.typeset.padding - 0.1).abs() < f32::EPSILON);
+        assert!(!c.layout.split);
+        std::fs::write(&path, "split_waist_ratio = 2.0\n").unwrap();
+        let err = Config::load(Some(&path), Overrides::default()).unwrap_err();
+        assert!(format!("{err:#}").contains("split_waist_ratio"), "{err:#}");
+        std::fs::write(&path, "split_foo = 1\n").unwrap();
+        assert!(Config::load(Some(&path), Overrides::default()).is_err());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "fukidashi-server"
-version = "0.7.2"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Manga OCR server (comic text detection + manga-ocr)"

@@ -19,7 +19,10 @@ use crate::engine::inpaint::{CleanSpec, Inpainter, leftover_specs};
 use crate::engine::{PageResult, Region};
 use crate::lrr::LrrSource;
 use crate::render::fonts::{self, FontStatus, FontStore};
-use crate::render::{ImageFormat, RenderProfile, Typesetter, apply_patches, compose, has_text};
+use crate::render::{
+    ImageFormat, Part, RenderProfile, Typesetter, apply_patches, compose, has_text, region_parts,
+};
+use crate::translate::parts;
 use crate::translate::prompt::{MAX_CONTEXT_CHARS, clamp_context};
 use crate::translate::{Segment, TranslateError, TranslateRequest, lang};
 
@@ -120,12 +123,40 @@ fn segments(profile: &RenderProfile, page: &PageResult) -> Vec<Segment> {
         .filter(|r| !profile.skip_outside_bubbles || r.bubble.is_some())
         .filter_map(|r| {
             let text = r.text.trim();
-            (!text.is_empty()).then(|| Segment {
-                id: r.id,
-                text: text.to_owned(),
-            })
+            if text.is_empty() {
+                return None;
+            }
+            // A joined bubble goes out as its lobe texts with a marker between them.
+            let text = if profile.split_parts && r.lobes.len() >= 2 {
+                parts::join_parts(r.lobes.iter().map(|l| l.text.trim()))
+            } else {
+                text.to_owned()
+            };
+            Some(Segment { id: r.id, text })
         })
         .collect()
+}
+
+/// The texts a client gets: markers stripped, plus the per-lobe pieces of joined bubbles.
+/// The cached map keeps the markers.
+pub(super) fn client_texts(
+    profile: &RenderProfile,
+    page: &PageResult,
+    texts: BTreeMap<usize, String>,
+) -> (BTreeMap<usize, String>, BTreeMap<usize, Vec<Part>>) {
+    let mut pieces = BTreeMap::new();
+    for region in &page.regions {
+        if let Some(text) = texts.get(&region.id)
+            && let Some(p) = region_parts(region, text, profile.split_parts)
+        {
+            pieces.insert(region.id, p);
+        }
+    }
+    let texts = texts
+        .into_iter()
+        .map(|(id, t)| (id, parts::strip_marker(&t)))
+        .collect();
+    (texts, pieces)
 }
 
 impl Inner {
@@ -351,7 +382,13 @@ impl Inner {
 
         let tkey = profile.translation_key(self.engine.ocr_version(), &tgt);
         let dilate = self.cfg.inpaint_dilate.load(Ordering::Relaxed);
-        let rkey = profile.render_key(&tkey, dilate, format, self.typesetter.version());
+        let rkey = profile.render_key(
+            &tkey,
+            dilate,
+            format,
+            self.typesetter.version(),
+            &self.typesetter.tuning_key(),
+        );
         let cache_on = self.cfg.render_cache.load(Ordering::Relaxed);
         let ext = format.extension();
         let gate = self.gate((job_id.to_owned(), index), rkey.clone());
@@ -396,6 +433,7 @@ impl Inner {
             .map;
         let typesetter = Arc::clone(&self.typesetter);
         let style = profile.style.clone();
+        let split = profile.split_parts;
         let work_page = Arc::clone(&page);
         let work_lang = tgt.clone();
         let bytes = self
@@ -409,6 +447,7 @@ impl Inner {
                     &style,
                     &work_lang,
                     dilate,
+                    split,
                     format,
                 ))
             })
@@ -610,10 +649,11 @@ fn render_image(
     style: &crate::render::RenderStyle,
     lang: &str,
     dilate: usize,
+    split: bool,
     format: ImageFormat,
 ) -> Result<Vec<u8>, RenderError> {
     let composed = compose_page(
-        inpainter, typesetter, original, page, texts, style, lang, dilate,
+        inpainter, typesetter, original, page, texts, style, lang, dilate, split,
     )?;
     composed.page.encode(format).map_err(|e| {
         warn!(error = %format!("{e:#}"), "encoding failed");
@@ -632,6 +672,7 @@ pub(super) fn compose_page(
     style: &crate::render::RenderStyle,
     lang: &str,
     dilate: usize,
+    split: bool,
 ) -> Result<Composed, RenderError> {
     // A region with nothing to typeset (no translation, or only symbols such as a heart)
     // keeps its original pixels: cleaning it would leave an empty blob.
@@ -672,7 +713,9 @@ pub(super) fn compose_page(
     }
     // A typesetter panic fails this page only (the locks it holds recover from poisoning).
     let composed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        compose(original, cleaned, page, texts, style, lang, typesetter)
+        compose(
+            original, cleaned, page, texts, style, lang, split, typesetter,
+        )
     }));
     let rendered = match composed {
         Ok(result) => result.map_err(|e| {
@@ -744,8 +787,10 @@ impl Jobs {
             .translate_page(job_id, index, &snap.key, &profile, &page, &tgt)
             .await
             .map_err(RenderError::Translate)?;
+        let (texts_out, parts_out) = client_texts(&profile, &page, texts.map);
         Ok(TranslatedWait::Ready(Translated {
-            texts: texts.map,
+            texts: texts_out,
+            parts: parts_out,
             partial: texts.partial,
             lang: tgt,
             engine: profile.translator.kind().as_str(),
@@ -758,6 +803,7 @@ impl Jobs {
         job_id: &str,
         index: usize,
         lang: Option<&str>,
+        page: &PageResult,
     ) -> Option<Translated> {
         let snap = self.inner.snapshot(job_id, index).ok()?;
         let profile = snap.profile?;
@@ -770,8 +816,10 @@ impl Jobs {
                 .ok()
                 .flatten()
                 .filter(|t| !t.is_empty())?;
+        let (texts, parts) = client_texts(&profile, page, texts);
         Some(Translated {
             texts,
+            parts,
             partial: false,
             lang: tgt,
             engine: profile.translator.kind().as_str(),
@@ -863,6 +911,9 @@ mod tests {
                 png: String::new(),
             }),
             bubble: Some([bbox[0] - 10, bbox[1] - 10, bbox[2] + 10, bbox[3] + 10]),
+            outline: None,
+            room: None,
+            lobes: Vec::new(),
         }
     }
 
@@ -879,6 +930,7 @@ mod tests {
             w: 300,
             h: 200,
             ocr_version: 1,
+            tuning: None,
             ms: 0,
             regions: vec![
                 region(1, [40, 40, 120, 90]),
@@ -899,6 +951,7 @@ mod tests {
             &RenderStyle::default(),
             "en",
             4,
+            true,
             ImageFormat::Png,
         )
         .unwrap();

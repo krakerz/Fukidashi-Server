@@ -161,6 +161,10 @@ impl Jobs {
         self.inner.engine.ocr_version()
     }
 
+    pub fn typesetter_version(&self) -> u32 {
+        self.inner.typesetter.version()
+    }
+
     pub fn device(&self) -> &str {
         self.inner.engine.device()
     }
@@ -231,6 +235,7 @@ impl Jobs {
             return Ok(info);
         }
         let cache = Arc::clone(&self.inner.cache);
+        let want = self.inner.engine.tuning_key();
         let cache_key = key.clone();
         let cache_urls = urls.clone();
         let (results, seq, finished) = tokio::task::spawn_blocking(move || {
@@ -245,7 +250,11 @@ impl Jobs {
             let mut results: Vec<Option<Arc<PageResult>>> = Vec::with_capacity(cache_urls.len());
             let (mut seq, mut finished) = (0, Vec::new());
             for index in 0..cache_urls.len() {
-                let cached = cache.get_page(&cache_key, index).map(Arc::new);
+                // A result read with other tracing settings does not count.
+                let cached = cache
+                    .get_page(&cache_key, index)
+                    .filter(|r| r.tuning == want)
+                    .map(Arc::new);
                 if cached.is_some() {
                     seq += 1;
                     finished.push((seq, index));
@@ -519,10 +528,12 @@ impl Inner {
         let sha = hex::encode(Sha256::digest(bytes.as_slice()));
         let cache = Arc::clone(&self.cache);
         let sha_for_get = sha.clone();
+        let want = self.engine.tuning_key();
         if let Some(hit) = tokio::task::spawn_blocking(move || cache.get_image(&sha_for_get))
             .await
             .ok()
             .flatten()
+            .filter(|r| r.tuning == want)
         {
             return Ok(hit);
         }

@@ -124,6 +124,7 @@ fn chat_system_prompt(
          Be natural and concise, like a published translation. \
          Keep names and honorifics (-san, -kun). \
          Short sound effects get a short {tgt_name} equivalent. \
+         Keep every ¶ mark where it belongs in the translation; it separates the parts of one speech bubble. \
          Output compact single-line JSON only, no code fence, no explanation: \
          {{\"t\":[{{\"id\":<number>,\"text\":\"<translation>\"}}]}}"
     );

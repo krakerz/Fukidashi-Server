@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use super::render::{FocusGuard, compose_page, target_lang};
+use super::render::{FocusGuard, client_texts, compose_page, target_lang};
 use super::types::{
     CleanError, ImageOutput, ImageParts, ImageRenderWait, ImageRequest, ImageWait, RenderError,
     Rendered,
@@ -328,8 +328,9 @@ impl Inner {
             }
             let format = want.image.unwrap_or_default();
             let tsv = self.typesetter.version();
-            let rkey = profile.render_key(&entry.id, dilate, format, tsv);
-            let ckey = profile.render_key(&entry.id, dilate, ImageFormat::default(), tsv);
+            let tuning = self.typesetter.tuning_key();
+            let rkey = profile.render_key(&entry.id, dilate, format, tsv, &tuning);
+            let ckey = profile.render_key(&entry.id, dilate, ImageFormat::default(), tsv, &tuning);
             let cache_on = self.cfg.render_cache.load(Ordering::Relaxed);
             if let Some(m) = memo.render.as_ref().filter(|m| m.rkey == rkey) {
                 image = Some(m.image.clone());
@@ -471,6 +472,7 @@ impl Inner {
         let bytes = self.upload_bytes(&entry.sha, held).await?;
         let typesetter = Arc::clone(&self.typesetter);
         let (style, lang) = (profile.style.clone(), entry.tgt.clone());
+        let split = profile.split_parts;
         let (work_page, work_texts) = (Arc::clone(page), texts.clone());
         let start = Instant::now();
         let out = Self::with_image_bytes(bytes, move |original| {
@@ -484,6 +486,7 @@ impl Inner {
                     &style,
                     &lang,
                     dilate,
+                    split,
                 )
                 .and_then(|composed| {
                     let crops = region_crops(&composed.page.0, &composed.cleaned, &composed.page.1)
@@ -530,10 +533,12 @@ impl Inner {
 }
 
 fn output(entry: &ImageEntry, done: Done) -> ImageOutput {
+    let (texts, parts) = client_texts(&entry.profile(), &done.page, done.texts);
     ImageOutput {
         image_id: entry.id.clone(),
         page: done.page,
-        texts: done.texts,
+        texts,
+        parts,
         partial: done.partial,
         lang: entry.tgt.clone(),
         engine: entry.profile().translator.kind().as_str(),

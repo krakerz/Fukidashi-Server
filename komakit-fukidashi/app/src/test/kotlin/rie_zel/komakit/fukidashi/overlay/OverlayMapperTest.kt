@@ -11,6 +11,7 @@ import rie_zel.komakit.fukidashi.api.FukidashiException
 import rie_zel.komakit.fukidashi.api.ImageCrop
 import rie_zel.komakit.fukidashi.api.ImageTranslateResult
 import rie_zel.komakit.fukidashi.api.PageResult
+import rie_zel.komakit.fukidashi.api.Part
 import rie_zel.komakit.fukidashi.api.Region
 import rie_zel.komakit.fukidashi.api.RegionMask
 import java.util.Base64
@@ -47,14 +48,14 @@ class OverlayMapperTest {
     }
 
     @Test
-    fun `a translation uses the inset bubble and moves the mask to a patch at the text box`() {
+    fun `a translation uses the bubble without inset and moves the mask to a patch at the text box`() {
         val bubbled = region(1, box = listOf(200, 250, 300, 450), mask = true).copy(bubble = listOf(50, 100, 500, 600))
         val box = map(result(bubbled)).boxes.single()
-        // Bubble 450x500 inset 15% per side -> [117, 175, 433, 525].
-        box.rect.left shouldBe (0.117f plusOrMinus 1e-6f)
-        box.rect.top shouldBe (0.0875f plusOrMinus 1e-6f)
-        box.rect.right shouldBe (0.433f plusOrMinus 1e-6f)
-        box.rect.bottom shouldBe (0.2625f plusOrMinus 1e-6f)
+        // Bubble [50, 100, 500, 600] used directly without 15% inset.
+        box.rect.left shouldBe (0.05f plusOrMinus 1e-6f)
+        box.rect.top shouldBe (0.05f plusOrMinus 1e-6f)
+        box.rect.right shouldBe (0.5f plusOrMinus 1e-6f)
+        box.rect.bottom shouldBe (0.3f plusOrMinus 1e-6f)
         box.mask shouldBe null
         box.patch shouldNotBe null
         box.patchRect!!.left shouldBe (0.2f plusOrMinus 1e-6f)
@@ -62,17 +63,75 @@ class OverlayMapperTest {
     }
 
     @Test
-    fun `bubble inset never shrinks below the text box`() {
-        val tight = region(1, box = listOf(100, 200, 300, 400)).copy(bubble = listOf(95, 195, 305, 405))
+    fun `bubble united with text box never shrinks below the text box`() {
+        val tight = region(1, box = listOf(100, 200, 300, 400)).copy(bubble = listOf(110, 210, 290, 390))
         OverlayMapper.translationArea(tight, 1000, 2000) shouldBe listOf(100, 200, 300, 400)
     }
 
     @Test
-    fun `a narrow translation box without a bubble is widened around its centre inside the page`() {
-        // 40 x 400 column: widened to 300 wide, centred on x = 120, then kept inside the 1000 px page.
-        OverlayMapper.translationArea(region(1, box = listOf(100, 200, 140, 600)), 1000, 2000) shouldBe listOf(0, 200, 300, 600)
-        OverlayMapper.translationArea(region(1, box = listOf(400, 200, 440, 600)), 1000, 2000) shouldBe listOf(270, 200, 570, 600)
+    fun `a narrow translation box without a bubble is widened around its centre up to 1_6x`() {
+        // 40 x 400 column: 0.75 * 400 = 300, capped at 40 * 1.6 = 64, centred on x = 120 and x = 420.
+        OverlayMapper.translationArea(region(1, box = listOf(100, 200, 140, 600)), 1000, 2000) shouldBe listOf(88, 200, 152, 600)
+        OverlayMapper.translationArea(region(1, box = listOf(400, 200, 440, 600)), 1000, 2000) shouldBe listOf(388, 200, 452, 600)
         OverlayMapper.translationArea(region(1), 1000, 2000) shouldBe null
+    }
+
+    @Test
+    fun `vertical bubble widens inside inset outline and caps at it`() {
+        // Bubble 60 x 400 (target width 300), outline 200 wide -> 6% inset per side = 12 -> [212, 388] (width 176).
+        val r = region(1, box = listOf(270, 200, 330, 600)).copy(
+            vertical = true,
+            bubble = listOf(270, 200, 330, 600),
+            outline = listOf(200, 180, 400, 620),
+        )
+        OverlayMapper.translationArea(r, 1000, 2000) shouldBe listOf(212, 200, 388, 600)
+
+        // Without outline, does not widen beyond bubble.
+        OverlayMapper.translationArea(r.copy(outline = null), 1000, 2000) shouldBe listOf(270, 200, 330, 600)
+    }
+
+    @Test
+    fun `room is returned when there is no bubble`() {
+        val r = region(1, box = listOf(200, 200, 250, 500)).copy(room = listOf(150, 200, 350, 500))
+        OverlayMapper.translationArea(r, 1000, 2000) shouldBe listOf(150, 200, 350, 500)
+    }
+
+    @Test
+    fun `region with two parts emits two overlay boxes and attaches patch only to the first`() {
+        val patch = ImageCrop(1, listOf(100, 200, 300, 600), png)
+        val joined = region(1, box = listOf(100, 200, 300, 600), text = "原文", translated = "First Second").copy(
+            vertical = true,
+            parts = listOf(
+                Part(box = listOf(100, 200, 160, 600), outline = listOf(50, 180, 250, 620), text = "First"),
+                Part(box = listOf(220, 200, 300, 600), text = "Second"),
+            ),
+        )
+        val out = map(result(joined, patches = listOf(patch)))
+        out.boxes.size shouldBe 2
+        out.boxes[0].id shouldBe "7:3:fk:1:0"
+        out.boxes[0].translatedText shouldBe "First"
+        out.boxes[0].patch?.length shouldBe 3
+        out.boxes[0].patchRect shouldNotBe null
+        out.boxes[1].id shouldBe "7:3:fk:1:1"
+        out.boxes[1].translatedText shouldBe "Second"
+        out.boxes[1].patch shouldBe null
+        out.boxes[1].patchRect shouldBe null
+    }
+
+    @Test
+    fun `server look still emits one rendered box even when parts are present`() {
+        val crop = ImageCrop(1, listOf(90, 190, 310, 410), png)
+        val joined = region(1, box = listOf(100, 200, 300, 400)).copy(
+            parts = listOf(
+                Part(box = listOf(100, 200, 180, 400), text = "A"),
+                Part(box = listOf(200, 200, 300, 400), text = "B"),
+            ),
+        )
+        val out = map(result(joined, rendered = listOf(crop)), FukidashiConfig(look = Look.SERVER))
+        val box = out.boxes.single()
+        box.id shouldBe "7:3:fk:1"
+        box.style.drawText shouldBe false
+        box.patch?.length shouldBe 3
     }
 
     @Test

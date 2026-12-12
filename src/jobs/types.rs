@@ -10,7 +10,7 @@ use crate::engine::PageResult;
 use crate::engine::inpaint::{DEFAULT_EXTRA_DILATE, Patch};
 use crate::lrr::LrrError;
 use crate::render::fonts::FontStore;
-use crate::render::{LayoutTypesetter, RenderProfile, TranslatorSource, Typesetter};
+use crate::render::{LayoutTypesetter, Part, RenderProfile, TranslatorSource, Typesetter};
 use crate::translate::{BackendKind, TranslateError};
 
 /// Default for [`JobsConfig::render_ahead`].
@@ -212,8 +212,10 @@ pub enum TranslatedWait {
 /// Translated texts of one page.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Translated {
-    /// Region id to translated text.
+    /// Region id to translated text (no part markers).
     pub texts: BTreeMap<usize, String>,
+    /// Region id to the pieces of a joined bubble, one per lobe.
+    pub parts: BTreeMap<usize, Vec<Part>>,
     /// Some regions that have text are missing.
     pub partial: bool,
     pub lang: String,
@@ -270,8 +272,10 @@ pub struct ImageRequest {
 pub struct ImageOutput {
     pub image_id: String,
     pub page: Arc<PageResult>,
-    /// Region id to translated text.
+    /// Region id to translated text (no part markers).
     pub texts: BTreeMap<usize, String>,
+    /// Region id to the pieces of a joined bubble, one per lobe.
+    pub parts: BTreeMap<usize, Vec<Part>>,
     /// Some regions that have text are missing.
     pub partial: bool,
     pub lang: String,
