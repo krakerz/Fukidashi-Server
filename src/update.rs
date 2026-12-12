@@ -333,6 +333,10 @@ impl Updater {
     /// Spawns a background update check (used by the system tray).
     pub fn trigger_check(self: &Arc<Self>) {
         let Some(rt) = &self.rt else { return };
+        // Set before spawning so the caller's reply (and the page) already sees the check.
+        if self.is_bundle() {
+            self.set_state(UpdateState::Checking);
+        }
         let me = Arc::clone(self);
         rt.spawn(async move {
             let _ = me.check(false).await;
@@ -342,6 +346,18 @@ impl Updater {
     /// Spawns a background update install (used by the system tray and HTTP handler).
     pub fn trigger_install(self: &Arc<Self>) {
         let Some(rt) = &self.rt else { return };
+        // Set before spawning so the caller's reply (and the page) already shows the download.
+        let version = match &*self.state.read().expect("lock poisoned") {
+            UpdateState::Available { version } => Some(version.clone()),
+            _ => None,
+        };
+        if let Some(version) = version {
+            self.set_state(UpdateState::Downloading {
+                version,
+                received: 0,
+                total: 0,
+            });
+        }
         let me = Arc::clone(self);
         rt.spawn(async move {
             if let Err(e) = me.install().await {

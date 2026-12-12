@@ -46,11 +46,13 @@ object OverlayMapper {
             // Vertical only for the original CJK text (OCR-only); the host would stack a translation letter by letter.
             val vertical = region.vertical && translated == null
             var style = BoxTextStyle(vertical = vertical)
+            var boxRect = textArea ?: rect
 
             val typeset = if (cfg.look == Look.SERVER) rendered[region.id]?.decodedPng() else null
             if (typeset != null) {
                 patch = blob(typeset.second)
                 patchRect = rectOf(typeset.first, result.w, result.h)
+                boxRect = patchRect
                 style = BoxTextStyle(vertical = vertical, drawText = false)
             } else {
                 val clean = if (cfg.cleanPatches) patches[region.id]?.decodedPng() else null
@@ -72,7 +74,7 @@ object OverlayMapper {
 
             OverlayBox(
                 id = "$pageKey:fk:${region.id}",
-                rect = textArea ?: rect,
+                rect = boxRect,
                 originalText = region.text,
                 translatedText = translated,
                 mask = mask,

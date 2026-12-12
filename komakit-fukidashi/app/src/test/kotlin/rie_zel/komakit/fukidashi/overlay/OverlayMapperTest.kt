@@ -114,6 +114,7 @@ class OverlayMapperTest {
         box.mask shouldBe null
         box.patch?.length shouldBe 3
         box.patchRect?.left shouldBe (0.09f plusOrMinus 1e-6f)
+        box.rect shouldBe box.patchRect
         box.translatedText shouldBe "Text"
         out.payload?.toList() shouldBe listOf<Byte>(1, 2, 3)
     }

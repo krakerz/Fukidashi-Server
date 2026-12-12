@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.7.2] — 2026-12-12
+
+### Fixed
+- KomaKit plugin: the "Server typeset" look shows the server's whole typeset text again; the plugin sent the `clean`/`rendered` options in the wrong place and cut the text at the original text box.
+- Settings page: "Check now" and "Update to …" react on the first click (the page no longer gets the old state back and needs a second click).
+- Settings page: after "Restart now" the page reloads by itself once the server is back.
+
 ## [0.7.1] — 2026-12-11
 
 ### Fixed
