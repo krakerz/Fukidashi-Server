@@ -207,7 +207,7 @@ Config keys (all optional, also on the settings page): `render_cache` (true),
 
 Layout keys (optional, also on the settings page; floats unless noted). `split_bubbles`
 (true) gives a joined bubble one translation piece per lobe; `split_waist_ratio`
-(0.70, 0.40-0.90) and `split_min_lobe` (0.25, 0.10-0.45) tune where it splits.
+(0.75, 0.40-0.90) and `split_min_lobe` (0.25, 0.10-0.45) tune where it splits.
 Bubble tracing: `bubble_color_tolerance` (26, 8-60, int), `bubble_seal_gap` (1, 0-3,
 int), `bubble_border_inset` (4, 0-16, int), `bubble_leak_area_max` (14.0, 4.0-40.0),
 `bubble_outside_min` (0.15, 0.0-1.0), `room_max_aspect` (0.75, 0.30-1.50),

@@ -112,10 +112,12 @@ class OverlayMapperTest {
         out.boxes[0].translatedText shouldBe "First"
         out.boxes[0].patch?.length shouldBe 3
         out.boxes[0].patchRect shouldNotBe null
+        out.boxes[0].style.backgroundColor shouldBe null
         out.boxes[1].id shouldBe "7:3:fk:1:1"
         out.boxes[1].translatedText shouldBe "Second"
         out.boxes[1].patch shouldBe null
         out.boxes[1].patchRect shouldBe null
+        out.boxes[1].style.backgroundColor shouldBe 0
     }
 
     @Test

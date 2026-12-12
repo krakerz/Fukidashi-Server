@@ -76,7 +76,7 @@ impl Default for TraceTuning {
             border_inset: 4,
             room_max_aspect: 0.75,
             room_clean: 0.97,
-            waist_ratio: 0.70,
+            waist_ratio: 0.75,
             min_lobe: 0.25,
         }
     }
