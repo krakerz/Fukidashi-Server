@@ -31,7 +31,7 @@ use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 8;
+pub const OCR_VERSION: u32 = 9;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;

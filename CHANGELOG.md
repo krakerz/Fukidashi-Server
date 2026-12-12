@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.8.1] — 2026-12-12
+
+### Fixed
+- Concave and side-by-side joined bubbles no longer let text cross curved borders or notches.
+- Joined-bubble split now triggers on shallower waists (default waist ratio 0.75).
+- KomaKit plugin no longer draws a fallback white rectangle behind secondary lobes of a split bubble.
+
 ## [0.8.0] — 2026-12-12
 
 ### Added

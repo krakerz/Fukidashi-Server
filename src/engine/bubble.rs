@@ -92,14 +92,17 @@ pub fn trace_bubble(
         return BubbleTrace::default();
     };
 
-    if let Some(fill) = trace_fill(img, [l, top, r, b], median, t) {
-        let rect = fill.rect;
-        let rect = [
-            rect[0].min(bbox[0]),
-            rect[1].min(bbox[1]),
-            rect[2].max(bbox[2]),
-            rect[3].max(bbox[3]),
-        ];
+    if let Some(fill) = trace_fill(img, [l, top, r, b], gray.as_ref(), median, t) {
+        let rect = if gray.is_some() {
+            fill.rect
+        } else {
+            [
+                fill.rect[0].min(bbox[0]),
+                fill.rect[1].min(bbox[1]),
+                fill.rect[2].max(bbox[2]),
+                fill.rect[3].max(bbox[3]),
+            ]
+        };
         return BubbleTrace {
             rect: Some(rect),
             outline: Some(fill.outline),
@@ -124,7 +127,13 @@ pub fn trace_bubble(
 
 /// Flood-fills the bubble interior around `bbox` and returns its inscribed
 /// rectangle, the bounding box of the fill and its lobes, or `None` when it leaks.
-fn trace_fill(img: &RgbImage, bbox: [u32; 4], median: Rgb<u8>, tune: &TraceTuning) -> Option<Fill> {
+fn trace_fill(
+    img: &RgbImage,
+    bbox: [u32; 4],
+    gray: Option<&GrayImage>,
+    median: Rgb<u8>,
+    tune: &TraceTuning,
+) -> Option<Fill> {
     let (iw, ih) = (img.width(), img.height());
     let [l, t, r, b] = bbox;
     let (bw, bh) = (r - l, b - t);
@@ -139,9 +148,29 @@ fn trace_fill(img: &RgbImage, bbox: [u32; 4], median: Rgb<u8>, tune: &TraceTunin
     let wb = (b + pad_y).min(ih);
     let (ww, wh) = (wr - wl, wb - wt);
 
+    // Dilate the text mask inside `bbox` by 2px so anti-aliased glyph edges
+    // don't form walls, without bleeding outside `bbox` into bubble borders.
+    let dilated_mask = gray.map(|g| {
+        let raw: Vec<bool> = (0..bh)
+            .flat_map(|ry| (0..bw).map(move |rx| mask_at(g, rx, ry, bw, bh)))
+            .collect();
+        dilate(&raw, bw, bh, 2)
+    });
+
     let passable: Vec<bool> = (0..wh)
         .flat_map(|y| (0..ww).map(move |x| (x, y)))
-        .map(|(x, y)| within_tol(*img.get_pixel(wl + x, wt + y), median, tune.color_tol))
+        .map(|(x, y)| {
+            let ix = wl + x;
+            let iy = wt + y;
+            let in_mask = ix >= l
+                && ix < r
+                && iy >= t
+                && iy < b
+                && dilated_mask
+                    .as_ref()
+                    .is_some_and(|m| m[((iy - t) * bw + (ix - l)) as usize]);
+            in_mask || within_tol(*img.get_pixel(ix, iy), median, tune.color_tol)
+        })
         .collect();
     // Dilate the walls once so 1-px gaps in a balloon outline stay sealed.
     let walls: Vec<bool> = passable.iter().map(|&p| !p).collect();
@@ -150,12 +179,35 @@ fn trace_fill(img: &RgbImage, bbox: [u32; 4], median: Rgb<u8>, tune: &TraceTunin
 
     let mut filled = vec![false; (ww * wh) as usize];
     let mut stack = Vec::new();
-    // The whole text box counts as bubble interior; its border seeds the flood.
-    for y in t..b {
-        for x in l..r {
-            filled[((y - wt) * ww + (x - wl)) as usize] = true;
-            if x == l || x + 1 == r || y == t || y + 1 == b {
-                stack.push((x - wl, y - wt));
+    if gray.is_some() {
+        for y in t..b {
+            for x in l..r {
+                let idx = ((y - wt) * ww + (x - wl)) as usize;
+                if open[idx] {
+                    filled[idx] = true;
+                    stack.push((x - wl, y - wt));
+                }
+            }
+        }
+        if stack.is_empty() {
+            for y in t..b {
+                for x in l..r {
+                    let idx = ((y - wt) * ww + (x - wl)) as usize;
+                    if passable[idx] {
+                        filled[idx] = true;
+                        stack.push((x - wl, y - wt));
+                    }
+                }
+            }
+        }
+    } else {
+        // Without a text mask, the whole text box counts as bubble interior.
+        for y in t..b {
+            for x in l..r {
+                filled[((y - wt) * ww + (x - wl)) as usize] = true;
+                if x == l || x + 1 == r || y == t || y + 1 == b {
+                    stack.push((x - wl, y - wt));
+                }
             }
         }
     }
@@ -183,6 +235,9 @@ fn trace_fill(img: &RgbImage, bbox: [u32; 4], median: Rgb<u8>, tune: &TraceTunin
     let grown = dilate(&filled, ww, wh, tune.seal_radius);
     for (i, f) in filled.iter_mut().enumerate() {
         *f = *f || (grown[i] && passable[i]);
+    }
+    if gray.is_some() {
+        fill_enclosed_holes(&mut filled, ww, wh);
     }
 
     if leaked_to_perimeter(&filled, ww, wh, wl > 0, wt > 0, wr < iw, wb < ih) {
@@ -463,9 +518,19 @@ fn lobe_in_band(
     }
     let outline = [x0, y0, x1, y1];
     let mut lobe_cover = if stacked {
-        [cover[0], cover[1].max(s), cover[2], cover[3].min(e)]
+        [
+            cover[0].max(x0),
+            cover[1].max(s).max(y0),
+            cover[2].min(x1),
+            cover[3].min(e).min(y1),
+        ]
     } else {
-        [cover[0].max(s), cover[1], cover[2].min(e), cover[3]]
+        [
+            cover[0].max(s).max(x0),
+            cover[1].max(y0),
+            cover[2].min(e).min(x1),
+            cover[3].min(y1),
+        ]
     };
     if lobe_cover[2] <= lobe_cover[0] || lobe_cover[3] <= lobe_cover[1] {
         // The text box misses this lobe: cover a point at its widest line instead.
@@ -500,6 +565,54 @@ fn dilate(src: &[bool], ww: u32, wh: u32, radius: u32) -> Vec<bool> {
         }
     }
     out
+}
+
+/// Fills enclosed interior holes (e.g. unmasked glyph strokes) while leaving
+/// concave notches and exterior regions reachable from the window perimeter unfilled.
+fn fill_enclosed_holes(filled: &mut [bool], ww: u32, wh: u32) {
+    if ww == 0 || wh == 0 {
+        return;
+    }
+    let mut exterior = vec![false; filled.len()];
+    let mut stack = Vec::new();
+    let mut seed = |x: u32, y: u32| {
+        let idx = (y * ww + x) as usize;
+        if !filled[idx] && !exterior[idx] {
+            exterior[idx] = true;
+            stack.push((x, y));
+        }
+    };
+    for x in 0..ww {
+        seed(x, 0);
+        seed(x, wh - 1);
+    }
+    for y in 0..wh {
+        seed(0, y);
+        seed(ww - 1, y);
+    }
+    while let Some((wx, wy)) = stack.pop() {
+        let neighbors = [
+            (wx.wrapping_sub(1), wy, wx > 0),
+            (wx + 1, wy, wx + 1 < ww),
+            (wx, wy.wrapping_sub(1), wy > 0),
+            (wx, wy + 1, wy + 1 < wh),
+        ];
+        for (nx, ny, ok) in neighbors {
+            if !ok {
+                continue;
+            }
+            let nidx = (ny * ww + nx) as usize;
+            if !filled[nidx] && !exterior[nidx] {
+                exterior[nidx] = true;
+                stack.push((nx, ny));
+            }
+        }
+    }
+    for (f, &ext) in filled.iter_mut().zip(&exterior) {
+        if !ext {
+            *f = true;
+        }
+    }
 }
 
 fn luma(c: Rgb<u8>) -> u32 {
@@ -707,7 +820,9 @@ fn horizontal_runs(
 
 /// Largest rectangle inside the per-row `runs` that contains `cover`
 /// (`[l, t, r, b]` in window coordinates), inset by `inset` per side
-/// without cutting into `cover`.
+/// without cutting into `cover`. Falls back to the largest rectangle
+/// genuinely inscribed inside `runs` (preferring rectangles overlapping
+/// `cover`) when `cover` overhangs a concave notch.
 fn best_inscribed_rect(
     runs: &[Option<(u32, u32)>],
     cover: [u32; 4],
@@ -750,7 +865,39 @@ fn best_inscribed_rect(
             }
         }
     }
-    best
+    if best.is_some() {
+        return best;
+    }
+
+    let mut fallback: Option<(bool, u32, [u32; 4])> = None;
+    for y0 in 0..wh {
+        let Some((mut rl, mut rr)) = runs[y0 as usize] else {
+            continue;
+        };
+        for y1 in (y0 + 1)..=wh {
+            let Some((rowl, rowr)) = runs[(y1 - 1) as usize] else {
+                break;
+            };
+            rl = rl.max(rowl);
+            rr = rr.min(rowr);
+            let x0 = rl + inset;
+            let x1 = rr.saturating_sub(inset);
+            if x1 <= x0 {
+                break;
+            }
+            let y_top = y0 + inset;
+            let y_bot = y1.saturating_sub(inset);
+            if y_bot <= y_top {
+                continue;
+            }
+            let overlaps = x0 < cr && x1 > cl && y_top < cb && y_bot > ct;
+            let area = (x1 - x0) * (y_bot - y_top);
+            if fallback.is_none_or(|(bo, ba, _)| (overlaps, area) > (bo, ba)) {
+                fallback = Some((overlaps, area, [x0, y_top, x1, y_bot]));
+            }
+        }
+    }
+    fallback.map(|(_, _, rect)| rect)
 }
 
 #[cfg(test)]
@@ -1241,5 +1388,143 @@ mod tests {
                 eprintln!("line {line} -> lobe {lobe}");
             }
         }
+    }
+
+    fn draw_joined_ovals(w: u32, h: u32, ovals: &[(i32, i32, i32, i32)]) -> RgbImage {
+        let mut img = RgbImage::from_pixel(w, h, Rgb([20, 20, 20]));
+        for y in 0..h {
+            for x in 0..w {
+                let mut min_d2 = f32::MAX;
+                for &(cx, cy, rx, ry) in ovals {
+                    let dx = (x as i32 - cx) as f32 / rx as f32;
+                    let dy = (y as i32 - cy) as f32 / ry as f32;
+                    min_d2 = min_d2.min(dx * dx + dy * dy);
+                }
+                if min_d2 <= 0.92 {
+                    img.put_pixel(x, y, Rgb([250, 250, 250]));
+                } else if min_d2 <= 1.05 {
+                    img.put_pixel(x, y, Rgb([10, 10, 10]));
+                }
+            }
+        }
+        img
+    }
+
+    fn multi_rect_mask(bbox: [i32; 4], rects: &[[i32; 4]]) -> Mask {
+        let w = (bbox[2] - bbox[0]) as u32;
+        let h = (bbox[3] - bbox[1]) as u32;
+        let mut pix = vec![0u8; (w * h) as usize];
+        for r in rects {
+            for y in r[1].max(bbox[1])..r[3].min(bbox[3]) {
+                for x in r[0].max(bbox[0])..r[2].min(bbox[2]) {
+                    let idx = ((y - bbox[1]) as u32 * w + (x - bbox[0]) as u32) as usize;
+                    pix[idx] = 255;
+                }
+            }
+        }
+        let png = super::super::mask::encode_png(&pix, w, h).expect("png");
+        Mask { w, h, png }
+    }
+
+    #[test]
+    fn side_by_side_unequal_lobes_split_and_respect_notch() {
+        let mut img = draw_joined_ovals(380, 400, &[(130, 200, 75, 130), (255, 145, 65, 75)]);
+        let text_rects = [[110, 110, 150, 285], [235, 105, 275, 185]];
+        for r in &text_rects {
+            for y in r[1]..r[3] {
+                for x in r[0]..r[2] {
+                    img.put_pixel(x as u32, y as u32, Rgb([15, 15, 15]));
+                }
+            }
+        }
+        let bbox = [100, 100, 285, 295];
+        let mask = multi_rect_mask(bbox, &text_rects);
+        let tr = trace_bubble(&img, bbox, Some(&mask), &TraceTuning::default());
+        assert!(tr.rect.is_some(), "expected bubble rect: {tr:?}");
+        assert_eq!(tr.lobes.len(), 2, "expected 2 lobes: {tr:?}");
+        // Right-to-left reading order: right lobe first, left lobe second.
+        let (right, left) = (tr.lobes[0], tr.lobes[1]);
+        assert!(
+            right.outline[0] > left.outline[0],
+            "expected right-to-left order: right={right:?}, left={left:?}"
+        );
+        // Right lobe is shorter (bottom <= 220); its rect must not cross into the dark notch.
+        assert!(
+            right.rect[3] <= 220,
+            "right lobe rect crossed into bottom-right notch: {right:?}"
+        );
+        assert!(
+            left.rect[1] >= 70 && left.rect[3] <= 330,
+            "left lobe rect out of bounds: {left:?}"
+        );
+    }
+
+    #[test]
+    fn stacked_unequal_lobes_split_and_respect_notch() {
+        let mut img = draw_joined_ovals(360, 400, &[(180, 115, 70, 65), (180, 255, 115, 85)]);
+        let text_rects = [[145, 95, 215, 155], [110, 215, 250, 295]];
+        for r in &text_rects {
+            for y in r[1]..r[3] {
+                for x in r[0]..r[2] {
+                    img.put_pixel(x as u32, y as u32, Rgb([15, 15, 15]));
+                }
+            }
+        }
+        let bbox = [105, 90, 255, 305];
+        let mask = multi_rect_mask(bbox, &text_rects);
+        let tr = trace_bubble(&img, bbox, Some(&mask), &TraceTuning::default());
+        assert!(tr.rect.is_some(), "expected bubble rect: {tr:?}");
+        assert_eq!(tr.lobes.len(), 2, "expected 2 lobes: {tr:?}");
+        // Top-to-bottom reading order.
+        let (top, bottom) = (tr.lobes[0], tr.lobes[1]);
+        assert!(
+            top.outline[1] < bottom.outline[1],
+            "expected top-to-bottom order: top={top:?}, bottom={bottom:?}"
+        );
+        // Top lobe is narrower (x roughly 110..250); its rect must not cross into the side notches.
+        assert!(
+            top.rect[0] >= 110 && top.rect[2] <= 250,
+            "top lobe rect crossed into side notch: {top:?}"
+        );
+        assert!(
+            bottom.rect[0] >= 65 && bottom.rect[2] <= 295,
+            "bottom lobe rect out of bounds: {bottom:?}"
+        );
+    }
+
+    #[test]
+    fn concave_l_shaped_bubble_stays_inside_interior() {
+        let mut img = RgbImage::from_pixel(360, 360, Rgb([20, 20, 20]));
+        // L-shaped bubble: vertical arm 60..190 x 50..290, bottom arm 60..290 x 190..290.
+        for y in 45..295 {
+            for x in 55..295 {
+                let in_arm = (60..190).contains(&x) && (50..290).contains(&y)
+                    || (60..290).contains(&x) && (190..290).contains(&y);
+                let in_border = (55..195).contains(&x) && (45..295).contains(&y)
+                    || (55..295).contains(&x) && (185..295).contains(&y);
+                if in_arm {
+                    img.put_pixel(x, y, Rgb([250, 250, 250]));
+                } else if in_border {
+                    img.put_pixel(x, y, Rgb([10, 10, 10]));
+                }
+            }
+        }
+        let text_rects = [[100, 85, 160, 255], [160, 210, 255, 255]];
+        for r in &text_rects {
+            for y in r[1]..r[3] {
+                for x in r[0]..r[2] {
+                    img.put_pixel(x as u32, y as u32, Rgb([15, 15, 15]));
+                }
+            }
+        }
+        let bbox = [85, 80, 260, 265];
+        let mask = multi_rect_mask(bbox, &text_rects);
+        let tr = trace_bubble(&img, bbox, Some(&mask), &TraceTuning::default());
+        let rect = tr.rect.expect("concave L-shaped bubble detected");
+        // The top-right notch is x >= 195, y <= 185; `rect` must stay inside the white interior.
+        assert!(
+            rect[2] <= 190 || rect[1] >= 190,
+            "bubble rect crossed into dark notch: {rect:?}"
+        );
     }
 }

@@ -67,7 +67,10 @@ object OverlayMapper {
                         translatedText = part.text,
                         patch = if (idx == 0) firstPatch else null,
                         patchRect = if (idx == 0) firstPatchRect else null,
-                        style = BoxTextStyle(vertical = false),
+                        style = BoxTextStyle(
+                            vertical = false,
+                            backgroundColor = if (idx > 0 && firstPatch != null) 0 else null,
+                        ),
                     )
                 }
             }
