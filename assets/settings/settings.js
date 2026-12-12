@@ -41,6 +41,7 @@ let lastView = null;
 let paused = false;
 let clearTimer = null;
 let updateAction = 'check';
+const RESTART_WAIT_MS = 120000;
 let updatePollTimer = null;
 let clearApiKey = false;
 
@@ -490,14 +491,40 @@ async function loadUpdate() {
   }
 }
 
+/** After a restart, reload the page once the server answers again (new version, or back after being down). */
+async function reloadWhenBack(oldVersion) {
+  const deadline = Date.now() + RESTART_WAIT_MS;
+  let wentDown = false;
+  while (Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    try {
+      const res = await fetch('/v1/health', { cache: 'no-store' });
+      if (!res.ok) {
+        wentDown = true;
+        continue;
+      }
+      const health = await res.json();
+      if (wentDown || health.version !== oldVersion) {
+        location.reload();
+        return;
+      }
+    } catch {
+      wentDown = true;
+    }
+  }
+  setMessage('The server is taking long to restart. Refresh this page once it is back.', true);
+}
+
 async function runUpdateAction() {
   const btn = $('btn-update');
   btn.disabled = true;
   try {
     const view = await api('POST', '/v1/settings/update', { action: updateAction });
+    const action = updateAction;
     renderUpdate(view);
-    if (updateAction === 'restart') {
+    if (action === 'restart') {
       setMessage('Restarting server…', false);
+      reloadWhenBack(view.current_version);
     }
   } catch (e) {
     setMessage(e.message, true);

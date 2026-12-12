@@ -182,14 +182,14 @@ class FukidashiClient(
     ): Reply {
         val url = url(baseUrl, "v1/images/translate")
             .addQueryParameter("wait", maxOf(waitSeconds(deadline), 0).toString())
+            .addQueryParameter("clean", if (clean) "1" else "0")
+            .apply { if (rendered) addQueryParameter("rendered", "1") }
             .build()
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("image", IMAGE_FILE_NAME, bytes.toRequestBody(mime?.toMediaTypeOrNull()))
             .apply {
                 if (profile != null) addFormDataPart("render", profile.toString())
-                addFormDataPart("clean", if (clean) "1" else "0")
-                if (rendered) addFormDataPart("rendered", "1")
                 if (!context.isNullOrBlank()) addFormDataPart("context", context)
             }
             .build()

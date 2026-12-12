@@ -65,11 +65,14 @@ class FukidashiClientTest {
         request.method shouldBe "POST"
         request.url.encodedPath shouldBe "/v1/images/translate"
         request.url.queryParameter("wait") shouldBe "25"
+        request.url.queryParameter("clean") shouldBe "1"
+        request.url.queryParameter("rendered") shouldBe "1"
         val body = request.body!!.utf8()
         body shouldContain "name=\"image\""
         body shouldContain "name=\"render\""
         body shouldContain "\"target_lang\":\"de\""
-        body shouldContain "name=\"rendered\""
+        body shouldNotContain "name=\"clean\""
+        body shouldNotContain "name=\"rendered\""
         body shouldNotContain "name=\"context\""
     }
 
