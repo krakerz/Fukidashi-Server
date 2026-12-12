@@ -58,4 +58,19 @@ class ResultCacheTest {
         (files.size in 1..2) shouldBe true
         (files.sumOf { it.length() } <= cap) shouldBe true
     }
+
+    @Test
+    fun `clear empties both memory and disk files`() {
+        val cache = ResultCache(dir)
+        cache.put("a", response("a"), CachedPage(OverlayResult(), "a"))
+        cache.put("b", response("b"), CachedPage(OverlayResult(), "b"))
+        dir.listFiles { f -> f.name.endsWith(".json") }!!.size shouldBe 2
+
+        cache.clear()
+        dir.listFiles { f -> f.name.endsWith(".json") }!!.size shouldBe 0
+        cache.get("a", rebuild) shouldBe null
+        cache.get("b", rebuild) shouldBe null
+
+        ResultCache(File(dir, "missing")).clear()
+    }
 }

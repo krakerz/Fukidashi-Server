@@ -105,7 +105,7 @@ endpoints from another computer), `config_file` (500, `config.toml` not writable
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/health` | `{name, version, ocr_version, device, queue, paused, inpaint, inpaint_version, render, render_version, render_ahead, image_translate}`; `image_translate` is true when the single-image endpoints exist; `render` is true when pages can be rendered (inpainting is on), `render_version` changes when the typesetting changes, `render_ahead` is the number of pages rendered ahead; `inpaint` is true only when inpainting is enabled and its model loaded on a GPU. `inpaint_version` changes whenever `/clean` patches for the same page change: key cached patches on it. |
+| `GET /v1/health` | `{name, version, ocr_version, device, queue, paused, inpaint, inpaint_version, render, render_version, typesetter_version, render_ahead, image_translate, translate_version}`; `image_translate` is true when the single-image endpoints exist; `render` is true when pages can be rendered (inpainting is on), `render_version` and `typesetter_version` change when page composition or typesetting changes, `translate_version` changes when translation output changes, `render_ahead` is the number of pages rendered ahead; `inpaint` is true only when inpainting is enabled and its model loaded on a GPU. `inpaint_version` changes whenever `/clean` patches for the same page change: key cached patches on it. |
 | `POST /v1/books` | body `{lrr_url, archive_id, page, api_key}` (`api_key` optional, kept in memory only). Returns `{job_id, pages, ocr_version, done}` (plus `render`, see below, when the book has a render profile). Idempotent per server + archive: re-focuses the job on `page` and retries failed pages. An optional `render` object sets the [translation profile](#translated-pages). |
 | `GET /v1/books/{job_id}/pages/{index}?wait=0..30&prefetch=1` | `200` page result when ready, else bumps the page to the front of the queue (the newest such request wins; older ones fall back to read-ahead) and waits up to `wait` s, then `202 {status: "pending", position}`. With `prefetch=1` (or `true`) the request is speculative: it never takes the front or demotes the page being read, the page just stays at read-ahead priority. `404 job_not_found` after a restart: post the book again. |
 | `GET /v1/books/{job_id}/pages/{index}/clean?wait=0..30&prefetch=1` | `200 {index, inpaint_version, patches: [{id, box: [l, t, r, b], png}]}`: the region's box area with its text erased (base64 RGB PNG of exactly `box`, clamped to the page), only for regions on textured backgrounds (may be empty). Waits for the page's OCR like the page endpoint, then answers the same `202 {status: "pending", position}` on timeout. `404 inpaint_disabled` when inpainting is off, `404 job_not_found`, `400` for an index out of range. |
@@ -204,6 +204,20 @@ and can break without notice.
 Config keys (all optional, also on the settings page): `render_cache` (true),
 `translate_backend` (`google_web`), `translate_target` (`en`), `openai_base_url`,
 `openai_model`, `openai_api_key`, `allow_client_translator` (true), `render_ahead` (3).
+
+Layout keys (optional, also on the settings page; floats unless noted). `split_bubbles`
+(true) gives a joined bubble one translation piece per lobe; `split_waist_ratio`
+(0.70, 0.40-0.90) and `split_min_lobe` (0.25, 0.10-0.45) tune where it splits.
+Bubble tracing: `bubble_color_tolerance` (26, 8-60, int), `bubble_seal_gap` (1, 0-3,
+int), `bubble_border_inset` (4, 0-16, int), `bubble_leak_area_max` (14.0, 4.0-40.0),
+`bubble_outside_min` (0.15, 0.0-1.0), `room_max_aspect` (0.75, 0.30-1.50),
+`room_clean` (0.97, 0.80-1.00). Text fitting: `text_padding` (0.06, 0.0-0.20),
+`text_vertical_min_aspect` (0.75, 0.30-1.50), `text_art_grow` (0.10, 0.0-0.50),
+`text_bubble_grow_limit` (1.3, 1.0-2.0), `text_art_max_factor` (1.6, 1.0-3.0).
+Values apply live; tracing and split-shape keys affect pages read after the change
+(cached pages read with other values are read again), the others re-render. Books that
+are already open keep their `split_bubbles` value and their in-memory pages until reopened.
+An out-of-range value is rejected, naming the key.
 
 ## Single images
 

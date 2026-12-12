@@ -2,7 +2,15 @@
 
 ## [Unreleased]
 
-## [0.7.2] — 2026-12-12
+## [0.8.0] — 2026-12-12
+
+### Added
+- Regions carry two optional layout fields: `outline` (bounds of the traced speech bubble) and `room` (for text without a bubble, the text box widened over plain background only).
+- Joined speech bubbles get their translation split, one piece per bubble lobe: regions carry optional `lobes`, and translate responses add `parts` (`translated_parts` on the page JSON) next to the plain `texts`.
+- Layout settings: bubble split, bubble tracing and text fitting knobs, in `config.toml` and on the settings page (15 keys, `split_*`, `bubble_*`, `room_*`, `text_*`; applied live).
+
+### Changed
+- Speech bubbles are traced properly: `bubble` now always contains the text box and covers the real bubble (tall, two-lobed, and panel-cut bubbles included), so translations fill the bubble instead of spilling over the art or getting squeezed. Pages are OCRed again once (OCR version 7) and re-rendered.
 
 ### Fixed
 - KomaKit plugin: the "Server typeset" look shows the server's whole typeset text again; the plugin sent the `clean`/`rendered` options in the wrong place and cut the text at the original text box.

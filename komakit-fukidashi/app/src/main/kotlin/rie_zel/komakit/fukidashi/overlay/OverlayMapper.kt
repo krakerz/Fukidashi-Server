@@ -32,12 +32,46 @@ object OverlayMapper {
             return ref
         }
 
-        val boxes = result.regions.mapNotNull { region ->
-            if (region.box.size < 4) return@mapNotNull null
+        val boxes = result.regions.flatMap { region ->
+            if (region.box.size < 4) return@flatMap emptyList()
             val translated = region.translated?.takeIf { it.isNotBlank() }
-            if (region.text.isBlank() && translated == null) return@mapNotNull null
+            if (region.text.isBlank() && translated == null) return@flatMap emptyList()
 
             val rect = rectOf(region.box, result.w, result.h)
+            val typeset = if (cfg.look == Look.SERVER) rendered[region.id]?.decodedPng() else null
+            val validParts = if (translated != null && typeset == null) {
+                region.parts?.filter { it.box.size >= 4 && it.box[2] > it.box[0] && it.box[3] > it.box[1] }.orEmpty()
+            } else {
+                emptyList()
+            }
+
+            if (validParts.size >= 2) {
+                var firstPatch: BlobRef? = null
+                var firstPatchRect: NormalizedRect? = null
+                val clean = if (cfg.cleanPatches) patches[region.id]?.decodedPng() else null
+                if (clean != null) {
+                    firstPatch = blob(clean.second)
+                    firstPatchRect = rectOf(clean.first, result.w, result.h)
+                } else if (cfg.eraseText) {
+                    encodeMask(region, masks)?.let { alphaPng ->
+                        firstPatch = blob(alphaPng)
+                        firstPatchRect = rect
+                    }
+                }
+                return@flatMap validParts.mapIndexed { idx, part ->
+                    val partArea = widenWithOutline(part.box, part.outline, region.vertical, result.w)
+                    OverlayBox(
+                        id = "$pageKey:fk:${region.id}:$idx",
+                        rect = rectOf(partArea, result.w, result.h),
+                        originalText = if (idx == 0) region.text else "",
+                        translatedText = part.text,
+                        patch = if (idx == 0) firstPatch else null,
+                        patchRect = if (idx == 0) firstPatchRect else null,
+                        style = BoxTextStyle(vertical = false),
+                    )
+                }
+            }
+
             // A translation gets more room than the narrow column of vertical Japanese: the bubble, else a widened box.
             val textArea = if (translated == null) null else translationArea(region, result.w, result.h)?.let { rectOf(it, result.w, result.h) }
             var patch: BlobRef? = null
@@ -48,7 +82,6 @@ object OverlayMapper {
             var style = BoxTextStyle(vertical = vertical)
             var boxRect = textArea ?: rect
 
-            val typeset = if (cfg.look == Look.SERVER) rendered[region.id]?.decodedPng() else null
             if (typeset != null) {
                 patch = blob(typeset.second)
                 patchRect = rectOf(typeset.first, result.w, result.h)
@@ -72,15 +105,17 @@ object OverlayMapper {
                 }
             }
 
-            OverlayBox(
-                id = "$pageKey:fk:${region.id}",
-                rect = boxRect,
-                originalText = region.text,
-                translatedText = translated,
-                mask = mask,
-                patch = patch,
-                patchRect = patchRect,
-                style = style,
+            listOf(
+                OverlayBox(
+                    id = "$pageKey:fk:${region.id}",
+                    rect = boxRect,
+                    originalText = region.text,
+                    translatedText = translated,
+                    mask = mask,
+                    patch = patch,
+                    patchRect = patchRect,
+                    style = style,
+                ),
             )
         }
 
@@ -101,35 +136,54 @@ object OverlayMapper {
     fun fromOcr(result: PageResult): ImageTranslateResult = ImageTranslateResult(w = result.w, h = result.h, regions = result.regions.map { it.copy(translated = null) })
 
     /**
-     * The pixel box a translation is laid out in: the detected bubble inset ~15% per side
-     * (ellipse-inscribed, never smaller than the text box) when it holds the text box, else the
-     * text box widened around its centre to at least [MIN_ASPECT] of its height (inside the page).
+     * The pixel box a translation is laid out in: the server's inscribed `bubble` (united with
+     * [Region.box] and widened inside `outline` when vertical), else `room` (united with `box`),
+     * else the text box widened around its centre up to [ART_MAX_FACTOR]× toward [MIN_ASPECT].
      * Null when the text box is already wide enough.
      */
     internal fun translationArea(region: Region, w: Int, h: Int): List<Int>? {
         val (l, t, r, b) = region.box
-        region.bubble?.takeIf { it.size >= 4 && it[2] > it[0] && it[3] > it[1] }?.let { bubble ->
-            val bw = bubble[2] - bubble[0]
-            val bh = bubble[3] - bubble[1]
-            if (bw >= r - l && bh >= b - t) {
-                val dx = (bw * BUBBLE_INSET).toInt()
-                val dy = (bh * BUBBLE_INSET).toInt()
-                return listOf(
-                    (bubble[0] + dx).coerceAtMost(l),
-                    (bubble[1] + dy).coerceAtMost(t),
-                    (bubble[2] - dx).coerceAtLeast(r),
-                    (bubble[3] - dy).coerceAtLeast(b),
-                )
-            }
+        validRect(region.bubble)?.let { bubble ->
+            val united = listOf(minOf(bubble[0], l), minOf(bubble[1], t), maxOf(bubble[2], r), maxOf(bubble[3], b))
+            return widenWithOutline(united, region.outline, region.vertical, w)
         }
-        val minWidth = ((b - t) * MIN_ASPECT).toInt().coerceAtMost(w)
-        if (r - l >= minWidth) return null
-        val left = ((l + r) / 2 - minWidth / 2).coerceIn(0, w - minWidth)
-        return listOf(left, t, left + minWidth, b)
+        validRect(region.room)?.let { room ->
+            return listOf(minOf(room[0], l), minOf(room[1], t), maxOf(room[2], r), maxOf(room[3], b))
+        }
+        val boxW = r - l
+        val targetW = ((b - t) * MIN_ASPECT).toInt()
+        if (boxW >= targetW) return null
+        val widenedW = minOf(targetW, (boxW * ART_MAX_FACTOR).toInt()).coerceAtMost(w)
+        if (widenedW <= boxW) return null
+        val left = ((l + r) / 2 - widenedW / 2).coerceIn(0, (w - widenedW).coerceAtLeast(0))
+        return listOf(left, t, left + widenedW, b)
     }
 
-    /** Per-side inset into a bubble's bounding box so text stays inside the inscribed oval. */
-    private const val BUBBLE_INSET = 0.15f
+    /** Widens a narrow vertical [bubble] horizontally toward [MIN_ASPECT], clamped inside inset [outline]. */
+    internal fun widenWithOutline(bubble: List<Int>, outline: List<Int>?, vertical: Boolean, w: Int): List<Int> {
+        val (initL, initT, initR, initB) = bubble
+        val initW = initR - initL
+        val targetW = ((initB - initT) * MIN_ASPECT).toInt()
+        if (!vertical || initW >= targetW) return bubble
+        val out = validRect(outline) ?: return bubble
+        val dx = ((out[2] - out[0]) * OUTLINE_INSET).toInt()
+        val maxL = (out[0] + dx).coerceAtMost(initL).coerceAtLeast(0)
+        val maxR = (out[2] - dx).coerceAtLeast(initR).coerceAtMost(w)
+        val avail = (maxR - maxL).coerceAtLeast(0)
+        val newW = targetW.coerceAtMost(avail).coerceAtLeast(initW.coerceAtMost(avail))
+        if (newW <= initW) return bubble
+        val center = (initL + initR) / 2
+        val newL = (center - newW / 2).coerceIn(maxL, maxR - newW)
+        return listOf(newL, initT, newL + newW, initB)
+    }
+
+    private fun validRect(rect: List<Int>?): List<Int>? = rect?.takeIf { it.size >= 4 && it[2] > it[0] && it[3] > it[1] }
+
+    /** Per-side inset into a bubble's outer contour so widened text stays inside the bubble. */
+    private const val OUTLINE_INSET = 0.06f
+
+    /** Maximum widening multiplier over art when there is neither a bubble nor room. */
+    private const val ART_MAX_FACTOR = 1.6f
 
     /** A translation box is widened to at least this width : height. */
     private const val MIN_ASPECT = 0.75f

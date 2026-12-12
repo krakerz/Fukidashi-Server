@@ -11,4 +11,8 @@ class SourceTextMemory(private val max: Int) {
     }
 
     fun get(pageKey: String): String? = synchronized(entries) { entries[pageKey] }
+
+    fun clear() {
+        synchronized(entries) { entries.clear() }
+    }
 }

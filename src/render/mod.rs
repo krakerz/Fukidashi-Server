@@ -27,6 +27,7 @@ pub use self::typeset::{
 };
 use crate::engine::inpaint::{INPAINT_VERSION, Patch};
 use crate::engine::{PageResult, Region};
+use crate::translate::parts;
 use crate::translate::{Glossary, TRANSLATE_VERSION, Translator};
 
 /// Bumped when the composition (not the typesetter) changes output for the same input.
@@ -159,6 +160,8 @@ pub struct RenderProfile {
     pub skip_outside_bubbles: bool,
     pub use_context: bool,
     pub glossary: Glossary,
+    /// Joined bubbles get one translation piece per lobe.
+    pub split_parts: bool,
 }
 
 impl RenderProfile {
@@ -177,6 +180,7 @@ impl RenderProfile {
             tgt,
             &self.skip_outside_bubbles.to_string(),
             &self.use_context.to_string(),
+            &self.split_parts.to_string(),
             &glossary,
         ])
     }
@@ -189,6 +193,7 @@ impl RenderProfile {
         dilate: usize,
         format: ImageFormat,
         typesetter_version: u32,
+        typeset_key: &str,
     ) -> String {
         hash_parts([
             translation_key,
@@ -197,6 +202,7 @@ impl RenderProfile {
             &dilate.to_string(),
             &self.style.cache_key(),
             &typesetter_version.to_string(),
+            typeset_key,
             format.extension(),
         ])
     }
@@ -350,8 +356,23 @@ pub fn region_crops(
     cleaned: &BTreeMap<usize, [i32; 4]>,
     drawn: &[Drawn],
 ) -> Result<Vec<Patch>> {
-    let mut out = Vec::new();
+    // A joined bubble is drawn as several pieces with one id: one patch covers them all.
+    let mut rects: Vec<Drawn> = Vec::new();
     for d in drawn {
+        match rects.iter_mut().find(|r| r.id == d.id) {
+            Some(r) => {
+                r.rect = [
+                    r.rect[0].min(d.rect[0]),
+                    r.rect[1].min(d.rect[1]),
+                    r.rect[2].max(d.rect[2]),
+                    r.rect[3].max(d.rect[3]),
+                ];
+            }
+            None => rects.push(*d),
+        }
+    }
+    let mut out = Vec::new();
+    for d in &rects {
         let Some(bbox) = crop_box(cleaned.get(&d.id).copied(), d.rect, page.dimensions()) else {
             continue;
         };
@@ -418,6 +439,7 @@ fn sample_ink(original: &RgbImage, region: &Region) -> Option<[u8; 3]> {
 ///
 /// # Errors
 /// The typesetter failed.
+#[expect(clippy::too_many_arguments, reason = "one pure composition step")]
 pub fn compose(
     original: &RgbImage,
     mut cleaned: RgbImage,
@@ -425,6 +447,7 @@ pub fn compose(
     texts: &BTreeMap<usize, String>,
     style: &RenderStyle,
     lang: &str,
+    split: bool,
     typesetter: &dyn Typesetter,
 ) -> Result<RenderedPage> {
     if original.dimensions() != cleaned.dimensions() {
@@ -437,16 +460,38 @@ pub fn compose(
     let items: Vec<TextItem> = page
         .regions
         .iter()
-        .filter_map(|r| {
-            let text = texts.get(&r.id)?.trim();
-            has_text(text).then(|| TextItem {
+        .flat_map(|r| {
+            let Some(text) = texts.get(&r.id).map(|t| t.trim()) else {
+                return Vec::new();
+            };
+            let ink = sample_ink(original, r);
+            let item = |text: String, bbox, bubble, outline, room| TextItem {
                 id: r.id,
-                text: text.to_owned(),
-                bbox: r.bbox,
-                bubble: r.bubble,
+                text,
+                bbox,
+                bubble,
+                outline,
+                room,
                 vertical: r.vertical,
-                ink: sample_ink(original, r),
-            })
+                ink,
+            };
+            let items = match region_parts(r, text, split) {
+                Some(pieces) => pieces
+                    .into_iter()
+                    .map(|p| item(p.text, p.bbox, Some(p.bbox), Some(p.outline), None))
+                    .collect(),
+                None => vec![item(
+                    parts::strip_marker(text),
+                    r.bbox,
+                    r.bubble,
+                    r.outline,
+                    r.room,
+                )],
+            };
+            items
+                .into_iter()
+                .filter(|i| has_text(&i.text))
+                .collect::<Vec<_>>()
         })
         .collect();
     let drawn = typesetter.typeset(
@@ -459,6 +504,43 @@ pub fn compose(
         &mut cleaned,
     )?;
     Ok(RenderedPage(cleaned, drawn))
+}
+
+/// One lobe's piece of a region's translation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Part {
+    /// Where to draw it: the lobe's inscribed rectangle.
+    #[serde(rename = "box")]
+    pub bbox: [i32; 4],
+    /// Bounding box of the lobe's traced interior.
+    pub outline: [i32; 4],
+    pub text: String,
+}
+
+/// The pieces of `translated` per lobe of `region`, or `None` (draw one block): the
+/// split is off, the region has no lobes, or the text has no clean place to cut.
+pub fn region_parts(region: &Region, translated: &str, split: bool) -> Option<Vec<Part>> {
+    if !split || region.lobes.len() < 2 {
+        return None;
+    }
+    let weights: Vec<f32> = region
+        .lobes
+        .iter()
+        .map(|l| l.text.chars().count() as f32)
+        .collect();
+    let pieces = parts::split_parts(translated, &weights)?;
+    Some(
+        region
+            .lobes
+            .iter()
+            .zip(pieces)
+            .map(|(lobe, text)| Part {
+                bbox: lobe.bubble,
+                outline: lobe.outline,
+                text,
+            })
+            .collect(),
+    )
 }
 
 /// A finished page image and where each region's text was drawn.
@@ -495,6 +577,7 @@ mod tests {
             skip_outside_bubbles: false,
             use_context: true,
             glossary: vec![],
+            split_parts: true,
         }
     }
 
@@ -619,11 +702,12 @@ mod tests {
         assert_eq!(t1, p2.translation_key(1, "en"));
         assert_ne!(t1, p1.translation_key(1, "de"));
         assert_ne!(t1, p1.translation_key(2, "en"));
-        let r1 = p1.render_key(&t1, 4, ImageFormat::Jpeg, 1);
-        assert_ne!(r1, p2.render_key(&t1, 4, ImageFormat::Jpeg, 1));
-        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Png, 1));
-        assert_ne!(r1, p1.render_key(&t1, 5, ImageFormat::Jpeg, 1));
-        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Jpeg, 2));
+        let r1 = p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "");
+        assert_ne!(r1, p2.render_key(&t1, 4, ImageFormat::Jpeg, 1, ""));
+        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Png, 1, ""));
+        assert_ne!(r1, p1.render_key(&t1, 5, ImageFormat::Jpeg, 1, ""));
+        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Jpeg, 2, ""));
+        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "x"));
         assert_eq!(r1.len(), 16);
     }
 
@@ -692,6 +776,9 @@ mod tests {
             lines: vec![],
             mask,
             bubble,
+            outline: None,
+            room: None,
+            lobes: Vec::new(),
         }
     }
 
@@ -722,6 +809,7 @@ mod tests {
             w: 400,
             h: 300,
             ocr_version: 1,
+            tuning: None,
             ms: 0,
             regions: vec![
                 region(1, [100, 80, 180, 200], Some([60, 50, 220, 240]), None),
@@ -738,6 +826,7 @@ mod tests {
             &texts,
             &RenderStyle::default(),
             "en",
+            true,
             &ts,
         )
         .unwrap();
@@ -755,9 +844,75 @@ mod tests {
                 &texts,
                 &RenderStyle::default(),
                 "en",
+                true,
                 &ts
             )
             .is_err()
         );
+    }
+
+    fn two_lobe_region() -> Region {
+        let mut r = region(1, [100, 40, 140, 360], Some([80, 20, 160, 380]), None);
+        r.outline = Some([40, 10, 200, 390]);
+        r.lobes = vec![
+            crate::engine::Lobe {
+                bbox: [100, 40, 140, 160],
+                bubble: [60, 30, 180, 170],
+                outline: [40, 10, 200, 190],
+                text: "あいうえお".into(),
+            },
+            crate::engine::Lobe {
+                bbox: [100, 240, 140, 360],
+                bubble: [60, 230, 180, 370],
+                outline: [40, 210, 200, 390],
+                text: "かきくけこ".into(),
+            },
+        ];
+        r
+    }
+
+    #[test]
+    fn compose_draws_one_block_per_lobe() {
+        let original = RgbImage::from_pixel(240, 400, Rgb([255, 255, 255]));
+        let page = PageResult {
+            index: 0,
+            w: 240,
+            h: 400,
+            ocr_version: 1,
+            tuning: None,
+            ms: 0,
+            regions: vec![two_lobe_region()],
+            error: None,
+        };
+        let texts = BTreeMap::from([(1, "Hello there. ¶ Bye now.".to_owned())]);
+        let ts = LayoutTypesetter::new();
+        let run = |split| {
+            compose(
+                &original,
+                original.clone(),
+                &page,
+                &texts,
+                &RenderStyle::default(),
+                "en",
+                split,
+                &ts,
+            )
+            .unwrap()
+        };
+        let split = run(true);
+        assert_eq!(split.1.len(), 2, "{:?}", split.1);
+        assert!(split.1.iter().all(|d| d.id == 1));
+        let outlines = [[40, 10, 200, 190], [40, 210, 200, 390]];
+        for (d, o) in split.1.iter().zip(outlines) {
+            assert!(
+                d.rect[0] >= o[0] && d.rect[1] >= o[1] && d.rect[2] <= o[2] && d.rect[3] <= o[3],
+                "{d:?} outside {o:?}"
+            );
+        }
+        let one = run(false);
+        assert_eq!(one.1.len(), 1, "{:?}", one.1);
+        let parts = region_parts(&page.regions[0], &texts[&1], true).expect("parts");
+        assert_eq!(parts[1].text, "Bye now.");
+        assert!(region_parts(&page.regions[0], &texts[&1], false).is_none());
     }
 }

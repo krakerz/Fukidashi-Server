@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod lang;
 mod openai;
+pub mod parts;
 pub mod prompt;
 mod web;
 
@@ -18,9 +19,9 @@ pub use openai::OpenaiTranslator;
 pub use web::WebTranslator;
 
 /// Bump when the output for the same input changes (part of every cache key).
-pub const TRANSLATE_VERSION: u32 = 1;
+pub const TRANSLATE_VERSION: u32 = 2;
 /// Version of the prompt texts; part of the engine key.
-pub const PROMPT_VERSION: u32 = 2;
+pub const PROMPT_VERSION: u32 = 3;
 
 /// Shortest and longest per-request timeout a spec may carry.
 const MIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -426,7 +427,7 @@ mod tests {
         b.api_key = Some(Secret::new("two"));
         assert_eq!(a.engine_key(), b.engine_key());
         assert!(!a.engine_key().contains("one"));
-        assert_eq!(a.engine_key(), "openai|http://h:1234|plamo-2|plamo|p2");
+        assert_eq!(a.engine_key(), "openai|http://h:1234|plamo-2|plamo|p3");
         let c = TranslatorSpec::openai("http://h:1234", "gpt");
         assert_ne!(a.engine_key(), c.engine_key());
         assert_eq!(

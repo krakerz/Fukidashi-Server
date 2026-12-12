@@ -104,7 +104,10 @@ data class FukidashiConfig(
 }
 
 /** The settings page; the host stores the values and pushes all of them after every connect. */
-class FukidashiSettings(private val configRef: AtomicReference<FukidashiConfig>) : PluginSettingsProvider {
+class FukidashiSettings(
+    private val configRef: AtomicReference<FukidashiConfig>,
+    private val onChanged: () -> Unit = {},
+) : PluginSettingsProvider {
 
     override suspend fun settingsSchema() = SettingsSchema(
         items = listOf(
@@ -198,6 +201,7 @@ class FukidashiSettings(private val configRef: AtomicReference<FukidashiConfig>)
 
     override suspend fun onSettingsChanged(values: Map<String, SettingValue>) {
         configRef.set(FukidashiConfig.fromValues(values))
+        onChanged()
     }
 
     // Stored by the host under these keys: never rename them after a release.

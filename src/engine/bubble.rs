@@ -4,15 +4,17 @@
 //! can be a narrow vertical strip inside a wide oval bubble. When a client
 //! lays out horizontal translated text inside that strip, auto-shrink makes the
 //! text unnecessarily small. This module flood-fills uniform bubble interiors
-//! around each text block and returns an inscribed rectangle with a small
-//! border margin, or `None` for borderless / textured regions.
+//! around each text block (the whole box counts as interior) and returns an
+//! inscribed rectangle that contains the box, with a small border margin. For
+//! borderless / textured regions it returns no bubble; text on plain light
+//! background still gets a sideways `room`. A bubble made of two or more lobes
+//! linked by a narrow waist also reports one inscribed rectangle per lobe.
 
 use image::{GrayImage, Rgb, RgbImage};
 
 use super::mask::Mask;
+use crate::layout::TraceTuning;
 
-/// Maximum per-channel RGB distance from the bubble's median background colour.
-const COLOR_TOL: u8 = 26;
 /// Maximum RGB channel spread (`max - min`) for a bubble's background colour.
 /// Manga speech bubbles are nearly achromatic (white/grey/black); this rejects
 /// uniform skin-toned or coloured artwork.
@@ -26,30 +28,106 @@ const UNIFORM_MIN: f32 = 0.50;
 /// Maximum share of the search-window interior perimeter that may be filled
 /// before treating the region as borderless / open background.
 const LEAK_PERIM_MAX: f32 = 0.50;
-/// Margin kept inside the detected bubble outline so overlaid text does not clip.
-const BORDER_INSET: u32 = 4;
-/// Minimum inscribed area relative to `bbox` (allows inscribed rects inside
-/// curved ovals/spiky balloons whose corners `bbox` sticks out of).
-const MIN_AREA_RATIO: f32 = 0.40;
+/// Most lobes one bubble is split into.
+const MAX_LOBES: usize = 3;
+/// Shortest lobe along the split axis, in px.
+const MIN_LOBE_PX: u32 = 32;
+/// A lobe's widest row/column must reach this share of the widest one in the whole
+/// fill; rejects tails.
+const LOBE_MIN_WIDTH_SHARE: f32 = 0.5;
+/// Moving-average radius (px) applied to the width profiles before looking for waists.
+const PROFILE_SMOOTH: u32 = 2;
 
-/// Finds an inscribed rectangle inside a uniform speech bubble around `bbox`,
-/// or `None` when the region sits on textured art or an open borderless area.
-pub fn detect_bubble(img: &RgbImage, bbox: [i32; 4], mask: Option<&Mask>) -> Option<[i32; 4]> {
+/// Layout areas around one text box, in page pixels `[l, t, r, b]`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct BubbleTrace {
+    /// Inscribed rectangle of the speech bubble; always contains `bbox`.
+    pub rect: Option<[i32; 4]>,
+    /// Bounding box of the traced bubble interior (set with `rect`).
+    pub outline: Option<[i32; 4]>,
+    /// Without a bubble: `bbox` grown sideways only over uniform light background.
+    pub room: Option<[i32; 4]>,
+    /// Lobes of a joined bubble in reading order (at least 2), empty for a single bubble.
+    pub lobes: Vec<LobeTrace>,
+}
+
+/// One lobe of a joined bubble, page pixels `[l, t, r, b]`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LobeTrace {
+    /// Inscribed rectangle of the lobe.
+    pub rect: [i32; 4],
+    /// Bounding box of the lobe's traced interior.
+    pub outline: [i32; 4],
+}
+
+/// Result of the flood fill around one text box.
+struct Fill {
+    rect: [i32; 4],
+    outline: [i32; 4],
+    lobes: Vec<LobeTrace>,
+}
+
+/// Traces the uniform speech bubble around `bbox` (the whole box is treated as
+/// bubble interior), or falls back to a light-background `room` when the region
+/// sits on textured art or an open borderless area.
+pub fn trace_bubble(
+    img: &RgbImage,
+    bbox: [i32; 4],
+    mask: Option<&Mask>,
+    t: &TraceTuning,
+) -> BubbleTrace {
     let (iw, ih) = (img.width(), img.height());
     if iw == 0 || ih == 0 {
-        return None;
+        return BubbleTrace::default();
     }
     let l = (bbox[0].max(0) as u32).min(iw);
-    let t = (bbox[1].max(0) as u32).min(ih);
+    let top = (bbox[1].max(0) as u32).min(ih);
     let r = (bbox[2].max(0) as u32).min(iw);
     let b = (bbox[3].max(0) as u32).min(ih);
-    if r <= l || b <= t {
-        return None;
+    if r <= l || b <= top {
+        return BubbleTrace::default();
     }
-    let (bw, bh) = (r - l, b - t);
-
     let gray = mask.and_then(|m| m.to_gray().ok());
-    let median = sample_bubble_bg(img, [l, t, r, b], gray.as_ref())?;
+    let Some(median) = sample_bubble_bg(img, [l, top, r, b], gray.as_ref(), t.color_tol) else {
+        return BubbleTrace::default();
+    };
+
+    if let Some(fill) = trace_fill(img, [l, top, r, b], median, t) {
+        let rect = fill.rect;
+        let rect = [
+            rect[0].min(bbox[0]),
+            rect[1].min(bbox[1]),
+            rect[2].max(bbox[2]),
+            rect[3].max(bbox[3]),
+        ];
+        return BubbleTrace {
+            rect: Some(rect),
+            outline: Some(fill.outline),
+            room: None,
+            lobes: fill.lobes,
+        };
+    }
+
+    let light = luma(median) >= u32::from(LIGHT_LUMA_MIN);
+    let room = if light {
+        free_room(img, [l, top, r, b], median, t)
+    } else {
+        None
+    };
+    BubbleTrace {
+        rect: None,
+        outline: None,
+        room,
+        lobes: Vec::new(),
+    }
+}
+
+/// Flood-fills the bubble interior around `bbox` and returns its inscribed
+/// rectangle, the bounding box of the fill and its lobes, or `None` when it leaks.
+fn trace_fill(img: &RgbImage, bbox: [u32; 4], median: Rgb<u8>, tune: &TraceTuning) -> Option<Fill> {
+    let (iw, ih) = (img.width(), img.height());
+    let [l, t, r, b] = bbox;
+    let (bw, bh) = (r - l, b - t);
 
     // Search window around `bbox`: wide enough for vertical columns inside
     // wide oval bubbles, capped so borderless text cannot flood the whole page.
@@ -61,28 +139,25 @@ pub fn detect_bubble(img: &RgbImage, bbox: [i32; 4], mask: Option<&Mask>) -> Opt
     let wb = (b + pad_y).min(ih);
     let (ww, wh) = (wr - wl, wb - wt);
 
-    let mut filled = vec![false; (ww * wh) as usize];
-    let mut stack = Vec::with_capacity((bw * bh) as usize);
+    let passable: Vec<bool> = (0..wh)
+        .flat_map(|y| (0..ww).map(move |x| (x, y)))
+        .map(|(x, y)| within_tol(*img.get_pixel(wl + x, wt + y), median, tune.color_tol))
+        .collect();
+    // Dilate the walls once so 1-px gaps in a balloon outline stay sealed.
+    let walls: Vec<bool> = passable.iter().map(|&p| !p).collect();
+    let sealed_walls = dilate(&walls, ww, wh, tune.seal_radius);
+    let open: Vec<bool> = sealed_walls.iter().map(|&w| !w).collect();
 
-    // Seed from background pixels inside `bbox` and allow crossing masked text
-    // strokes inside `bbox` so a vertical column does not split the bubble.
+    let mut filled = vec![false; (ww * wh) as usize];
+    let mut stack = Vec::new();
+    // The whole text box counts as bubble interior; its border seeds the flood.
     for y in t..b {
         for x in l..r {
-            let px = img.get_pixel(x, y);
-            let is_text = gray
-                .as_ref()
-                .is_some_and(|g| mask_at(g, x - l, y - t, bw, bh));
-            if is_text || within_tol(*px, median) {
-                let idx = ((y - wt) * ww + (x - wl)) as usize;
-                if !filled[idx] {
-                    filled[idx] = true;
-                    stack.push((x - wl, y - wt));
-                }
+            filled[((y - wt) * ww + (x - wl)) as usize] = true;
+            if x == l || x + 1 == r || y == t || y + 1 == b {
+                stack.push((x - wl, y - wt));
             }
         }
-    }
-    if stack.is_empty() {
-        return None;
     }
 
     while let Some((wx, wy)) = stack.pop() {
@@ -97,40 +172,386 @@ pub fn detect_bubble(img: &RgbImage, bbox: [i32; 4], mask: Option<&Mask>) -> Opt
                 continue;
             }
             let nidx = (ny * ww + nx) as usize;
-            if filled[nidx] {
-                continue;
-            }
-            let px = img.get_pixel(wl + nx, wt + ny);
-            if within_tol(*px, median) {
+            if !filled[nidx] && open[nidx] {
                 filled[nidx] = true;
                 stack.push((nx, ny));
             }
         }
     }
 
+    // Undo the seal: grow the fill back into originally passable pixels.
+    let grown = dilate(&filled, ww, wh, tune.seal_radius);
+    for (i, f) in filled.iter_mut().enumerate() {
+        *f = *f || (grown[i] && passable[i]);
+    }
+
     if leaked_to_perimeter(&filled, ww, wh, wl > 0, wt > 0, wr < iw, wb < ih) {
+        return None;
+    }
+    let count = filled.iter().filter(|&&f| f).count();
+    let box_area = (bw as f32) * (bh as f32);
+    let count = count as f32;
+    if count > tune.leak_area_max * box_area || count < (1.0 + tune.outside_min) * box_area {
         return None;
     }
 
     let cx = (l + r) / 2 - wl;
-    let cy = (t + b) / 2 - wt;
-    let bl = l - wl;
-    let br = r - wl;
+    let (bl, br) = (l - wl, r - wl);
     let runs = horizontal_runs(&filled, ww, wh, cx, bl, br);
-    let best = best_inscribed_rect(&runs, cy, bw, bh)?;
+    let best = best_inscribed_rect(&runs, [bl, t - wt, br, b - wt], tune.border_inset)?;
 
-    let out = [
+    let rect = [
         (wl + best[0]) as i32,
         (wt + best[1]) as i32,
         (wl + best[2]) as i32,
         (wt + best[3]) as i32,
     ];
-    let out_area = ((out[2] - out[0]) as f32) * ((out[3] - out[1]) as f32);
-    let box_area = (bw as f32) * (bh as f32);
-    if out_area < box_area * MIN_AREA_RATIO {
+    let (mut x0, mut y0, mut x1, mut y1) = (ww, wh, 0, 0);
+    for y in 0..wh {
+        for x in 0..ww {
+            if filled[(y * ww + x) as usize] {
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    let outline = [
+        (wl + x0) as i32,
+        (wt + y0) as i32,
+        (wl + x1) as i32,
+        (wt + y1) as i32,
+    ];
+    let lobes = find_lobes(&filled, ww, wh, [bl, t - wt, br, b - wt], tune)
+        .into_iter()
+        .map(|lobe| LobeTrace {
+            rect: offset(lobe.rect, wl, wt),
+            outline: offset(lobe.outline, wl, wt),
+        })
+        .collect();
+    Some(Fill {
+        rect,
+        outline,
+        lobes,
+    })
+}
+
+fn offset(r: [u32; 4], dx: u32, dy: u32) -> [i32; 4] {
+    [
+        (dx + r[0]) as i32,
+        (dy + r[1]) as i32,
+        (dx + r[2]) as i32,
+        (dy + r[3]) as i32,
+    ]
+}
+
+/// A lobe in window coordinates.
+struct WindowLobe {
+    rect: [u32; 4],
+    outline: [u32; 4],
+}
+
+/// Splits the fill into lobes at narrow waists of its row (stacked) or column
+/// (side by side) width profile. `cover` is the text box in window coordinates.
+/// Empty for a single bubble; otherwise at least two lobes in reading order
+/// (top to bottom, or right to left).
+fn find_lobes(
+    filled: &[bool],
+    ww: u32,
+    wh: u32,
+    cover: [u32; 4],
+    tune: &TraceTuning,
+) -> Vec<WindowLobe> {
+    let rows: Vec<u32> = (0..wh)
+        .map(|y| {
+            let row = (y * ww) as usize;
+            filled[row..row + ww as usize]
+                .iter()
+                .filter(|&&f| f)
+                .count() as u32
+        })
+        .collect();
+    let mut cols = vec![0u32; ww as usize];
+    for y in 0..wh {
+        let row = (y * ww) as usize;
+        for (x, c) in cols.iter_mut().enumerate() {
+            *c += u32::from(filled[row + x]);
+        }
+    }
+    let by_rows = axis_cuts(&rows, tune);
+    let by_cols = axis_cuts(&cols, tune);
+    let (stacked, cuts) = match (by_rows, by_cols) {
+        (None, None) => return Vec::new(),
+        (Some(r), None) => (true, r.cuts),
+        (None, Some(c)) => (false, c.cuts),
+        (Some(r), Some(c)) => {
+            if r.depth <= c.depth {
+                (true, r.cuts)
+            } else {
+                (false, c.cuts)
+            }
+        }
+    };
+    let (start, end) = extent(if stacked { &rows } else { &cols });
+    let mut edges = vec![start];
+    edges.extend(cuts);
+    edges.push(end);
+
+    let mut lobes = Vec::new();
+    for pair in edges.windows(2) {
+        let Some(lobe) = lobe_in_band(filled, ww, wh, cover, (pair[0], pair[1]), stacked, tune)
+        else {
+            return Vec::new();
+        };
+        lobes.push(lobe);
+    }
+    if !stacked {
+        lobes.reverse();
+    }
+    lobes
+}
+
+/// Cut positions of one axis plus the depth (`waist / smaller lobe max`, lower is
+/// deeper) of the first cut.
+struct AxisCuts {
+    cuts: Vec<u32>,
+    depth: f32,
+}
+
+/// First and one-past-last index with a non-zero count.
+fn extent(counts: &[u32]) -> (u32, u32) {
+    let first = counts.iter().position(|&c| c > 0).unwrap_or(0);
+    let last = counts.iter().rposition(|&c| c > 0).map_or(0, |i| i + 1);
+    (first as u32, last as u32)
+}
+
+fn smooth(counts: &[u32]) -> Vec<f32> {
+    let n = counts.len();
+    let radius = PROFILE_SMOOTH as usize;
+    (0..n)
+        .map(|i| {
+            let lo = i.saturating_sub(radius);
+            let hi = (i + radius + 1).min(n);
+            counts[lo..hi].iter().sum::<u32>() as f32 / (hi - lo) as f32
+        })
+        .collect()
+}
+
+fn axis_cuts(counts: &[u32], tune: &TraceTuning) -> Option<AxisCuts> {
+    let (a, b) = extent(counts);
+    if b <= a {
         return None;
     }
-    Some(out)
+    let p = smooth(counts);
+    let ctx = CutContext {
+        p: &p,
+        total: b - a,
+        peak: p[a as usize..b as usize]
+            .iter()
+            .copied()
+            .fold(0.0, f32::max),
+        tune,
+    };
+    let (first, first_depth) = ctx.best_cut(a, b)?;
+    let mut cuts = vec![first];
+    let mut budget = MAX_LOBES - 2;
+    for (lo, hi) in [(a, first), (first, b)] {
+        if budget > 0
+            && let Some((c, _)) = ctx.best_cut(lo, hi)
+        {
+            cuts.push(c);
+            budget -= 1;
+        }
+    }
+    cuts.sort_unstable();
+    Some(AxisCuts {
+        cuts,
+        depth: first_depth,
+    })
+}
+
+struct CutContext<'a> {
+    p: &'a [f32],
+    /// Length of the whole non-empty extent.
+    total: u32,
+    /// Widest value of the whole extent.
+    peak: f32,
+    tune: &'a TraceTuning,
+}
+
+impl CutContext<'_> {
+    /// Deepest valid waist inside `a..b` and its depth.
+    fn best_cut(&self, a: u32, b: u32) -> Option<(u32, f32)> {
+        let min_len = MIN_LOBE_PX.max((self.tune.min_lobe * self.total as f32).ceil() as u32);
+        if b < a + 2 * min_len {
+            return None;
+        }
+        let side_min = LOBE_MIN_WIDTH_SHARE * self.peak;
+        let mut best: Option<(u32, f32)> = None;
+        let mut max_left = 0.0f32;
+        // Running maximum of `p[a..c]`; the right side is a suffix maximum.
+        let mut suffix = vec![0.0f32; (b - a) as usize + 1];
+        for i in (0..(b - a) as usize).rev() {
+            suffix[i] = suffix[i + 1].max(self.p[a as usize + i]);
+        }
+        for c in a..b {
+            if c > a {
+                max_left = max_left.max(self.p[(c - 1) as usize]);
+            }
+            if c - a < min_len || b - c < min_len {
+                continue;
+            }
+            let max_right = suffix[(c - a) as usize];
+            let waist = self.p[c as usize];
+            let smaller = max_left.min(max_right);
+            let limit = self.tune.waist_ratio;
+            if waist < limit * max_left
+                && waist < limit * max_right
+                && max_left >= side_min
+                && max_right >= side_min
+            {
+                let depth = waist / smaller;
+                if best.is_none_or(|(_, d)| depth < d) {
+                    best = Some((c, depth));
+                }
+            }
+        }
+        best
+    }
+}
+
+/// One lobe: the fill masked to the band `s..e` (rows if `stacked`, else columns).
+fn lobe_in_band(
+    filled: &[bool],
+    ww: u32,
+    wh: u32,
+    cover: [u32; 4],
+    (s, e): (u32, u32),
+    stacked: bool,
+    tune: &TraceTuning,
+) -> Option<WindowLobe> {
+    let mut masked = vec![false; filled.len()];
+    let (mut x0, mut y0, mut x1, mut y1) = (ww, wh, 0, 0);
+    // Widest row (stacked) or column in the band, as (count, line index).
+    let mut widest: (u32, u32) = (0, 0);
+    let mut line_counts = vec![0u32; (if stacked { wh } else { ww }) as usize];
+    for y in 0..wh {
+        for x in 0..ww {
+            let inside = if stacked {
+                y >= s && y < e
+            } else {
+                x >= s && x < e
+            };
+            let idx = (y * ww + x) as usize;
+            if inside && filled[idx] {
+                masked[idx] = true;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+                let line = if stacked { y } else { x } as usize;
+                line_counts[line] += 1;
+                if line_counts[line] > widest.0 {
+                    widest = (line_counts[line], line as u32);
+                }
+            }
+        }
+    }
+    if x1 <= x0 {
+        return None;
+    }
+    let outline = [x0, y0, x1, y1];
+    let mut lobe_cover = if stacked {
+        [cover[0], cover[1].max(s), cover[2], cover[3].min(e)]
+    } else {
+        [cover[0].max(s), cover[1], cover[2].min(e), cover[3]]
+    };
+    if lobe_cover[2] <= lobe_cover[0] || lobe_cover[3] <= lobe_cover[1] {
+        // The text box misses this lobe: cover a point at its widest line instead.
+        let line = widest.1;
+        lobe_cover = if stacked {
+            let cx = (x0 + x1) / 2;
+            [cx, line, cx + 1, line + 1]
+        } else {
+            let cy = (y0 + y1) / 2;
+            [line, cy, line + 1, cy + 1]
+        };
+    }
+    let cx = (lobe_cover[0] + lobe_cover[2]) / 2;
+    let runs = horizontal_runs(&masked, ww, wh, cx, lobe_cover[0], lobe_cover[2]);
+    let rect = best_inscribed_rect(&runs, lobe_cover, tune.border_inset)?;
+    Some(WindowLobe { rect, outline })
+}
+
+/// Marks every pixel within `radius` (8-neighbourhood, square) of a set pixel.
+fn dilate(src: &[bool], ww: u32, wh: u32, radius: u32) -> Vec<bool> {
+    let mut out = vec![false; src.len()];
+    for y in 0..wh {
+        for x in 0..ww {
+            if !src[(y * ww + x) as usize] {
+                continue;
+            }
+            for ny in y.saturating_sub(radius)..=(y + radius).min(wh - 1) {
+                for nx in x.saturating_sub(radius)..=(x + radius).min(ww - 1) {
+                    out[(ny * ww + nx) as usize] = true;
+                }
+            }
+        }
+    }
+    out
+}
+
+fn luma(c: Rgb<u8>) -> u32 {
+    (u32::from(c[0]) * 299 + u32::from(c[1]) * 587 + u32::from(c[2]) * 114) / 1000
+}
+
+/// Grows `bbox` left and right (never vertically) over plain background, up to
+/// `room_max_aspect` of its height, and keeps a margin on the grown sides.
+fn free_room(
+    img: &RgbImage,
+    bbox: [u32; 4],
+    median: Rgb<u8>,
+    tune: &TraceTuning,
+) -> Option<[i32; 4]> {
+    let iw = img.width();
+    let [l, t, r, b] = bbox;
+    let max_total = ((b - t) as f32 * tune.room_max_aspect) as u32;
+    let clean = |x: u32| {
+        let ok = (t..b)
+            .filter(|&y| within_tol(*img.get_pixel(x, y), median, tune.color_tol))
+            .count();
+        (ok as f32) >= tune.room_clean * ((b - t) as f32)
+    };
+    let (mut gl, mut gr) = (0u32, 0u32);
+    let (mut left_open, mut right_open) = (true, true);
+    while (r - l) + gl + gr < max_total && (left_open || right_open) {
+        if left_open {
+            if l > gl && clean(l - gl - 1) {
+                gl += 1;
+            } else {
+                left_open = false;
+            }
+            if (r - l) + gl + gr >= max_total {
+                break;
+            }
+        }
+        if right_open {
+            if r + gr < iw && clean(r + gr) {
+                gr += 1;
+            } else {
+                right_open = false;
+            }
+        }
+    }
+    let (gl, gr) = (
+        gl.saturating_sub(tune.border_inset),
+        gr.saturating_sub(tune.border_inset),
+    );
+    if gl == 0 && gr == 0 {
+        return None;
+    }
+    Some([(l - gl) as i32, t as i32, (r + gr) as i32, b as i32])
 }
 
 fn mask_at(g: &GrayImage, rx: u32, ry: u32, bw: u32, bh: u32) -> bool {
@@ -143,13 +564,18 @@ fn mask_at(g: &GrayImage, rx: u32, ry: u32, bw: u32, bh: u32) -> bool {
     g.get_pixel(mx, my)[0] > 0
 }
 
-fn within_tol(px: Rgb<u8>, median: Rgb<u8>) -> bool {
-    px[0].abs_diff(median[0]) <= COLOR_TOL
-        && px[1].abs_diff(median[1]) <= COLOR_TOL
-        && px[2].abs_diff(median[2]) <= COLOR_TOL
+fn within_tol(px: Rgb<u8>, median: Rgb<u8>, tol: u8) -> bool {
+    px[0].abs_diff(median[0]) <= tol
+        && px[1].abs_diff(median[1]) <= tol
+        && px[2].abs_diff(median[2]) <= tol
 }
 
-fn sample_bubble_bg(img: &RgbImage, bbox: [u32; 4], gray: Option<&GrayImage>) -> Option<Rgb<u8>> {
+fn sample_bubble_bg(
+    img: &RgbImage,
+    bbox: [u32; 4],
+    gray: Option<&GrayImage>,
+    tol: u8,
+) -> Option<Rgb<u8>> {
     let [l, t, r, b] = bbox;
     let (bw, bh) = (r - l, b - t);
     let mut rs = Vec::new();
@@ -190,7 +616,7 @@ fn sample_bubble_bg(img: &RgbImage, bbox: [u32; 4], gray: Option<&GrayImage>) ->
         .iter()
         .zip(gs.iter())
         .zip(bs.iter())
-        .filter(|&((&r, &g), &b)| within_tol(Rgb([r, g, b]), median))
+        .filter(|&((&r, &g), &b)| within_tol(Rgb([r, g, b]), median, tol))
         .count();
     if (matching as f32) < (rs.len() as f32) * UNIFORM_MIN {
         return None;
@@ -279,44 +705,48 @@ fn horizontal_runs(
         .collect()
 }
 
-fn best_inscribed_rect(runs: &[Option<(u32, u32)>], cy: u32, bw: u32, bh: u32) -> Option<[u32; 4]> {
+/// Largest rectangle inside the per-row `runs` that contains `cover`
+/// (`[l, t, r, b]` in window coordinates), inset by `inset` per side
+/// without cutting into `cover`.
+fn best_inscribed_rect(
+    runs: &[Option<(u32, u32)>],
+    cover: [u32; 4],
+    inset: u32,
+) -> Option<[u32; 4]> {
+    let [cl, ct, cr, cb] = cover;
     let wh = runs.len() as u32;
-    let min_w = bw.min(40);
-    let min_h = (bh * 3 / 4).clamp(16, 48);
     let mut best_area = 0u32;
     let mut best: Option<[u32; 4]> = None;
 
-    for y0 in 0..wh {
+    for y0 in 0..=ct.min(wh.saturating_sub(1)) {
         let Some((mut rl, mut rr)) = runs[y0 as usize] else {
             continue;
         };
+        if rl > cl || rr < cr {
+            continue;
+        }
         for y1 in (y0 + 1)..=wh {
-            let Some((cl, cr)) = runs[(y1 - 1) as usize] else {
+            let Some((rowl, rowr)) = runs[(y1 - 1) as usize] else {
                 break;
             };
-            rl = rl.max(cl);
-            rr = rr.min(cr);
-            if rr <= rl + 2 * BORDER_INSET {
+            rl = rl.max(rowl);
+            rr = rr.min(rowr);
+            if rl > cl || rr < cr {
                 break;
             }
-            // Keep the rectangle anchored over the text block's vertical centre.
-            if y1 <= cy || y0 > cy {
+            if y1 < cb {
                 continue;
             }
-            let iw = rr - rl - 2 * BORDER_INSET;
-            let ih = (y1 - y0).saturating_sub(2 * BORDER_INSET);
-            if iw < min_w || ih < min_h {
-                continue;
-            }
-            let area = iw * ih;
+            let rect = [
+                (rl + inset).min(cl),
+                (y0 + inset).min(ct),
+                (rr.saturating_sub(inset)).max(cr),
+                (y1.saturating_sub(inset)).max(cb),
+            ];
+            let area = (rect[2] - rect[0]) * (rect[3] - rect[1]);
             if area > best_area {
                 best_area = area;
-                best = Some([
-                    rl + BORDER_INSET,
-                    y0 + BORDER_INSET,
-                    rr - BORDER_INSET,
-                    y1 - BORDER_INSET,
-                ]);
+                best = Some(rect);
             }
         }
     }
@@ -369,7 +799,9 @@ mod tests {
         }
         let bbox = [138, 88, 162, 212];
         let mask = text_mask(bbox, 145, 155, 90, 210);
-        let bubble = detect_bubble(&img, bbox, Some(&mask)).expect("bubble detected");
+        let bubble = trace_bubble(&img, bbox, Some(&mask), &TraceTuning::default())
+            .rect
+            .expect("bubble detected");
         assert!(
             bubble[2] - bubble[0] >= 100,
             "expected wide bubble width, got {bubble:?}"
@@ -382,7 +814,10 @@ mod tests {
     fn returns_none_on_borderless_open_background() {
         let img = RgbImage::from_pixel(500, 500, Rgb([250, 250, 250]));
         let bbox = [230, 180, 270, 320];
-        assert_eq!(detect_bubble(&img, bbox, None), None);
+        assert_eq!(
+            trace_bubble(&img, bbox, None, &TraceTuning::default()).rect,
+            None
+        );
     }
 
     #[test]
@@ -394,7 +829,10 @@ mod tests {
             }
         }
         let bbox = [138, 88, 162, 212];
-        assert_eq!(detect_bubble(&img, bbox, None), None);
+        assert_eq!(
+            trace_bubble(&img, bbox, None, &TraceTuning::default()).rect,
+            None
+        );
     }
 
     #[test]
@@ -408,7 +846,10 @@ mod tests {
             }
         }
         let bbox = [138, 88, 162, 212];
-        assert_eq!(detect_bubble(&skin, bbox, None), None);
+        assert_eq!(
+            trace_bubble(&skin, bbox, None, &TraceTuning::default()).rect,
+            None
+        );
     }
 
     #[test]
@@ -421,8 +862,11 @@ mod tests {
         }
         let bbox = [104, 65, 136, 235];
         let mask = text_mask(bbox, 115, 125, 70, 230);
-        let bubble = detect_bubble(&img, bbox, Some(&mask)).expect("narrow balloon detected");
-        assert!(bubble[2] - bubble[0] >= 40, "got {bubble:?}");
+        let bubble = trace_bubble(&img, bbox, Some(&mask), &TraceTuning::default())
+            .rect
+            .expect("narrow balloon detected");
+        assert!(bubble[2] - bubble[0] >= 32, "got {bubble:?}");
+        assert!(bubble[0] <= 104 && bubble[2] >= 136);
     }
 
     #[test]
@@ -435,7 +879,10 @@ mod tests {
             }
         }
         let bbox = [100, 60, 140, 180];
-        assert_eq!(detect_bubble(&img, bbox, None), None);
+        assert_eq!(
+            trace_bubble(&img, bbox, None, &TraceTuning::default()).rect,
+            None
+        );
     }
 
     #[test]
@@ -446,5 +893,353 @@ mod tests {
         filled[9..18].fill(true);
         let runs = horizontal_runs(&filled, 20, 1, 12, 4, 15);
         assert_eq!(runs[0], Some((9, 18)));
+    }
+
+    fn contains(outer: [i32; 4], inner: [i32; 4]) -> bool {
+        outer[0] <= inner[0] && outer[1] <= inner[1] && outer[2] >= inner[2] && outer[3] >= inner[3]
+    }
+
+    fn fill_rect(img: &mut RgbImage, r: [u32; 4], v: u8) {
+        for y in r[1]..r[3] {
+            for x in r[0]..r[2] {
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+    }
+
+    #[test]
+    fn rect_contains_box_in_wide_oval() {
+        let img = draw_oval_bubble(300, 300, 150, 150, 90, 110);
+        let bbox = [138, 88, 162, 212];
+        let tr = trace_bubble(&img, bbox, None, &TraceTuning::default());
+        let rect = tr.rect.expect("bubble");
+        assert!(contains(rect, bbox), "{rect:?}");
+        assert!(rect[2] - rect[0] >= 2 * (bbox[2] - bbox[0]), "{rect:?}");
+        assert!(contains(tr.outline.expect("outline"), rect));
+        assert_eq!(tr.room, None);
+    }
+
+    #[test]
+    fn glyph_edges_outside_mask_do_not_split_rows() {
+        let mut img = draw_oval_bubble(300, 300, 150, 150, 90, 110);
+        let bbox = [138, 88, 162, 212];
+        // Grey glyph pixels the mask does not cover, across several rows.
+        for y in (92..208).step_by(3) {
+            for x in 141..159 {
+                img.put_pixel(x, y, Rgb([128, 128, 128]));
+            }
+        }
+        let mask = text_mask(bbox, 145, 155, 90, 210);
+        let rect = trace_bubble(&img, bbox, Some(&mask), &TraceTuning::default())
+            .rect
+            .expect("bubble");
+        assert!(contains(rect, bbox), "{rect:?}");
+        assert!(rect[2] - rect[0] > bbox[2] - bbox[0] + 20, "{rect:?}");
+    }
+
+    #[test]
+    fn two_lobe_bubble_spans_both() {
+        let mut img = RgbImage::from_pixel(300, 500, Rgb([20, 20, 20]));
+        for (cy, ry) in [(140, 110), (330, 110)] {
+            for y in 0..500u32 {
+                for x in 0..300u32 {
+                    let dx = (x as f32 - 150.0) / 100.0;
+                    let dy = (y as f32 - cy as f32) / ry as f32;
+                    let d2 = dx * dx + dy * dy;
+                    if d2 <= 0.92 {
+                        img.put_pixel(x, y, Rgb([250, 250, 250]));
+                    } else if d2 <= 1.05 && img.get_pixel(x, y)[0] < 100 {
+                        img.put_pixel(x, y, Rgb([10, 10, 10]));
+                    }
+                }
+            }
+        }
+        // Waist: the ellipses overlap around y=235; find its width.
+        let waist = (0..300u32)
+            .filter(|&x| img.get_pixel(x, 235)[0] > 200)
+            .count() as i32;
+        let bbox = [140, 100, 160, 370];
+        let rect = trace_bubble(&img, bbox, None, &TraceTuning::default())
+            .rect
+            .expect("bubble");
+        assert!(contains(rect, bbox), "{rect:?}");
+        assert!(rect[2] - rect[0] <= waist, "{rect:?} waist {waist}");
+        let lobes = trace_bubble(&img, bbox, None, &TraceTuning::default()).lobes;
+        assert_eq!(lobes.len(), 2, "{lobes:?}");
+    }
+
+    /// White ellipses `(cx, cy, rx, ry)` with a dark outline on a dark page.
+    fn draw_ellipses(w: u32, h: u32, ellipses: &[(f32, f32, f32, f32)]) -> RgbImage {
+        let d2 = |x: u32, y: u32, e: &(f32, f32, f32, f32)| {
+            let dx = (x as f32 - e.0) / e.2;
+            let dy = (y as f32 - e.1) / e.3;
+            dx * dx + dy * dy
+        };
+        let mut img = RgbImage::from_pixel(w, h, Rgb([20, 20, 20]));
+        for y in 0..h {
+            for x in 0..w {
+                if ellipses.iter().any(|e| d2(x, y, e) <= 0.92) {
+                    img.put_pixel(x, y, Rgb([250, 250, 250]));
+                }
+            }
+        }
+        img
+    }
+
+    /// Two ellipses 280 wide and 300 tall, stacked; the waist is about 160 px wide at y=285.
+    fn stacked_fixture() -> (RgbImage, [i32; 4]) {
+        (
+            draw_ellipses(
+                320,
+                570,
+                &[(160.0, 170.0, 140.0, 150.0), (160.0, 400.0, 140.0, 150.0)],
+            ),
+            [110, 120, 210, 450],
+        )
+    }
+
+    #[test]
+    fn stacked_two_lobes_split_at_waist() {
+        let (img, bbox) = stacked_fixture();
+        let tr = trace_bubble(&img, bbox, None, &TraceTuning::default());
+        assert_eq!(tr.lobes.len(), 2, "{:?}", tr.lobes);
+        let (top, bottom) = (tr.lobes[0], tr.lobes[1]);
+        assert!(top.outline[3].abs_diff(285) <= 10, "{top:?}");
+        assert!(bottom.outline[1].abs_diff(285) <= 10, "{bottom:?}");
+        assert!(top.outline[1] < bottom.outline[1]);
+        // Each rect stays inside its own ellipse (and so inside its outline).
+        assert!(contains(top.outline, top.rect) && contains(bottom.outline, bottom.rect));
+        assert!(
+            top.rect[3] <= 295 && bottom.rect[1] >= 275,
+            "{top:?} {bottom:?}"
+        );
+        assert!(top.rect[2] - top.rect[0] > bbox[2] - bbox[0]);
+    }
+
+    #[test]
+    fn side_by_side_two_lobes_right_first() {
+        let img = draw_ellipses(
+            570,
+            320,
+            &[(170.0, 160.0, 150.0, 140.0), (400.0, 160.0, 150.0, 140.0)],
+        );
+        let bbox = [120, 110, 450, 210];
+        let tr = trace_bubble(&img, bbox, None, &TraceTuning::default());
+        assert_eq!(tr.lobes.len(), 2, "{:?}", tr.lobes);
+        let (right, left) = (tr.lobes[0], tr.lobes[1]);
+        assert!(right.outline[0] > left.outline[0], "{right:?} {left:?}");
+        assert!(right.outline[0].abs_diff(285) <= 10, "{right:?}");
+        assert!(left.outline[2].abs_diff(285) <= 10, "{left:?}");
+    }
+
+    #[test]
+    fn dented_single_bubble_does_not_split() {
+        let mut img = draw_ellipses(320, 340, &[(160.0, 170.0, 140.0, 150.0)]);
+        // Notch: the middle band is cut to 80% of the widest row.
+        for y in 150..200 {
+            for x in 0..320 {
+                if (x as f32 - 160.0).abs() > 107.0 {
+                    img.put_pixel(x, y, Rgb([10, 10, 10]));
+                }
+            }
+        }
+        let tr = trace_bubble(&img, [110, 120, 210, 220], None, &TraceTuning::default());
+        assert!(tr.rect.is_some());
+        assert!(tr.lobes.is_empty(), "{:?}", tr.lobes);
+    }
+
+    #[test]
+    fn tail_is_not_a_lobe() {
+        let mut img = draw_ellipses(320, 460, &[(160.0, 170.0, 140.0, 150.0)]);
+        for y in 280..420u32 {
+            let half = 40.0 * (420 - y) as f32 / 140.0;
+            for x in 0..320u32 {
+                if (x as f32 - 160.0).abs() <= half {
+                    img.put_pixel(x, y, Rgb([250, 250, 250]));
+                }
+            }
+        }
+        let tr = trace_bubble(&img, [110, 120, 210, 220], None, &TraceTuning::default());
+        assert!(tr.rect.is_some());
+        assert!(tr.lobes.is_empty(), "{:?}", tr.lobes);
+    }
+
+    #[test]
+    fn waist_ratio_knob_controls_split() {
+        let (img, bbox) = stacked_fixture();
+        let tune = TraceTuning {
+            waist_ratio: 0.40,
+            ..TraceTuning::default()
+        };
+        let tr = trace_bubble(&img, bbox, None, &tune);
+        assert!(tr.rect.is_some());
+        assert!(tr.lobes.is_empty(), "{:?}", tr.lobes);
+    }
+
+    #[test]
+    fn bubble_cut_by_panel_border() {
+        let mut img = draw_oval_bubble(300, 300, 150, 150, 90, 110);
+        fill_rect(&mut img, [0, 215, 300, 222], 10);
+        let bbox = [138, 100, 162, 200];
+        let rect = trace_bubble(&img, bbox, None, &TraceTuning::default())
+            .rect
+            .expect("bubble");
+        assert!(contains(rect, bbox), "{rect:?}");
+        assert!(rect[3] < 215, "{rect:?}");
+    }
+
+    #[test]
+    fn cut_by_page_edge() {
+        let img = draw_oval_bubble(300, 300, 150, 280, 100, 110);
+        let bbox = [138, 200, 162, 290];
+        let rect = trace_bubble(&img, bbox, None, &TraceTuning::default())
+            .rect
+            .expect("bubble");
+        assert!(contains(rect, bbox), "{rect:?}");
+    }
+
+    #[test]
+    fn borderless_text_on_white_gets_room() {
+        let img = RgbImage::from_pixel(500, 500, Rgb([250, 250, 250]));
+        let bbox = [230, 180, 270, 320];
+        let tr = trace_bubble(&img, bbox, None, &TraceTuning::default());
+        assert_eq!(tr.rect, None);
+        let room = tr.room.expect("room");
+        assert!(contains(room, bbox));
+        assert!(room[2] - room[0] > 40, "{room:?}");
+        assert!(
+            (room[2] - room[0]) as f32 <= 0.75 * 140.0,
+            "wider than 0.75 x height: {room:?}"
+        );
+        assert_eq!((room[1], room[3]), (180, 320));
+    }
+
+    #[test]
+    fn text_on_art_gets_no_room() {
+        let mut img = RgbImage::new(240, 240);
+        for y in 0..240 {
+            for x in 0..240 {
+                let v = if (x + y) % 2 == 0 { 30 } else { 220 };
+                img.put_pixel(x, y, Rgb([v, v, v]));
+            }
+        }
+        let tr = trace_bubble(&img, [100, 60, 140, 180], None, &TraceTuning::default());
+        assert_eq!(tr, BubbleTrace::default());
+        let mid = RgbImage::from_pixel(240, 240, Rgb([120, 120, 120]));
+        assert_eq!(
+            trace_bubble(&mid, [100, 60, 140, 180], None, &TraceTuning::default()),
+            BubbleTrace::default()
+        );
+    }
+
+    #[test]
+    fn narration_strip_at_page_edge() {
+        let mut img = RgbImage::from_pixel(200, 400, Rgb([250, 250, 250]));
+        fill_rect(&mut img, [100, 0, 108, 400], 10);
+        // Dark panel to the left of the line.
+        fill_rect(&mut img, [0, 0, 100, 400], 60);
+        let bbox = [140, 100, 170, 300];
+        let rect = trace_bubble(&img, bbox, None, &TraceTuning::default())
+            .rect
+            .expect("strip");
+        assert!(contains(rect, bbox), "{rect:?}");
+        assert!(rect[0] >= 108, "{rect:?}");
+    }
+
+    #[test]
+    fn best_inscribed_rect_requires_cover() {
+        // Rows 0..4 are wide (area 4*60) but the cover rows 4..8 are narrow.
+        let mut runs = vec![Some((0, 60)); 4];
+        runs.extend(vec![Some((20, 40)); 4]);
+        let rect = best_inscribed_rect(&runs, [25, 4, 35, 8], 4).expect("rect");
+        assert!(rect[0] <= 25 && rect[2] >= 35 && rect[1] <= 4 && rect[3] >= 8);
+        assert!(rect[2] - rect[0] <= 20, "{rect:?}");
+    }
+
+    /// Prints the traced rects for three boxes of a real page (`FUKIDASHI_REAL_PAGE`).
+    /// With `FUKIDASHI_REAL_RESULT` (the page's cached OCR JSON) the real text masks
+    /// are used too, as in production; without a mask the heavy ink of id4 skews
+    /// the background estimate, so only id5 and id3 are asserted then.
+    #[test]
+    #[ignore = "needs a real page image via FUKIDASHI_REAL_PAGE"]
+    fn real_page_bubbles() {
+        let Ok(path) = std::env::var("FUKIDASHI_REAL_PAGE") else {
+            eprintln!("FUKIDASHI_REAL_PAGE not set, skipping");
+            return;
+        };
+        let bytes = std::fs::read(path).expect("read page");
+        let img = image::load_from_memory(&bytes)
+            .expect("decode page")
+            .to_rgb8();
+        let boxes = [
+            (5, [86, 1196, 224, 1793]),
+            (3, [568, 556, 610, 863]),
+            (4, [1265, 1106, 1307, 1566]),
+        ];
+        let result: Option<serde_json::Value> =
+            std::env::var("FUKIDASHI_REAL_RESULT").ok().map(|p| {
+                serde_json::from_slice(&std::fs::read(p).expect("read result")).expect("json")
+            });
+        for (id, bbox) in boxes {
+            let plain = trace_bubble(&img, bbox, None, &TraceTuning::default());
+            eprintln!("id{id} no mask {plain:?}");
+            let mask = result.as_ref().and_then(|v| {
+                let r = v["regions"].as_array()?.iter().find(|r| r["id"] == id)?;
+                serde_json::from_value::<Mask>(r["mask"].clone()).ok()
+            });
+            let traced = mask
+                .as_ref()
+                .map(|m| trace_bubble(&img, bbox, Some(m), &TraceTuning::default()));
+            if let Some(t) = &traced {
+                eprintln!("id{id} masked  {t:?}");
+            }
+            let t = traced.unwrap_or(plain);
+            if id == 4 && result.is_none() {
+                continue;
+            }
+            let rect = t.rect.unwrap_or_else(|| panic!("id{id} bubble"));
+            assert!(contains(rect, bbox), "id{id} {rect:?}");
+            match id {
+                5 => assert!(rect[2] <= 230, "id5 {rect:?}"),
+                3 => assert!(rect[2] - rect[0] >= 120, "id3 {rect:?}"),
+                _ => {}
+            }
+        }
+    }
+
+    /// Traces id5 of the real page: two lobes split at the waist near y=1440.
+    /// With `FUKIDASHI_REAL_RESULT` it also prints which detector lines fall in each lobe.
+    #[test]
+    #[ignore = "needs a real page image via FUKIDASHI_REAL_PAGE"]
+    fn real_page_lobes() {
+        let Ok(path) = std::env::var("FUKIDASHI_REAL_PAGE") else {
+            eprintln!("FUKIDASHI_REAL_PAGE not set, skipping");
+            return;
+        };
+        let bytes = std::fs::read(path).expect("read page");
+        let img = image::load_from_memory(&bytes)
+            .expect("decode page")
+            .to_rgb8();
+        let tr = trace_bubble(&img, [86, 1196, 224, 1793], None, &TraceTuning::default());
+        eprintln!("id5 {tr:?}");
+        assert_eq!(tr.lobes.len(), 2, "{:?}", tr.lobes);
+        let (top, bottom) = (tr.lobes[0], tr.lobes[1]);
+        assert!(
+            (1400..=1480).contains(&top.outline[3]) && (1400..=1480).contains(&bottom.outline[1]),
+            "{top:?} {bottom:?}"
+        );
+        if let Ok(p) = std::env::var("FUKIDASHI_REAL_RESULT") {
+            let v: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(p).expect("read result")).expect("json");
+            let region = v["regions"]
+                .as_array()
+                .and_then(|rs| rs.iter().find(|r| r["id"] == 5))
+                .expect("id5");
+            for line in region["lines"].as_array().expect("lines") {
+                let cy = (line[1].as_i64().unwrap_or(0) + line[3].as_i64().unwrap_or(0)) / 2;
+                let lobe = usize::from(cy as i32 >= top.outline[3]);
+                eprintln!("line {line} -> lobe {lobe}");
+            }
+        }
     }
 }

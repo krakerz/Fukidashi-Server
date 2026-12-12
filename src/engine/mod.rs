@@ -18,6 +18,7 @@ use anyhow::{Context, Result};
 use image::{DynamicImage, RgbImage, imageops};
 use serde::{Deserialize, Serialize};
 
+use self::bubble::{BubbleTrace, LobeTrace};
 use self::detector::Detector;
 use self::device::Provider;
 use self::geom::BBox;
@@ -25,11 +26,12 @@ use self::mask::Mask;
 use self::order::{is_vertical, lines_in, reading_order};
 use self::recognizer::Recognizer;
 use crate::config::Device;
+use crate::layout::{SharedLayout, TraceTuning};
 use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 6;
+pub const OCR_VERSION: u32 = 8;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;
@@ -51,9 +53,32 @@ pub struct Region {
     /// Text pixels inside `bbox`; absent when none were found.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mask: Option<Mask>,
-    /// Inscribed rectangle of the surrounding speech bubble, when detected.
+    /// Inscribed rectangle of the surrounding speech bubble, when detected; contains `bbox`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bubble: Option<[i32; 4]>,
+    /// Bounding box of the traced bubble interior (only with `bubble`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outline: Option<[i32; 4]>,
+    /// Without a bubble: the text box widened over plain light background only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<[i32; 4]>,
+    /// Lobes of a joined bubble with their own source text, in reading order (at least 2, or empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lobes: Vec<Lobe>,
+}
+
+/// One lobe of a joined bubble. Boxes are `[l, t, r, b]` in source-image pixels.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Lobe {
+    /// Union of the region's lines inside this lobe.
+    #[serde(rename = "box")]
+    pub bbox: [i32; 4],
+    /// Inscribed rectangle of the lobe.
+    pub bubble: [i32; 4],
+    /// Bounding box of the lobe's traced interior.
+    pub outline: [i32; 4],
+    /// Source text read from this lobe's lines.
+    pub text: String,
 }
 
 /// Result of one page, exactly as the HTTP API returns it.
@@ -63,6 +88,9 @@ pub struct PageResult {
     pub w: u32,
     pub h: u32,
     pub ocr_version: u32,
+    /// Hash of non-default tracing settings; a cached result only counts when it matches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tuning: Option<String>,
     pub ms: u64,
     pub regions: Vec<Region>,
     pub error: Option<String>,
@@ -76,6 +104,7 @@ impl PageResult {
             w: 0,
             h: 0,
             ocr_version: OCR_VERSION,
+            tuning: None,
             ms: 0,
             regions: Vec::new(),
             error: Some(code.to_owned()),
@@ -91,6 +120,10 @@ pub trait PageRecognizer: Send + Sync {
     /// Inference failed.
     fn recognize(&self, img: &DynamicImage) -> Result<PageResult>;
     fn ocr_version(&self) -> u32;
+    /// Key of the current tracing settings (`None` at defaults); see [`PageResult::tuning`].
+    fn tuning_key(&self) -> Option<String> {
+        None
+    }
     /// Name of the execution provider in use.
     fn device(&self) -> &str;
 }
@@ -147,6 +180,7 @@ impl Pipeline {
         &mut self,
         img: &RgbImage,
         index: usize,
+        tuning: &TraceTuning,
         mut on_crop: Option<CropHook<'_>>,
     ) -> Result<(PageResult, Stats)> {
         let start = Instant::now();
@@ -176,16 +210,21 @@ impl Pipeline {
                 .seg
                 .as_ref()
                 .and_then(|seg| seg.region_mask(&bbox.map(|v| v as f32)));
-            let bubble = bubble::detect_bubble(img, bbox, mask.as_ref());
+            let trace = bubble::trace_bubble(img, bbox, mask.as_ref(), tuning);
+            let vertical = is_vertical(&block.bbox, &lines);
+            let lobes = self.read_lobes(img, &trace, &lines, vertical)?;
             regions.push(Region {
                 id: regions.len() + 1,
                 bbox,
-                vertical: is_vertical(&block.bbox, &lines),
+                vertical,
                 text: rec.text,
                 conf: rec.conf,
                 lines: lines.iter().map(round_box).collect(),
                 mask,
-                bubble,
+                bubble: trace.rect,
+                outline: trace.outline,
+                room: trace.room,
+                lobes,
             });
         }
         let stats = Stats {
@@ -198,18 +237,124 @@ impl Pipeline {
             w: img.width(),
             h: img.height(),
             ocr_version: OCR_VERSION,
+            tuning: None,
             ms: u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             regions,
             error: None,
         };
         Ok((result, stats))
     }
+
+    /// Reads each lobe of a joined bubble from its own lines. Empty (no split) when
+    /// the bubble has no lobes, a line cannot be assigned to one lobe, or a lobe's
+    /// text is empty.
+    fn read_lobes(
+        &mut self,
+        img: &RgbImage,
+        trace: &BubbleTrace,
+        lines: &[BBox],
+        vertical: bool,
+    ) -> Result<Vec<Lobe>> {
+        let Some(groups) = assign_lines(&trace.lobes, lines) else {
+            return Ok(Vec::new());
+        };
+        let mut lobes = Vec::with_capacity(groups.len());
+        for (lobe, group) in trace.lobes.iter().zip(&groups) {
+            let union = union_box(group);
+            let text = self
+                .recognizer
+                .recognise(&crop_block(img, &union))?
+                .text
+                .trim()
+                .to_owned();
+            if text.is_empty() {
+                return Ok(Vec::new());
+            }
+            lobes.push(Lobe {
+                bbox: round_box(&union),
+                bubble: lobe.rect,
+                outline: lobe.outline,
+                text,
+            });
+        }
+        // Lobes come out top to bottom or right to left; horizontal text reads
+        // side-by-side lobes left to right.
+        if !vertical && !is_stacked(&trace.lobes) {
+            lobes.reverse();
+        }
+        Ok(lobes)
+    }
+}
+
+/// Whether the lobes sit one above the other (else side by side).
+fn is_stacked(lobes: &[LobeTrace]) -> bool {
+    let (first, last) = (lobes[0].outline, lobes[lobes.len() - 1].outline);
+    let dx = (first[0] + first[2] - last[0] - last[2]).abs();
+    let dy = (first[1] + first[3] - last[1] - last[3]).abs();
+    dy >= dx
+}
+
+/// Share of a line's length along the split axis that may reach into another lobe.
+const LINE_SPILL_MAX: f32 = 0.25;
+
+/// Groups `lines` by the lobe whose outline holds the line centre. `None` when
+/// there are fewer than two lobes, a lobe gets no line, or a line crosses into
+/// another lobe's band by more than [`LINE_SPILL_MAX`] of its length.
+fn assign_lines(lobes: &[LobeTrace], lines: &[BBox]) -> Option<Vec<Vec<BBox>>> {
+    if lobes.len() < 2 {
+        return None;
+    }
+    let stacked = is_stacked(lobes);
+    let mut groups = vec![Vec::new(); lobes.len()];
+    for line in lines {
+        let (cx, cy) = geom::center(line);
+        let owner = lobes.iter().position(|l| {
+            let o = l.outline.map(|v| v as f32);
+            cx >= o[0] && cx <= o[2] && cy >= o[1] && cy <= o[3]
+        })?;
+        let (lo, hi) = if stacked {
+            (line[1], line[3])
+        } else {
+            (line[0], line[2])
+        };
+        let len = (hi - lo).max(1.0);
+        for other in lobes
+            .iter()
+            .enumerate()
+            .filter_map(|(k, o)| (k != owner).then_some(o))
+        {
+            let (s, e) = if stacked {
+                (other.outline[1] as f32, other.outline[3] as f32)
+            } else {
+                (other.outline[0] as f32, other.outline[2] as f32)
+            };
+            if (hi.min(e) - lo.max(s)).max(0.0) > LINE_SPILL_MAX * len {
+                return None;
+            }
+        }
+        groups[owner].push(*line);
+    }
+    groups.iter().all(|g| !g.is_empty()).then_some(groups)
+}
+
+fn union_box(boxes: &[BBox]) -> BBox {
+    boxes
+        .iter()
+        .fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |u, b| {
+            [
+                u[0].min(b[0]),
+                u[1].min(b[1]),
+                u[2].max(b[2]),
+                u[3].max(b[3]),
+            ]
+        })
 }
 
 /// The real engine: one pipeline behind a lock, so pages run one at a time.
 pub struct Engine {
     pipeline: Mutex<Pipeline>,
     provider: Provider,
+    layout: SharedLayout,
 }
 
 impl Engine {
@@ -217,12 +362,18 @@ impl Engine {
     ///
     /// # Errors
     /// See [`Pipeline::load`].
-    pub fn load(models_dir: &Path, device: Device, threads: Option<usize>) -> Result<Self> {
+    pub fn load(
+        models_dir: &Path,
+        device: Device,
+        threads: Option<usize>,
+        layout: SharedLayout,
+    ) -> Result<Self> {
         let threads = threads.unwrap_or_else(default_threads);
         let (pipeline, provider) = Pipeline::load(models_dir, device, threads, BEAMS)?;
         Ok(Self {
             pipeline: Mutex::new(pipeline),
             provider,
+            layout,
         })
     }
 }
@@ -238,7 +389,14 @@ impl PageRecognizer for Engine {
     fn recognize(&self, img: &DynamicImage) -> Result<PageResult> {
         let rgb = img.to_rgb8();
         let mut pipeline = self.pipeline.lock().expect("pipeline lock poisoned");
-        pipeline.process(&rgb, 0, None).map(|(result, _)| result)
+        let tuning = *self.layout.read().expect("lock poisoned");
+        let (mut result, _) = pipeline.process(&rgb, 0, &tuning.trace, None)?;
+        result.tuning = tuning.ocr_key();
+        Ok(result)
+    }
+
+    fn tuning_key(&self) -> Option<String> {
+        self.layout.read().expect("lock poisoned").ocr_key()
     }
 
     fn ocr_version(&self) -> u32 {
@@ -324,10 +482,53 @@ mod tests {
             lines: vec![],
             mask: None,
             bubble: None,
+            outline: None,
+            room: None,
+            lobes: Vec::new(),
         };
         let v = serde_json::to_value(&region).unwrap();
         assert_eq!(v["box"][3], 4);
         assert!(v.get("mask").is_none());
         assert!(v.get("bubble").is_none());
+        assert!(v.get("outline").is_none() && v.get("room").is_none());
+        assert!(v.get("lobes").is_none());
+        assert!(serde_json::to_value(&r).unwrap().get("tuning").is_none());
+    }
+
+    fn lobe(outline: [i32; 4]) -> LobeTrace {
+        LobeTrace {
+            rect: outline,
+            outline,
+        }
+    }
+
+    #[test]
+    fn lines_go_to_their_lobe() {
+        let lobes = [lobe([0, 0, 100, 100]), lobe([0, 120, 100, 220])];
+        let lines = [[10.0, 10.0, 30.0, 90.0], [50.0, 130.0, 70.0, 210.0]];
+        let groups = assign_lines(&lobes, &lines).expect("groups");
+        assert_eq!(groups, vec![vec![lines[0]], vec![lines[1]]]);
+    }
+
+    #[test]
+    fn no_split_when_a_line_crosses_or_a_lobe_is_empty() {
+        let lobes = [lobe([0, 0, 100, 100]), lobe([0, 120, 100, 220])];
+        // The second line reaches 60 px into the first lobe.
+        let crossing = [[10.0, 10.0, 30.0, 90.0], [50.0, 40.0, 70.0, 160.0]];
+        assert!(assign_lines(&lobes, &crossing).is_none());
+        assert!(assign_lines(&lobes, &[[10.0, 10.0, 30.0, 90.0]]).is_none());
+        assert!(assign_lines(&lobes[..1], &crossing).is_none());
+    }
+
+    #[test]
+    fn side_by_side_lobes_are_not_stacked() {
+        assert!(!is_stacked(&[
+            lobe([120, 0, 220, 100]),
+            lobe([0, 0, 100, 100])
+        ]));
+        assert!(is_stacked(&[
+            lobe([0, 0, 100, 100]),
+            lobe([0, 120, 100, 220])
+        ]));
     }
 }

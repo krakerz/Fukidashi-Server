@@ -10,6 +10,7 @@ pub mod engine;
 pub mod fs_util;
 pub mod jobs;
 pub mod lan;
+pub mod layout;
 pub mod logging;
 pub mod lrr;
 pub mod models;

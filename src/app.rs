@@ -193,20 +193,6 @@ async fn serve(
     ui: Ui,
 ) -> Result<()> {
     models::ensure(&config.models_dir, fetch, config.inpaint).await?;
-    let engine = {
-        let (dir, device, threads) = (config.models_dir.clone(), config.device, config.threads);
-        tokio::task::spawn_blocking(move || Engine::load(&dir, device, threads))
-            .await?
-            .context("loading models")?
-    };
-    info!(device = engine.device(), "engine ready");
-    let inpainter = if config.inpaint {
-        load_inpainter(&config, engine.provider()).await
-    } else {
-        None
-    };
-    let engine: Arc<dyn PageRecognizer> = Arc::new(engine);
-
     let cache = Arc::new(Cache::new(
         &config.cache_dir,
         OCR_VERSION,
@@ -224,6 +210,22 @@ async fn serve(
         Arc::clone(&cache),
         Arc::clone(&shutdown),
     ));
+    let layout = settings.layout_shared();
+    let engine = {
+        let (dir, device, threads) = (config.models_dir.clone(), config.device, config.threads);
+        let layout = Arc::clone(&layout);
+        tokio::task::spawn_blocking(move || Engine::load(&dir, device, threads, layout))
+            .await?
+            .context("loading models")?
+    };
+    info!(device = engine.device(), "engine ready");
+    let inpainter = if config.inpaint {
+        load_inpainter(&config, engine.provider()).await
+    } else {
+        None
+    };
+    let engine: Arc<dyn PageRecognizer> = Arc::new(engine);
+
     {
         let updater = Arc::clone(settings.updater());
         let _ = tokio::task::spawn_blocking(move || updater.clean_up_previous()).await;
@@ -250,7 +252,11 @@ async fn serve(
         },
         lrr::http_client()?,
         RenderSetup {
-            typesetter: Arc::new(LayoutTypesetter::new().with_font_store(Arc::clone(&fonts))),
+            typesetter: Arc::new(
+                LayoutTypesetter::new()
+                    .with_font_store(Arc::clone(&fonts))
+                    .with_tuning(Arc::clone(&layout)),
+            ),
             fonts: Some(fonts),
             client: translate_client,
         },

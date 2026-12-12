@@ -18,6 +18,7 @@ use crate::api::ApiError;
 use crate::cache::Cache;
 use crate::config::{Config, FileConfig, Overrides};
 use crate::jobs::Jobs;
+use crate::layout::SharedLayout;
 use crate::logging;
 use crate::render::RenderProfile;
 use crate::render::request::{RenderRequest, TranslateDefaults};
@@ -47,6 +48,8 @@ pub struct Settings {
     check_updates: AtomicBool,
     render_cache: Arc<AtomicBool>,
     render_ahead: Arc<AtomicUsize>,
+    /// Layout knobs shared with the engine and the typesetter.
+    layout: SharedLayout,
     /// Defaults of the render profile of a book, read when it is opened.
     translate: RwLock<TranslateDefaults>,
     /// Normalised base URLs; empty = any server.
@@ -86,6 +89,7 @@ impl Settings {
             check_updates: AtomicBool::new(config.check_updates),
             render_cache: Arc::new(AtomicBool::new(config.render_cache)),
             render_ahead: Arc::new(AtomicUsize::new(config.render_ahead)),
+            layout: Arc::new(RwLock::new(config.layout)),
             translate: RwLock::new(TranslateDefaults::from_config(config)),
             allowed_lrr: RwLock::new(config.allowed_lrr_servers.clone()),
             apply_lock: Mutex::new(()),
@@ -139,6 +143,11 @@ impl Settings {
         Arc::clone(&self.render_ahead)
     }
 
+    /// Shared live layout knobs for the engine and the typesetter.
+    pub fn layout_shared(&self) -> SharedLayout {
+        Arc::clone(&self.layout)
+    }
+
     /// Builds the render profile of a book from the `render` object of its open request and
     /// the current translation defaults.
     ///
@@ -150,10 +159,11 @@ impl Settings {
         client: &reqwest::Client,
     ) -> Result<Arc<RenderProfile>, ApiError> {
         let defaults = self.translate.read().expect("lock poisoned").clone();
-        request
+        let mut profile = request
             .build(&defaults, client)
-            .map(Arc::new)
-            .map_err(|e| ApiError::BadRequest(format!("render: {e}")))
+            .map_err(|e| ApiError::BadRequest(format!("render: {e}")))?;
+        profile.split_parts = self.layout.read().expect("lock poisoned").split;
+        Ok(Arc::new(profile))
     }
 
     /// `base` is normalised; an empty list allows every server.
@@ -223,6 +233,8 @@ impl Settings {
         let inpaint_dilate_flag = o.inpaint_dilate.map(|_| "--inpaint-dilate");
         let allowed = self.allowed_lrr.read().expect("lock poisoned").clone();
         let tr = self.translate.read().expect("lock poisoned").clone();
+        let layout = *self.layout.read().expect("lock poisoned");
+        let default_layout = default.layout;
 
         let fields = SettingsFields {
             listen: FieldView {
@@ -366,6 +378,81 @@ impl Settings {
                 saved.and_then(|f| f.render_ahead),
                 default.render_ahead,
             ),
+            split_bubbles: live_field(
+                layout.split,
+                saved.and_then(|f| f.split_bubbles),
+                default_layout.split,
+            ),
+            split_waist_ratio: live_field(
+                layout.trace.waist_ratio,
+                saved.and_then(|f| f.split_waist_ratio),
+                default_layout.trace.waist_ratio,
+            ),
+            split_min_lobe: live_field(
+                layout.trace.min_lobe,
+                saved.and_then(|f| f.split_min_lobe),
+                default_layout.trace.min_lobe,
+            ),
+            bubble_color_tolerance: live_field(
+                layout.trace.color_tol,
+                saved.and_then(|f| f.bubble_color_tolerance),
+                default_layout.trace.color_tol,
+            ),
+            bubble_seal_gap: live_field(
+                layout.trace.seal_radius,
+                saved.and_then(|f| f.bubble_seal_gap),
+                default_layout.trace.seal_radius,
+            ),
+            bubble_border_inset: live_field(
+                layout.trace.border_inset,
+                saved.and_then(|f| f.bubble_border_inset),
+                default_layout.trace.border_inset,
+            ),
+            bubble_leak_area_max: live_field(
+                layout.trace.leak_area_max,
+                saved.and_then(|f| f.bubble_leak_area_max),
+                default_layout.trace.leak_area_max,
+            ),
+            bubble_outside_min: live_field(
+                layout.trace.outside_min,
+                saved.and_then(|f| f.bubble_outside_min),
+                default_layout.trace.outside_min,
+            ),
+            room_max_aspect: live_field(
+                layout.trace.room_max_aspect,
+                saved.and_then(|f| f.room_max_aspect),
+                default_layout.trace.room_max_aspect,
+            ),
+            room_clean: live_field(
+                layout.trace.room_clean,
+                saved.and_then(|f| f.room_clean),
+                default_layout.trace.room_clean,
+            ),
+            text_padding: live_field(
+                layout.typeset.padding,
+                saved.and_then(|f| f.text_padding),
+                default_layout.typeset.padding,
+            ),
+            text_vertical_min_aspect: live_field(
+                layout.typeset.vertical_min_aspect,
+                saved.and_then(|f| f.text_vertical_min_aspect),
+                default_layout.typeset.vertical_min_aspect,
+            ),
+            text_art_grow: live_field(
+                layout.typeset.art_grow,
+                saved.and_then(|f| f.text_art_grow),
+                default_layout.typeset.art_grow,
+            ),
+            text_bubble_grow_limit: live_field(
+                layout.typeset.grow_limit,
+                saved.and_then(|f| f.text_bubble_grow_limit),
+                default_layout.typeset.grow_limit,
+            ),
+            text_art_max_factor: live_field(
+                layout.typeset.art_max_factor,
+                saved.and_then(|f| f.text_art_max_factor),
+                default_layout.typeset.art_max_factor,
+            ),
             translate_backend: live_field(
                 tr.backend.as_str(),
                 saved
@@ -485,6 +572,69 @@ impl Settings {
                 self.render_ahead.store(v, Ordering::Relaxed);
             }
             {
+                let mut l = self.layout.write().expect("lock poisoned");
+                if let Some(v) = update.split_bubbles {
+                    changed.push("split_bubbles");
+                    l.split = v;
+                }
+                if let Some(v) = update.split_waist_ratio {
+                    changed.push("split_waist_ratio");
+                    l.trace.waist_ratio = v;
+                }
+                if let Some(v) = update.split_min_lobe {
+                    changed.push("split_min_lobe");
+                    l.trace.min_lobe = v;
+                }
+                if let Some(v) = update.bubble_color_tolerance {
+                    changed.push("bubble_color_tolerance");
+                    l.trace.color_tol = v;
+                }
+                if let Some(v) = update.bubble_seal_gap {
+                    changed.push("bubble_seal_gap");
+                    l.trace.seal_radius = v;
+                }
+                if let Some(v) = update.bubble_border_inset {
+                    changed.push("bubble_border_inset");
+                    l.trace.border_inset = v;
+                }
+                if let Some(v) = update.bubble_leak_area_max {
+                    changed.push("bubble_leak_area_max");
+                    l.trace.leak_area_max = v;
+                }
+                if let Some(v) = update.bubble_outside_min {
+                    changed.push("bubble_outside_min");
+                    l.trace.outside_min = v;
+                }
+                if let Some(v) = update.room_max_aspect {
+                    changed.push("room_max_aspect");
+                    l.trace.room_max_aspect = v;
+                }
+                if let Some(v) = update.room_clean {
+                    changed.push("room_clean");
+                    l.trace.room_clean = v;
+                }
+                if let Some(v) = update.text_padding {
+                    changed.push("text_padding");
+                    l.typeset.padding = v;
+                }
+                if let Some(v) = update.text_vertical_min_aspect {
+                    changed.push("text_vertical_min_aspect");
+                    l.typeset.vertical_min_aspect = v;
+                }
+                if let Some(v) = update.text_art_grow {
+                    changed.push("text_art_grow");
+                    l.typeset.art_grow = v;
+                }
+                if let Some(v) = update.text_bubble_grow_limit {
+                    changed.push("text_bubble_grow_limit");
+                    l.typeset.grow_limit = v;
+                }
+                if let Some(v) = update.text_art_max_factor {
+                    changed.push("text_art_max_factor");
+                    l.typeset.art_max_factor = v;
+                }
+            }
+            {
                 let mut tr = self.translate.write().expect("lock poisoned");
                 if let Some(v) = update.translate_backend {
                     changed.push("translate_backend");
@@ -589,6 +739,21 @@ struct SettingsFields {
     check_updates: FieldView<bool>,
     render_cache: FieldView<bool>,
     render_ahead: FieldView<usize>,
+    split_bubbles: FieldView<bool>,
+    split_waist_ratio: FieldView<f32>,
+    split_min_lobe: FieldView<f32>,
+    bubble_color_tolerance: FieldView<u8>,
+    bubble_seal_gap: FieldView<u32>,
+    bubble_border_inset: FieldView<u32>,
+    bubble_leak_area_max: FieldView<f32>,
+    bubble_outside_min: FieldView<f32>,
+    room_max_aspect: FieldView<f32>,
+    room_clean: FieldView<f32>,
+    text_padding: FieldView<f32>,
+    text_vertical_min_aspect: FieldView<f32>,
+    text_art_grow: FieldView<f32>,
+    text_bubble_grow_limit: FieldView<f32>,
+    text_art_max_factor: FieldView<f32>,
     translate_backend: FieldView<&'static str>,
     translate_target: FieldView<String>,
     openai_base_url: FieldView<String>,
@@ -772,6 +937,23 @@ mod tests {
         assert!(json.contains("\"openai_api_key\":{\"set\":true,\"saved\":true"));
         assert_eq!(view.fields.translate_target.value, "de");
         assert_eq!(s.render_ahead_shared().load(Ordering::Relaxed), 2);
+
+        let layout: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "text_padding": 0.1, "split_bubbles": false
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(layout).await.unwrap();
+        {
+            let l = s.layout_shared();
+            let l = l.read().unwrap();
+            assert!((l.typeset.padding - 0.1).abs() < f32::EPSILON);
+            assert!(!l.split);
+        }
+        let (saved, err) = s.read_saved();
+        let view = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(!view.fields.split_bubbles.value);
+        assert_eq!(view.fields.split_bubbles.saved, Some(false));
+        assert!(view.fields.split_waist_ratio.saved.is_none());
         assert!(!format!("{s:?}").contains("sk-never-shown"));
 
         let clear: SettingsUpdate =

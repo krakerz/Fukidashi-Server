@@ -15,6 +15,10 @@ data class Health(
     val name: String = "",
     val version: String = "",
     @SerialName("ocr_version") val ocrVersion: Int = 0,
+    @SerialName("inpaint_version") val inpaintVersion: Int = 0,
+    @SerialName("render_version") val renderVersion: Int = 0,
+    @SerialName("typesetter_version") val typesetterVersion: Int = 0,
+    @SerialName("translate_version") val translateVersion: Int = 0,
     val inpaint: Boolean = false,
     val render: Boolean = false,
     @SerialName("image_translate") val imageTranslate: Boolean = false,
@@ -23,6 +27,14 @@ data class Health(
 /** The region's text pixels: a grayscale PNG (255 = text) covering the box, at its own reduced size. */
 @Serializable
 data class RegionMask(val w: Int = 0, val h: Int = 0, val png: String = "")
+
+/** One text-line part inside a joined-bubble region. */
+@Serializable
+data class Part(
+    val box: List<Int>,
+    val outline: List<Int>? = null,
+    val text: String,
+)
 
 @Serializable
 data class Region(
@@ -35,6 +47,12 @@ data class Region(
     val translated: String? = null,
     /** The speech bubble around [box], `[left, top, right, bottom]`, when the detector found one. */
     val bubble: List<Int>? = null,
+    /** The outer contour of the bubble around [box], `[left, top, right, bottom]`, when available. */
+    val outline: List<Int>? = null,
+    /** Available room around [box], `[left, top, right, bottom]`, when there is no bubble. */
+    val room: List<Int>? = null,
+    /** Sub-regions when multiple bubbles/lines were joined into one region. */
+    val parts: List<Part>? = null,
 )
 
 /** `POST /v1/ocr/image`. */

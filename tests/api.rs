@@ -48,6 +48,7 @@ impl PageRecognizer for FakeEngine {
             w: img.width(),
             h: img.height(),
             ocr_version: OCR_VERSION,
+            tuning: None,
             ms: 1,
             regions: vec![Region {
                 id: 1,
@@ -62,6 +63,9 @@ impl PageRecognizer for FakeEngine {
                     png: "iVBORw0KGgo=".into(),
                 }),
                 bubble: None,
+                outline: None,
+                room: None,
+                lobes: Vec::new(),
             }],
             error: None,
         })
@@ -783,6 +787,7 @@ impl PageRecognizer for TextEngine {
             w: img.width(),
             h: img.height(),
             ocr_version: OCR_VERSION,
+            tuning: None,
             ms: 1,
             regions: vec![Region {
                 id: 1,
@@ -797,6 +802,9 @@ impl PageRecognizer for TextEngine {
                     png: "iVBORw0KGgo=".into(),
                 }),
                 bubble: None,
+                outline: None,
+                room: None,
+                lobes: Vec::new(),
             }],
             error: None,
         })
@@ -995,6 +1003,11 @@ async fn open_without_render_keeps_the_old_answer_and_health_announces_rendering
     let (_, health) = get_json(&t.app, "/v1/health").await;
     assert_eq!(health["render"], true);
     assert!(health["render_version"].as_u64().is_some_and(|v| v > 0));
+    assert!(health["typesetter_version"].as_u64().is_some_and(|v| v > 0));
+    assert_eq!(
+        health["translate_version"],
+        fukidashi_server::translate::TRANSLATE_VERSION
+    );
     assert_eq!(health["render_ahead"], 3);
     let off = test_app("127.0.0.1:5000");
     let (_, health) = get_json(&off.app, "/v1/health").await;
@@ -1123,6 +1136,7 @@ async fn translated_and_rendered_pages_are_built_once_and_cached() {
     // The page JSON now carries the stored texts.
     let (_, page) = get_json(&t.app, &format!("/v1/books/{job}/pages/2?wait=10")).await;
     assert_eq!(page["translated"], json!({ "1": "hello there" }));
+    assert!(page.get("translated_parts").is_none());
     assert_eq!(page["translated_lang"], "en");
     assert_eq!(page["regions"][0]["text"], "こんにちは");
 
@@ -1428,6 +1442,7 @@ async fn image_translate_answers_texts_and_is_served_from_cache_the_second_time(
     assert_eq!(body["partial"], false);
     assert_eq!(body["regions"][0]["text"], "こんにちは");
     assert_eq!(body["regions"][0]["translated"], "hello there");
+    assert!(body["regions"][0].get("parts").is_none() && body["regions"][0].get("lobes").is_none());
     assert!(body["regions"][0]["box"].is_array());
     assert!(body.get("patches").is_none() && body.get("rendered").is_none());
     assert!(!body.to_string().contains("sk-test-secret"));

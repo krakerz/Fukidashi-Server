@@ -12,6 +12,7 @@ use crate::config::{Config, Device, FileConfig, normalize_lrr_list};
 use crate::engine::inpaint::MAX_EXTRA_DILATE;
 use crate::fs_util;
 use crate::jobs::MAX_RENDER_AHEAD;
+use crate::layout::{self, check_f32, check_int};
 use crate::lrr;
 use crate::translate::{BackendKind, Secret, lang};
 
@@ -63,9 +64,75 @@ pub(super) struct SettingsUpdate {
     pub(super) openai_api_key: Option<Option<Secret>>,
     pub(super) allow_client_translator: Option<bool>,
     pub(super) render_ahead: Option<usize>,
+    pub(super) split_bubbles: Option<bool>,
+    pub(super) split_waist_ratio: Option<f32>,
+    pub(super) split_min_lobe: Option<f32>,
+    pub(super) bubble_color_tolerance: Option<u8>,
+    pub(super) bubble_seal_gap: Option<u32>,
+    pub(super) bubble_border_inset: Option<u32>,
+    pub(super) bubble_leak_area_max: Option<f32>,
+    pub(super) bubble_outside_min: Option<f32>,
+    pub(super) room_max_aspect: Option<f32>,
+    pub(super) room_clean: Option<f32>,
+    pub(super) text_padding: Option<f32>,
+    pub(super) text_vertical_min_aspect: Option<f32>,
+    pub(super) text_art_grow: Option<f32>,
+    pub(super) text_bubble_grow_limit: Option<f32>,
+    pub(super) text_art_max_factor: Option<f32>,
 }
 
 impl SettingsUpdate {
+    /// Range-checks the layout keys that are present; errors name the key.
+    fn check_layout(&self) -> Result<()> {
+        if let Some(v) = self.split_waist_ratio {
+            check_f32("split_waist_ratio", v, &layout::WAIST_RATIO_RANGE)?;
+        }
+        if let Some(v) = self.split_min_lobe {
+            check_f32("split_min_lobe", v, &layout::MIN_LOBE_RANGE)?;
+        }
+        if let Some(v) = self.bubble_color_tolerance {
+            check_int("bubble_color_tolerance", v, &layout::COLOR_TOL_RANGE)?;
+        }
+        if let Some(v) = self.bubble_seal_gap {
+            check_int("bubble_seal_gap", v, &layout::SEAL_RADIUS_RANGE)?;
+        }
+        if let Some(v) = self.bubble_border_inset {
+            check_int("bubble_border_inset", v, &layout::BORDER_INSET_RANGE)?;
+        }
+        if let Some(v) = self.bubble_leak_area_max {
+            check_f32("bubble_leak_area_max", v, &layout::LEAK_AREA_MAX_RANGE)?;
+        }
+        if let Some(v) = self.bubble_outside_min {
+            check_f32("bubble_outside_min", v, &layout::OUTSIDE_MIN_RANGE)?;
+        }
+        if let Some(v) = self.room_max_aspect {
+            check_f32("room_max_aspect", v, &layout::ROOM_MAX_ASPECT_RANGE)?;
+        }
+        if let Some(v) = self.room_clean {
+            check_f32("room_clean", v, &layout::ROOM_CLEAN_RANGE)?;
+        }
+        if let Some(v) = self.text_padding {
+            check_f32("text_padding", v, &layout::PADDING_RANGE)?;
+        }
+        if let Some(v) = self.text_vertical_min_aspect {
+            check_f32(
+                "text_vertical_min_aspect",
+                v,
+                &layout::VERTICAL_MIN_ASPECT_RANGE,
+            )?;
+        }
+        if let Some(v) = self.text_art_grow {
+            check_f32("text_art_grow", v, &layout::ART_GROW_RANGE)?;
+        }
+        if let Some(v) = self.text_bubble_grow_limit {
+            check_f32("text_bubble_grow_limit", v, &layout::GROW_LIMIT_RANGE)?;
+        }
+        if let Some(v) = self.text_art_max_factor {
+            check_f32("text_art_max_factor", v, &layout::ART_MAX_FACTOR_RANGE)?;
+        }
+        Ok(())
+    }
+
     /// Checks the values and normalises the server list.
     pub(super) fn validate(&mut self) -> Result<()> {
         if let Some(mb) = self.cache_max_mb
@@ -116,6 +183,7 @@ impl SettingsUpdate {
         {
             bail!("render_ahead must be between 0 (off) and {MAX_RENDER_AHEAD}");
         }
+        self.check_layout()?;
         for (name, value) in [
             ("openai_base_url", &mut self.openai_base_url),
             ("openai_model", &mut self.openai_model),
@@ -169,6 +237,11 @@ pub(super) fn write_file(file: &Path, update: &SettingsUpdate) -> Result<(), Api
         fs::set_permissions(file, fs::Permissions::from_mode(0o600)).map_err(io_err)?;
     }
     Ok(())
+}
+
+/// A float for the file, rounded to 3 decimals so 0.65 is not written as 0.6499999761581421.
+fn float_value(v: f32) -> f64 {
+    (f64::from(v) * 1000.0).round() / 1000.0
 }
 
 /// Sets the keys of `update` in the `config.toml` text, keeping comments and other keys.
@@ -251,6 +324,51 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(v) = update.render_ahead {
         doc["render_ahead"] = toml_edit::value(i64::try_from(v)?);
     }
+    if let Some(v) = update.split_bubbles {
+        doc["split_bubbles"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.split_waist_ratio {
+        doc["split_waist_ratio"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.split_min_lobe {
+        doc["split_min_lobe"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.bubble_color_tolerance {
+        doc["bubble_color_tolerance"] = toml_edit::value(i64::from(v));
+    }
+    if let Some(v) = update.bubble_seal_gap {
+        doc["bubble_seal_gap"] = toml_edit::value(i64::from(v));
+    }
+    if let Some(v) = update.bubble_border_inset {
+        doc["bubble_border_inset"] = toml_edit::value(i64::from(v));
+    }
+    if let Some(v) = update.bubble_leak_area_max {
+        doc["bubble_leak_area_max"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.bubble_outside_min {
+        doc["bubble_outside_min"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.room_max_aspect {
+        doc["room_max_aspect"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.room_clean {
+        doc["room_clean"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.text_padding {
+        doc["text_padding"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.text_vertical_min_aspect {
+        doc["text_vertical_min_aspect"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.text_art_grow {
+        doc["text_art_grow"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.text_bubble_grow_limit {
+        doc["text_bubble_grow_limit"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.text_art_max_factor {
+        doc["text_art_max_factor"] = toml_edit::value(float_value(v));
+    }
     if let Some(list) = &update.allowed_lrr_servers {
         let array: Array = list.iter().map(String::as_str).collect();
         doc["allowed_lrr_servers"] = toml_edit::value(array);
@@ -321,6 +439,16 @@ mod tests {
         let mut u = update();
         u.threads = Some(MAX_THREADS + 1);
         assert!(u.validate().is_err());
+        let mut u = update();
+        u.split_waist_ratio = Some(0.1);
+        let err = u.validate().unwrap_err().to_string();
+        assert!(err.contains("split_waist_ratio"), "{err}");
+        let mut u = update();
+        u.bubble_seal_gap = Some(9);
+        assert!(u.validate().is_err());
+        let mut u = update();
+        u.text_padding = Some(f32::NAN);
+        assert!(u.validate().is_err());
     }
 
     #[test]
@@ -341,6 +469,19 @@ mod tests {
         assert_eq!(file.fetch_concurrency, Some(6));
         assert_eq!(file.job_idle_minutes, Some(45));
         assert_eq!(file.threads, Some(8));
+
+        let mut layout = SettingsUpdate {
+            split_waist_ratio: Some(0.65),
+            split_bubbles: Some(false),
+            bubble_seal_gap: Some(2),
+            ..SettingsUpdate::default()
+        };
+        layout.validate().unwrap();
+        let out2 = apply_update("", &layout).unwrap();
+        assert!(out2.contains("split_waist_ratio = 0.65\n"), "{out2}");
+        let file = FileConfig::parse(&out2).unwrap();
+        assert_eq!(file.split_bubbles, Some(false));
+        assert_eq!(file.bubble_seal_gap, Some(2));
 
         let mut clear_threads = SettingsUpdate {
             threads: Some(0),

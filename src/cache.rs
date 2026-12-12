@@ -528,6 +528,7 @@ mod tests {
             w: 10,
             h: 20,
             ocr_version: 1,
+            tuning: None,
             ms: 5,
             regions: Vec::new(),
             error: None,

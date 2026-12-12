@@ -18,6 +18,7 @@ use anyhow::{Context, Result, bail};
 use clap::Parser;
 use fukidashi_server::config::Device;
 use fukidashi_server::engine::{CropHook, PageResult, Pipeline, Stats, default_threads};
+use fukidashi_server::layout::TraceTuning;
 use image::RgbImage;
 use serde::Serialize;
 
@@ -247,7 +248,9 @@ impl Runner {
         on_crop: Option<CropHook<'_>>,
     ) -> Result<(PageResult, Stats, Option<Diag>)> {
         match self {
-            Self::Prod(p) => p.process(img, index, on_crop).map(|(r, s)| (r, s, None)),
+            Self::Prod(p) => p
+                .process(img, index, &TraceTuning::default(), on_crop)
+                .map(|(r, s)| (r, s, None)),
             Self::Spike(p) => p
                 .process(img, index, on_crop)
                 .map(|(r, s, d)| (r, s, Some(d))),

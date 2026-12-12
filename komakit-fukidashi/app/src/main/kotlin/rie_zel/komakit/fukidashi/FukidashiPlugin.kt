@@ -45,8 +45,13 @@ class FukidashiPlugin(context: Context) : KomaKitPlugin {
     override val capabilities = PluginCapabilities(
         readerOverlay = overlay,
         readerAction = TranslateAction(paused),
-        settings = FukidashiSettings(config),
+        settings = FukidashiSettings(config, overlay::invalidateHealth),
     )
+
+    override suspend fun clearCache() {
+        cache.clear()
+        sourceTexts.clear()
+    }
 
     companion object {
         const val PLUGIN_ID = "rie_zel.komakit.fukidashi"

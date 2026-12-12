@@ -31,13 +31,19 @@ class FukidashiOverlayTest {
 
     private class FakeApi : FukidashiApi {
         var health = Health(imageTranslate = true)
+        var healthCalls = 0
+        var healthError: FukidashiException? = null
         var translateCalls = 0
         var ocrCalls = 0
         val contexts = mutableListOf<String?>()
         val renderedFlags = mutableListOf<Boolean>()
         var failRenderedWith: FukidashiException? = null
 
-        override suspend fun health(baseUrl: String) = health
+        override suspend fun health(baseUrl: String): Health {
+            healthCalls++
+            healthError?.let { throw it }
+            return health
+        }
 
         override suspend fun ocrImage(baseUrl: String, bytes: ByteArray, mime: String?): PageResult {
             ocrCalls++
@@ -76,8 +82,9 @@ class FukidashiOverlayTest {
     private val paused = AtomicBoolean(false)
     private val config = AtomicReference(FukidashiConfig(serverUrl = "http://server"))
     private val memory = SourceTextMemory(64)
+    private var now = 1_000_000L
 
-    private fun overlay() = FukidashiOverlay(config, paused, api, ResultCache(dir), memory, MaskEncoder { null })
+    private fun overlay() = FukidashiOverlay(config, paused, api, ResultCache(dir), memory, MaskEncoder { null }) { now }
 
     private fun ctx(index: Int, chapter: Long = 5) = PageContext(ContentType.MANGA, 1, chapter, 3, index)
 
@@ -157,5 +164,49 @@ class FukidashiOverlayTest {
         api.renderedFlags shouldBe listOf(true, false)
         overlay.run(1, marker = 2)
         api.translateCalls shouldBe 4
+    }
+
+    @Test
+    fun `within health TTL health is not called redundantly on every page`() = runTest {
+        val overlay = overlay()
+        overlay.run(1, marker = 1)
+        overlay.run(2, marker = 2)
+        overlay.run(1, marker = 1)
+        api.healthCalls shouldBe 1
+
+        now += 6 * 60 * 1000L
+        overlay.run(3, marker = 3)
+        api.healthCalls shouldBe 2
+    }
+
+    @Test
+    fun `changing any server version in health after TTL or invalidateHealth misses the old cache`() = runTest {
+        val overlay = overlay()
+        overlay.run(1, marker = 5)
+        api.translateCalls shouldBe 1
+
+        api.health = api.health.copy(translateVersion = 2)
+        overlay.invalidateHealth()
+        overlay.run(1, marker = 5)
+        api.translateCalls shouldBe 2
+
+        now += 6 * 60 * 1000L
+        api.health = api.health.copy(ocrVersion = 9)
+        overlay.run(1, marker = 5)
+        api.translateCalls shouldBe 3
+    }
+
+    @Test
+    fun `falls back to last known version key when health fails`() = runTest {
+        val overlay = overlay()
+        val first = overlay.run(1, marker = 7)
+        api.translateCalls shouldBe 1
+
+        now += 6 * 60 * 1000L
+        api.healthError = FukidashiException("offline")
+        overlay.run(1, marker = 7) shouldBe first
+        api.translateCalls shouldBe 1
+
+        shouldThrow<FukidashiException> { overlay.run(2, marker = 8) }
     }
 }

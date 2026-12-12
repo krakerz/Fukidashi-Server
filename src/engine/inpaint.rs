@@ -118,6 +118,9 @@ pub trait Inpainter: Send + Sync {
                 lines: Vec::new(),
                 mask: s.mask.clone(),
                 bubble: None,
+                outline: None,
+                room: None,
+                lobes: Vec::new(),
             })
             .collect();
         self.clean(page, &regions, extra_dilate)
@@ -619,6 +622,9 @@ mod tests {
                 png: STANDARD.encode(png),
             }),
             bubble: None,
+            outline: None,
+            room: None,
+            lobes: Vec::new(),
         }
     }
 

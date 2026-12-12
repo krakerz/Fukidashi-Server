@@ -191,6 +191,8 @@ impl RenderRequest {
             skip_outside_bubbles: self.skip_outside_bubbles.unwrap_or(false),
             use_context: self.use_context.unwrap_or(true),
             glossary,
+            // Settings::render_profile applies the live `split_bubbles` setting.
+            split_parts: true,
         })
     }
 }

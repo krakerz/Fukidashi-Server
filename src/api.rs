@@ -27,9 +27,9 @@ use crate::lan;
 use crate::lrr::{ApiKey, LrrError, normalize_base};
 use crate::render::fonts::{self, FontStatus};
 use crate::render::request::RenderRequest;
-use crate::render::{ImageFormat, RENDER_VERSION};
+use crate::render::{ImageFormat, Part, RENDER_VERSION};
 use crate::settings::{self, Settings};
-use crate::translate::TranslateError;
+use crate::translate::{TRANSLATE_VERSION, TranslateError};
 
 /// Largest accepted request body (uploads).
 const MAX_BODY: usize = 25 * 1024 * 1024;
@@ -247,11 +247,13 @@ struct HealthResponse {
     /// Server-side rendering of translated pages is available (it needs inpainting).
     render: bool,
     render_version: u32,
+    typesetter_version: u32,
     /// Pages the server renders ahead of the reader (0 = off).
     render_ahead: usize,
     /// `POST /v1/images/translate` is available (the engine is loaded); its rendered parts
     /// still need `render`.
     image_translate: bool,
+    translate_version: u32,
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -266,8 +268,10 @@ async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
         inpaint_version: INPAINT_VERSION,
         render: state.jobs.inpaint_enabled(),
         render_version: RENDER_VERSION,
+        typesetter_version: state.jobs.typesetter_version(),
         render_ahead: state.jobs.render_ahead(),
         image_translate: true,
+        translate_version: TRANSLATE_VERSION,
     })
 }
 
@@ -413,6 +417,9 @@ struct PageWithTranslation<'a> {
     page: &'a PageResult,
     /// Region id to translated text.
     translated: BTreeMap<String, String>,
+    /// Region id to the pieces of a joined bubble, one per lobe.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    translated_parts: BTreeMap<String, Vec<Part>>,
     translated_lang: String,
 }
 
@@ -427,7 +434,7 @@ async fn get_page(
             // Only what is stored: asking for a page never starts a translation.
             match state
                 .jobs
-                .cached_translation(&job_id, index, q.lang.as_deref())
+                .cached_translation(&job_id, index, q.lang.as_deref(), &result)
                 .await
             {
                 Some(t) => Json(PageWithTranslation {
@@ -437,6 +444,7 @@ async fn get_page(
                         .into_iter()
                         .map(|(id, text)| (id.to_string(), text))
                         .collect(),
+                    translated_parts: id_keys(t.parts),
                     translated_lang: t.lang,
                 })
                 .into_response(),
@@ -512,8 +520,19 @@ struct TranslatedResponse {
     engine: &'static str,
     /// Region id to translated text.
     texts: BTreeMap<String, String>,
+    /// Region id to the pieces of a joined bubble, one per lobe.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    parts: BTreeMap<String, Vec<Part>>,
     /// Some regions that have text are missing.
     partial: bool,
+}
+
+/// Region ids as JSON object keys.
+fn id_keys(parts: BTreeMap<usize, Vec<Part>>) -> BTreeMap<String, Vec<Part>> {
+    parts
+        .into_iter()
+        .map(|(id, p)| (id.to_string(), p))
+        .collect()
 }
 
 async fn get_translated(
@@ -535,6 +554,7 @@ async fn get_translated(
                 .into_iter()
                 .map(|(id, text)| (id.to_string(), text))
                 .collect(),
+            parts: id_keys(t.parts),
             partial: t.partial,
         })
         .into_response(),
@@ -704,6 +724,9 @@ struct TranslatedRegion<'a> {
     #[serde(flatten)]
     region: &'a Region,
     translated: Option<&'a str>,
+    /// One piece per lobe of a joined bubble.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parts: Option<&'a [Part]>,
 }
 
 #[derive(Serialize)]
@@ -737,6 +760,7 @@ fn image_response_json(out: &ImageOutput) -> Response {
             .map(|region| TranslatedRegion {
                 region,
                 translated: out.texts.get(&region.id).map(String::as_str),
+                parts: out.parts.get(&region.id).map(Vec::as_slice),
             })
             .collect(),
         patches: out.patches.as_deref(),
