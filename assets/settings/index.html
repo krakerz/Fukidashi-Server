@@ -217,8 +217,22 @@
                 <input type="number" id="inpaint_dilate" min="0" max="16" step="1" inputmode="numeric">
                 <span class="unit-tag" aria-hidden="true">px</span>
               </div>
-              <p class="hint">Extra pixels around text mask (0–16, default 5).</p>
+              <p class="hint">Extra pixels around text mask (0–16, default 3).</p>
               <p class="note" id="note-inpaint_dilate"></p>
+            </div>
+
+            <div class="field" id="field-skip_sfx_inpaint">
+              <div class="toggle-row">
+                <div>
+                  <label for="skip_sfx_inpaint">Skip SFX inpainting</label>
+                  <p class="hint">Keep hand-drawn sound effects untouched when the region classifier is active.</p>
+                </div>
+                <label class="switch" aria-label="Skip SFX inpainting">
+                  <input type="checkbox" id="skip_sfx_inpaint" role="switch">
+                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                </label>
+              </div>
+              <p class="note" id="note-skip_sfx_inpaint"></p>
             </div>
           </section>
         </aside>
@@ -283,6 +297,16 @@
                 <input type="number" id="threads" min="0" max="256" step="1" inputmode="numeric" placeholder="Auto">
                 <p class="hint">0 or blank = Auto (1–256).</p>
                 <p class="note" id="note-threads"></p>
+              </div>
+
+              <div class="field" id="field-classifier_model">
+                <div class="field-head">
+                  <label for="classifier_model">Region classifier model</label>
+                  <span class="badge restart" id="badge-classifier_model" hidden></span>
+                </div>
+                <input type="text" id="classifier_model" autocomplete="off" spellcheck="false" placeholder="Auto (built-in / models folder)">
+                <p class="hint">Optional path to region-classifier.onnx; blank uses auto-detect.</p>
+                <p class="note" id="note-classifier_model"></p>
               </div>
             </div>
           </section>

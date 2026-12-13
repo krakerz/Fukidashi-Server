@@ -4,7 +4,8 @@
 //! other region (hatching, screentone, art, dark or grey backgrounds) is inpainted.
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::Region;
+use super::classify::RegionRole;
 use super::device::{self, Provider};
 use super::mask::{Mask, dilate};
 use crate::models;
@@ -121,6 +123,8 @@ pub trait Inpainter: Send + Sync {
                 outline: None,
                 room: None,
                 lobes: Vec::new(),
+                role: None,
+                style: None,
             })
             .collect();
         self.clean(page, &regions, extra_dilate)
@@ -130,6 +134,7 @@ pub trait Inpainter: Send + Sync {
 /// The LaMa session; one page at a time.
 pub struct LamaInpainter {
     session: Mutex<Session>,
+    skip_sfx_inpaint: Arc<AtomicBool>,
 }
 
 impl LamaInpainter {
@@ -146,7 +151,22 @@ impl LamaInpainter {
             .context("loading LaMa")?;
         Ok(Self {
             session: Mutex::new(session),
+            skip_sfx_inpaint: Arc::new(AtomicBool::new(true)),
         })
+    }
+
+    /// Configures whether art-integrated `Sfx` regions are skipped during inpainting.
+    #[must_use]
+    pub fn with_skip_sfx(mut self, skip: bool) -> Self {
+        self.skip_sfx_inpaint = Arc::new(AtomicBool::new(skip));
+        self
+    }
+
+    /// Shares a live `skip_sfx_inpaint` flag with the settings store.
+    #[must_use]
+    pub fn with_skip_sfx_shared(mut self, skip: Arc<AtomicBool>) -> Self {
+        self.skip_sfx_inpaint = skip;
+        self
     }
 
     /// `img` is CHW RGB 0..1, `mask` 0/1, both `SIDE` squared. Returns CHW RGB 0..1.
@@ -173,9 +193,13 @@ impl Inpainter for LamaInpainter {
         regions: &[Region],
         extra_dilate: usize,
     ) -> Result<Vec<Patch>> {
-        clean_page(page, regions, extra_dilate, &mut |img, mask| {
-            self.run(img, mask)
-        })
+        clean_page_with_sfx(
+            page,
+            regions,
+            extra_dilate,
+            self.skip_sfx_inpaint.load(Ordering::Relaxed),
+            &mut |img, mask| self.run(img, mask),
+        )
     }
 
     fn clean_specs(
@@ -475,8 +499,24 @@ pub fn clean_page(
     extra_dilate: usize,
     run: RunModel<'_>,
 ) -> Result<Vec<Patch>> {
+    clean_page_with_sfx(page, regions, extra_dilate, true, run)
+}
+
+/// Patches for every textured region of `page`, optionally skipping `RegionRole::Sfx` regions
+/// when `skip_sfx_inpaint` is true.
+///
+/// # Errors
+/// The model failed or a patch cannot be encoded.
+pub fn clean_page_with_sfx(
+    page: &RgbImage,
+    regions: &[Region],
+    extra_dilate: usize,
+    skip_sfx_inpaint: bool,
+    run: RunModel<'_>,
+) -> Result<Vec<Patch>> {
     let specs: Vec<CleanSpec> = regions
         .iter()
+        .filter(|r| !(skip_sfx_inpaint && r.role == Some(RegionRole::Sfx)))
         .filter_map(|r| {
             let mask = r.mask.clone()?;
             Some(CleanSpec {
@@ -625,6 +665,8 @@ mod tests {
             outline: None,
             room: None,
             lobes: Vec::new(),
+            role: None,
+            style: None,
         }
     }
 
@@ -907,5 +949,47 @@ mod tests {
         assert_eq!(img.get_pixel(20, 20), &Rgb([128, 128, 128]));
         // 8 px away from the 4x4 blob (x=10, y=20) is untouched page artwork.
         assert_eq!(img.get_pixel(10, 20), page.get_pixel(90, 100));
+    }
+
+    #[test]
+    fn sfx_region_skipped_when_enabled_and_erased_when_disabled_or_none() {
+        let page = striped_page();
+        let bbox = [90, 90, 110, 110];
+        let mut sfx = region_with_mask(1, bbox, &blob_mask());
+        sfx.role = Some(RegionRole::Sfx);
+
+        // Skipped when skip_sfx_inpaint = true
+        let patches = clean_page_with_sfx(
+            &page,
+            std::slice::from_ref(&sfx),
+            DEFAULT_EXTRA_DILATE,
+            true,
+            &mut grey_model,
+        )
+        .unwrap();
+        assert!(patches.is_empty());
+
+        // Erased when skip_sfx_inpaint = false
+        let patches = clean_page_with_sfx(
+            &page,
+            std::slice::from_ref(&sfx),
+            DEFAULT_EXTRA_DILATE,
+            false,
+            &mut grey_model,
+        )
+        .unwrap();
+        assert_eq!(patches.len(), 1);
+
+        // Erased when role = None even with skip_sfx_inpaint = true
+        let unlabelled = region_with_mask(2, bbox, &blob_mask());
+        let patches = clean_page_with_sfx(
+            &page,
+            &[unlabelled],
+            DEFAULT_EXTRA_DILATE,
+            true,
+            &mut grey_model,
+        )
+        .unwrap();
+        assert_eq!(patches.len(), 1);
     }
 }

@@ -1,0 +1,9 @@
+pillow>=10.0.0
+torch>=2.1.0
+torchvision>=0.16.0
+onnx>=1.15.0
+onnxscript>=0.1.0
+onnxruntime>=1.17.0
+# Optional (simplification and fp16 weight-only export):
+# onnxsim>=0.4.36
+# onnxconverter-common>=1.14.0

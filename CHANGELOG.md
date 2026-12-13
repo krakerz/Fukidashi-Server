@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-13
+
+### Added
+- Optional ONNX region role/style classifier (`--classifier-model` / `classifier_model` and `skip_sfx_inpaint`) to classify regions as `dialogue`, `narration`, `sfx`, or `sign`, skip erasing SFX over artwork, and adjust typesetting style.
+- Bundled `region-classifier.onnx` model with automatic detection when `classifier_model` is unset.
+- `classifier_model` and live-applied `skip_sfx_inpaint` controls in the Settings web UI.
+- Training and ONNX export toolkit under `tools/region-classifier/` (`dump_crops.py`, `label_vlm.py`, `train_export.py`) for building custom ~10 MB MobileNetV3-Small / ResNet-18 classifier models.
+
+### Fixed
+- Erase dilation hint in the Settings web UI now shows the actual default of 3 px.
+- Open white page margins are no longer traced as speech bubbles, and widened vertical captions are clamped against sibling bubbles so margin text cannot overlap nearby speech bubbles.
+- Server 5xx API errors are now logged with `tracing::error!`, and the KomaKit plugin retries transient 502/503/504 and network errors on `/v1/images/translate`.
+
 ## [0.9.1] — 2026-12-13
 
 ### Fixed

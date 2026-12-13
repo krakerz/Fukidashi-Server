@@ -1,6 +1,7 @@
 //! OCR engine: comic-text-detector finds the bubbles, manga-ocr reads them.
 
 pub mod bubble;
+pub mod classify;
 pub mod detector;
 pub mod device;
 pub mod geom;
@@ -11,7 +12,7 @@ pub mod recognizer;
 pub mod text;
 
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use anyhow::{Context, Result};
@@ -19,6 +20,7 @@ use image::{DynamicImage, RgbImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use self::bubble::{BubbleTrace, LobeTrace};
+pub use self::classify::{RegionClassifier, RegionRole, RegionStyle};
 use self::detector::Detector;
 use self::device::Provider;
 use self::geom::BBox;
@@ -65,6 +67,12 @@ pub struct Region {
     /// Lobes of a joined bubble with their own source text, in reading order (at least 2, or empty).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lobes: Vec<Lobe>,
+    /// Semantic role predicted by the optional region classifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<RegionRole>,
+    /// Visual lettering style predicted by the optional region classifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub style: Option<RegionStyle>,
 }
 
 /// One lobe of a joined bubble. Boxes are `[l, t, r, b]` in source-image pixels.
@@ -143,6 +151,7 @@ pub type CropHook<'a> = &'a mut dyn FnMut(usize, &RgbImage, &str) -> Result<()>;
 pub struct Pipeline {
     detector: Detector,
     recognizer: Recognizer,
+    classifier: Option<Arc<dyn RegionClassifier>>,
 }
 
 impl Pipeline {
@@ -167,9 +176,17 @@ impl Pipeline {
             Self {
                 detector: Detector::new(det_session),
                 recognizer,
+                classifier: None,
             },
             provider,
         ))
+    }
+
+    /// Attaches an optional region classifier to run after OCR on each page.
+    #[must_use]
+    pub fn with_classifier(mut self, classifier: Option<Arc<dyn RegionClassifier>>) -> Self {
+        self.classifier = classifier;
+        self
     }
 
     /// Detects, orders and recognises one page.
@@ -225,6 +242,8 @@ impl Pipeline {
                 outline: trace.outline,
                 room: trace.room,
                 lobes,
+                role: None,
+                style: None,
             });
         }
         let boxes: Vec<[i32; 4]> = regions.iter().map(|r| r.bbox).collect();
@@ -232,6 +251,9 @@ impl Pipeline {
         bubble::clamp_sibling_rooms(&boxes, &mut rooms);
         for (region, room) in regions.iter_mut().zip(rooms) {
             region.room = room;
+        }
+        if let Some(classifier) = self.classifier.as_deref() {
+            apply_classifier(classifier, img, &mut regions);
         }
         let stats = Stats {
             detect_ms,
@@ -389,6 +411,15 @@ impl Engine {
     pub fn provider(&self) -> Provider {
         self.provider
     }
+
+    /// Attaches an optional region classifier to the underlying pipeline.
+    #[must_use]
+    pub fn with_classifier(self, classifier: Option<Arc<dyn RegionClassifier>>) -> Self {
+        let mut pipeline = self.pipeline.lock().expect("pipeline lock poisoned");
+        pipeline.classifier = classifier;
+        drop(pipeline);
+        self
+    }
 }
 
 impl PageRecognizer for Engine {
@@ -421,6 +452,21 @@ pub fn default_threads() -> usize {
 
 fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
+}
+
+fn apply_classifier(classifier: &dyn RegionClassifier, img: &RgbImage, regions: &mut [Region]) {
+    if regions.is_empty() {
+        return;
+    }
+    let u32_boxes: Vec<[u32; 4]> = regions
+        .iter()
+        .map(|r| r.bbox.map(|v| u32::try_from(v.max(0)).unwrap_or(0)))
+        .collect();
+    let preds = classifier.classify(img, &u32_boxes);
+    for (region, pred) in regions.iter_mut().zip(preds) {
+        region.role = pred.role;
+        region.style = pred.style;
+    }
 }
 
 pub fn crop_block(img: &RgbImage, b: &BBox) -> RgbImage {
@@ -491,6 +537,8 @@ mod tests {
             outline: None,
             room: None,
             lobes: Vec::new(),
+            role: None,
+            style: None,
         };
         let v = serde_json::to_value(&region).unwrap();
         assert_eq!(v["box"][3], 4);
@@ -498,7 +546,87 @@ mod tests {
         assert!(v.get("bubble").is_none());
         assert!(v.get("outline").is_none() && v.get("room").is_none());
         assert!(v.get("lobes").is_none());
+        assert!(v.get("role").is_none() && v.get("style").is_none());
         assert!(serde_json::to_value(&r).unwrap().get("tuning").is_none());
+    }
+
+    #[test]
+    fn mock_classifier_populates_and_serializes_snake_case() {
+        use self::classify::RegionClassification;
+
+        struct MockClassifier;
+        impl RegionClassifier for MockClassifier {
+            fn classify(&self, _page: &RgbImage, boxes: &[[u32; 4]]) -> Vec<RegionClassification> {
+                boxes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| {
+                        if i == 0 {
+                            RegionClassification {
+                                role: Some(RegionRole::Sfx),
+                                role_conf: 0.9,
+                                style: Some(RegionStyle::BrushSfx),
+                                style_conf: 0.85,
+                            }
+                        } else {
+                            RegionClassification {
+                                role: Some(RegionRole::Dialogue),
+                                role_conf: 0.95,
+                                style: Some(RegionStyle::Shout),
+                                style_conf: 0.8,
+                            }
+                        }
+                    })
+                    .collect()
+            }
+        }
+
+        let img = RgbImage::new(100, 100);
+        let mut regions = vec![
+            Region {
+                id: 1,
+                bbox: [10, 10, 40, 40],
+                vertical: false,
+                text: "ドカーン".into(),
+                conf: 0.9,
+                lines: vec![],
+                mask: None,
+                bubble: None,
+                outline: None,
+                room: None,
+                lobes: Vec::new(),
+                role: None,
+                style: None,
+            },
+            Region {
+                id: 2,
+                bbox: [50, 50, 80, 80],
+                vertical: true,
+                text: "おい".into(),
+                conf: 0.9,
+                lines: vec![],
+                mask: None,
+                bubble: None,
+                outline: None,
+                room: None,
+                lobes: Vec::new(),
+                role: None,
+                style: None,
+            },
+        ];
+
+        apply_classifier(&MockClassifier, &img, &mut regions);
+        assert_eq!(regions[0].role, Some(RegionRole::Sfx));
+        assert_eq!(regions[0].style, Some(RegionStyle::BrushSfx));
+        assert_eq!(regions[1].role, Some(RegionRole::Dialogue));
+        assert_eq!(regions[1].style, Some(RegionStyle::Shout));
+
+        let v0 = serde_json::to_value(&regions[0]).unwrap();
+        assert_eq!(v0["role"], "sfx");
+        assert_eq!(v0["style"], "brush_sfx");
+        let v1 = serde_json::to_value(&regions[1]).unwrap();
+        assert_eq!(v1["role"], "dialogue");
+        assert_eq!(v1["style"], "shout");
     }
 
     fn lobe(outline: [i32; 4]) -> LobeTrace {

@@ -17,6 +17,7 @@ use tracing::debug;
 
 use super::RenderStyle;
 use super::fonts::{self, FontInfo, FontStatus, FontStore};
+use crate::engine::{RegionRole, RegionStyle};
 use crate::layout::{LayoutTuning, SharedLayout, TypesetTuning};
 
 /// Art text counts as clearly larger than the dialogue when its box is this many times
@@ -40,6 +41,8 @@ const MIN_CONTRAST: f32 = 60.0;
 const SIBLING_GAP: f32 = 6.0;
 /// Minimum padding (px) inside a traced bubble/lobe outline.
 const MIN_BUBBLE_PAD: f32 = 4.0;
+/// Font size cap multiplier for `RegionStyle::Shout` regions.
+const SHOUT_MAX_SCALE: f32 = 1.25;
 
 /// One translated region to draw.
 #[derive(Debug, Clone, PartialEq)]
@@ -58,6 +61,14 @@ pub struct TextItem {
     pub vertical: bool,
     /// Median colour of the original ink, when it could be sampled.
     pub ink: Option<[u8; 3]>,
+    /// Semantic role predicted by the region classifier, when available.
+    pub role: Option<RegionRole>,
+    /// Visual lettering style predicted by the region classifier, when available.
+    pub style: Option<RegionStyle>,
+}
+
+fn is_art(item: &TextItem) -> bool {
+    item.bubble.is_none() || item.role == Some(RegionRole::Sfx)
 }
 
 /// Where an item was drawn: the tight box of its stroke and fill pixels.
@@ -228,7 +239,10 @@ impl Typesetter for LayoutTypesetter {
             if geo.inner.width() < 1.0 || geo.inner.height() < 1.0 {
                 continue;
             }
-            let (min_px, max_px) = size_bounds(ph, input.style, item.bubble.is_none());
+            let (min_px, mut max_px) = size_bounds(ph, input.style, is_art(item));
+            if item.style == Some(RegionStyle::Shout) {
+                max_px *= SHOUT_MAX_SCALE;
+            }
             let fit_min = if item.bubble.is_some() && item.outline.is_some() {
                 MIN_PX_FLOOR.min(min_px)
             } else {
@@ -258,14 +272,17 @@ impl Typesetter for LayoutTypesetter {
             .iter()
             .map(|p| {
                 (
-                    p.item.bubble.is_none(),
+                    is_art(p.item),
                     p.fit.px,
                     p.geo.inner.width() * p.geo.inner.height(),
                 )
             })
             .collect();
         for (p, cap) in planned.iter_mut().zip(size_caps(&basis, &tune)) {
-            let Some(cap) = cap else { continue };
+            let Some(mut cap) = cap else { continue };
+            if p.item.style == Some(RegionStyle::Shout) {
+                cap *= SHOUT_MAX_SCALE;
+            }
             if p.fit.px > cap {
                 p.fit = fit_text(
                     &mut measurer,
@@ -610,21 +627,25 @@ fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geomet
     }
 }
 
-/// Clamps floating (bubble-less) target boxes against all siblings' boxes/targets
-/// and splits overlapping floating pairs at the midpoint between their original boxes.
+/// Clamps target boxes against siblings' boxes/bubbles so neither floating regions
+/// nor widened bubble regions expand into a neighbor, and splits overlapping floating
+/// pairs at the midpoint between their original boxes.
 fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &TypesetTuning) {
     let n = items.len().min(geos.len());
+    let orig_outers: Vec<Rect> = geos.iter().take(n).map(|g| g.outer).collect();
     for i in 0..n {
-        if items[i].bubble.is_some() {
-            continue;
-        }
         let bi = Rect::from_i32(items[i].bbox);
         let mut oi = geos[i].outer;
+        let i_has_bubble = items[i].bubble.is_some();
         for j in 0..n {
             if i == j {
                 continue;
             }
-            let sb = if items[j].bubble.is_some() {
+            let sb = if i_has_bubble {
+                items[j]
+                    .bubble
+                    .map_or_else(|| Rect::from_i32(items[j].bbox), Rect::from_i32)
+            } else if items[j].bubble.is_some() {
                 geos[j].outer
             } else {
                 Rect::from_i32(items[j].bbox)
@@ -710,9 +731,22 @@ fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &Typeset
     }
 
     for i in 0..n {
+        let outer = geos[i].outer;
         if items[i].bubble.is_none() {
-            let outer = geos[i].outer;
             let pad = outer.width().min(outer.height()) * tune.padding;
+            geos[i].inner = outer.inset(pad);
+            geos[i].clip = outer;
+        } else if (outer.l - orig_outers[i].l).abs() > f32::EPSILON
+            || (outer.t - orig_outers[i].t).abs() > f32::EPSILON
+            || (outer.r - orig_outers[i].r).abs() > f32::EPSILON
+            || (outer.b - orig_outers[i].b).abs() > f32::EPSILON
+        {
+            let min_pad = if items[i].outline.is_some() {
+                MIN_BUBBLE_PAD
+            } else {
+                0.0
+            };
+            let pad = (outer.width().min(outer.height()) * tune.padding).max(min_pad);
             geos[i].inner = outer.inset(pad);
             geos[i].clip = outer;
         }
@@ -1100,7 +1134,7 @@ fn luma(c: [u8; 3]) -> f32 {
 
 /// Fill and stroke colours of one item.
 fn colours(item: &TextItem, style: &RenderStyle) -> ([u8; 3], [u8; 3]) {
-    let art = item.bubble.is_none();
+    let art = is_art(item);
     let fill = if art {
         style.art_text_color.or(style.text_color).or(item.ink)
     } else {
@@ -1260,6 +1294,8 @@ mod tests {
             room: None,
             vertical: false,
             ink: None,
+            role: None,
+            style: None,
         };
         let loose = target_box(&item, 400, 400, &TypesetTuning::default());
         let tight = target_box(
@@ -1523,6 +1559,8 @@ mod tests {
             room: None,
             vertical: false,
             ink: None,
+            role: None,
+            style: None,
         };
         let st = RenderStyle {
             min_size_px: Some(24),
@@ -1621,6 +1659,8 @@ mod tests {
             room: None,
             vertical: true,
             ink: None,
+            role: None,
+            style: None,
         };
         let wide = target_box(&item, 400, 400, &TypesetTuning::default());
         let plain = {
@@ -1685,6 +1725,8 @@ mod tests {
             room: None,
             vertical: true,
             ink: None,
+            role: None,
+            style: None,
         };
         let g = target_box(&item, 400, 400, &TypesetTuning::default());
         assert!(g.clip.l >= 0.0 && g.clip.r <= 400.0);
@@ -1705,6 +1747,8 @@ mod tests {
             room: None,
             vertical: true,
             ink: Some([10, 10, 10]),
+            role: None,
+            style: None,
         };
         let geo = target_box(&item, 400, 1400, &TypesetTuning::default());
         let st = style();
@@ -1758,6 +1802,8 @@ mod tests {
             room: None,
             vertical: true,
             ink: Some([20, 20, 20]),
+            role: None,
+            style: None,
         };
         (page, item)
     }
@@ -1884,6 +1930,8 @@ mod tests {
             room: None,
             vertical: false,
             ink: None,
+            role: None,
+            style: None,
         };
         let items = [
             mk(1, "NO!", [50, 50, 300, 300], Some([50, 50, 350, 350])),
@@ -1997,6 +2045,8 @@ mod tests {
                 room: None,
                 vertical: true,
                 ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
             },
             TextItem {
                 id: 2,
@@ -2007,6 +2057,8 @@ mod tests {
                 room: None,
                 vertical: false,
                 ink: None,
+                role: None,
+                style: None,
             },
             TextItem {
                 id: 3,
@@ -2017,6 +2069,8 @@ mod tests {
                 room: None,
                 vertical: false,
                 ink: Some([250, 250, 250]),
+                role: None,
+                style: None,
             },
         ];
         let ts = LayoutTypesetter::new();
@@ -2045,6 +2099,8 @@ mod tests {
                 room: Some([20, 60, 240, 220]),
                 vertical: true,
                 ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
             },
             TextItem {
                 id: 2,
@@ -2055,6 +2111,8 @@ mod tests {
                 room: Some([100, 60, 340, 220]),
                 vertical: true,
                 ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
             },
         ];
         let st = style();
@@ -2085,6 +2143,8 @@ mod tests {
                 room: None,
                 vertical: false,
                 ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
             },
             TextItem {
                 id: 2,
@@ -2095,6 +2155,8 @@ mod tests {
                 room: None,
                 vertical: false,
                 ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
             },
         ];
         let st = style();
@@ -2128,6 +2190,8 @@ mod tests {
             room: None,
             vertical: true,
             ink: Some([10, 10, 10]),
+            role: None,
+            style: None,
         };
         let st = style();
         let input = TypesetInput {
@@ -2143,6 +2207,53 @@ mod tests {
         assert!(
             r[0] >= outline[0] && r[1] >= outline[1] && r[2] <= outline[2] && r[3] <= outline[3],
             "drawn rect {r:?} spilled outside outline {outline:?}"
+        );
+    }
+
+    #[test]
+    fn widened_margin_bubble_does_not_overlap_sibling_bubble() {
+        let page = RgbImage::from_pixel(960, 1365, Rgb([255, 255, 255]));
+        let items = vec![
+            TextItem {
+                id: 6,
+                text: "Volume 1 of the manga is now on sale to great acclaim!".into(),
+                bbox: [883, 891, 924, 1278],
+                bubble: Some([883, 735, 956, 1361]),
+                outline: Some([787, 731, 960, 1365]),
+                room: None,
+                vertical: true,
+                ink: Some([10, 10, 10]),
+                role: Some(RegionRole::Narration),
+                style: Some(RegionStyle::Narration),
+            },
+            TextItem {
+                id: 8,
+                text: "I guess... that's to be expected...".into(),
+                bbox: [707, 998, 799, 1250],
+                bubble: Some([679, 998, 823, 1250]),
+                outline: Some([647, 941, 856, 1332]),
+                room: None,
+                vertical: true,
+                ink: Some([10, 10, 10]),
+                role: Some(RegionRole::Dialogue),
+                style: Some(RegionStyle::Regular),
+            },
+        ];
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: &items,
+            style: &st,
+            lang: "en",
+        };
+        let mut out = page.clone();
+        let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
+        assert_eq!(drawn.len(), 2);
+        let r6 = drawn[0].rect;
+        let r8 = drawn[1].rect;
+        assert!(
+            r6[0] >= r8[2],
+            "margin caption {r6:?} overlapped sibling speech bubble {r8:?}"
         );
     }
 }

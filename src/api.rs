@@ -121,6 +121,9 @@ struct ErrorBody {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let (status, code) = self.parts();
+        if status.is_server_error() {
+            tracing::error!(status = status.as_u16(), code, error = %self, "api error");
+        }
         let body = ErrorBody {
             error: code,
             message: self.to_string(),

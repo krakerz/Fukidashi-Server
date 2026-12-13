@@ -3,6 +3,9 @@
 /TODO.md
 /CLAUDE.md
 __pycache__/
+/tools/region-classifier/.venv/
+/tools/region-classifier/dataset/
+/tools/region-classifier/out/
 
 # Local spikes, not part of the server
 /examples/inpaint/

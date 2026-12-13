@@ -150,7 +150,7 @@ class FukidashiClient(
                         throw FukidashiException("Server still working (queue position ${position ?: "unknown"})")
                     }
                     if (waitSeconds == 0) delay(minOf(POLL_PAUSE_MS, (deadline - clock()).coerceAtLeast(1)))
-                    reply = getTranslated(baseUrl, imageId, waitSeconds, clean, rendered)
+                    reply = getTranslated(baseUrl, imageId, deadline, clean, rendered)
                 }
 
                 reply.code == 404 && imageId != null && !reposted && errorCode(reply) == "image_not_found" -> {
@@ -180,11 +180,7 @@ class FukidashiClient(
         context: String?,
         deadline: Long,
     ): Reply {
-        val url = url(baseUrl, "v1/images/translate")
-            .addQueryParameter("wait", maxOf(waitSeconds(deadline), 0).toString())
-            .addQueryParameter("clean", if (clean) "1" else "0")
-            .apply { if (rendered) addQueryParameter("rendered", "1") }
-            .build()
+        val base = url(baseUrl, "v1/images/translate")
         val body = MultipartBody.Builder()
             .setType(MultipartBody.FORM)
             .addFormDataPart("image", IMAGE_FILE_NAME, bytes.toRequestBody(mime?.toMediaTypeOrNull()))
@@ -193,22 +189,32 @@ class FukidashiClient(
                 if (!context.isNullOrBlank()) addFormDataPart("context", context)
             }
             .build()
-        return send(Request.Builder().url(url).post(body).build())
+        return sendWithRetry(deadline) {
+            val url = base.build().newBuilder()
+                .addQueryParameter("wait", maxOf(waitSeconds(deadline), 0).toString())
+                .addQueryParameter("clean", if (clean) "1" else "0")
+                .apply { if (rendered) addQueryParameter("rendered", "1") }
+                .build()
+            Request.Builder().url(url).post(body).build()
+        }
     }
 
     private suspend fun getTranslated(
         baseUrl: String,
         imageId: String,
-        waitSeconds: Int,
+        deadline: Long,
         clean: Boolean,
         rendered: Boolean,
     ): Reply {
-        val url = url(baseUrl, "v1/images/$imageId/translated")
-            .addQueryParameter("wait", waitSeconds.toString())
-            .addQueryParameter("clean", if (clean) "1" else "0")
-            .apply { if (rendered) addQueryParameter("rendered", "1") }
-            .build()
-        return send(Request.Builder().url(url).build())
+        val base = url(baseUrl, "v1/images/$imageId/translated")
+        return sendWithRetry(deadline) {
+            val url = base.build().newBuilder()
+                .addQueryParameter("wait", maxOf(waitSeconds(deadline), 0).toString())
+                .addQueryParameter("clean", if (clean) "1" else "0")
+                .apply { if (rendered) addQueryParameter("rendered", "1") }
+                .build()
+            Request.Builder().url(url).build()
+        }
     }
 
     /** The server sent no per-region crops: fetch its full rendered page and cut the crops here. */
@@ -261,6 +267,25 @@ class FukidashiClient(
         return base.newBuilder().addPathSegments(path)
     }
 
+    private suspend fun sendWithRetry(deadline: Long, build: () -> Request): Reply {
+        var attempt = 0
+        while (true) {
+            val request = build()
+            try {
+                val reply = http.newCall(request).await()
+                if (reply.code !in TRANSIENT_HTTP_CODES || attempt >= MAX_TRANSIENT_RETRIES || clock() >= deadline) {
+                    return reply
+                }
+            } catch (e: IOException) {
+                if (attempt >= MAX_TRANSIENT_RETRIES || clock() >= deadline) {
+                    throw FukidashiException("Cannot reach ${request.url.host}: ${e.message ?: e.javaClass.simpleName}")
+                }
+            }
+            attempt++
+            delay(minOf(RETRY_BACKOFF_MS * attempt, (deadline - clock()).coerceAtLeast(1)))
+        }
+    }
+
     private suspend fun send(request: Request): Reply {
         val call = http.newCall(request)
         try {
@@ -308,6 +333,9 @@ class FukidashiClient(
         const val HEALTH_TTL_MS = 60_000L
         const val MAX_WAIT_SECONDS = 25
         const val POLL_PAUSE_MS = 500L
+        const val MAX_TRANSIENT_RETRIES = 2
+        const val RETRY_BACKOFF_MS = 500L
+        val TRANSIENT_HTTP_CODES = setOf(502, 503, 504)
         const val ETAG_ENTRIES = 16
     }
 }

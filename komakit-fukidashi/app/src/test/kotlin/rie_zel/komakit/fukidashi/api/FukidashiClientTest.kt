@@ -170,7 +170,7 @@ class FukidashiClientTest {
 
     @Test
     fun `an error body becomes the message and code`() = runBlocking<Unit> {
-        reply(502, """{"error":"translate_failed","message":"Translator down"}""")
+        repeat(3) { reply(502, """{"error":"translate_failed","message":"Translator down"}""") }
         val e = shouldThrow<FukidashiException> { translate() }
         e.message shouldBe "Translator down"
         e.code shouldBe "translate_failed"
@@ -252,5 +252,35 @@ class FukidashiClientTest {
         modern.typesetterVersion shouldBe 6
         modern.translateVersion shouldBe 7
         modern.imageTranslate shouldBe true
+    }
+
+    @Test
+    fun `retries transient 502 on translate upload and succeeds`() = runBlocking<Unit> {
+        reply(502, """{"error":"translate_failed","message":"upstream 502"}""")
+        reply(503, """{"error":"paused","message":"busy"}""")
+        reply(200, page("abc"))
+        translate().imageId shouldBe "abc"
+        server.takeRequest().method shouldBe "POST"
+        server.takeRequest().method shouldBe "POST"
+        server.takeRequest().method shouldBe "POST"
+    }
+
+    @Test
+    fun `retries transient 502 on poll without re-uploading`() = runBlocking<Unit> {
+        reply(202, """{"status":"pending","image_id":"abc","position":1}""")
+        reply(502, """{"error":"translate_failed","message":"upstream 502"}""")
+        reply(200, page("abc"))
+        translate().imageId shouldBe "abc"
+        server.takeRequest().method shouldBe "POST"
+        server.takeRequest().method shouldBe "GET"
+        server.takeRequest().method shouldBe "GET"
+    }
+
+    @Test
+    fun `throws after exhausting transient 502 retries`() = runBlocking<Unit> {
+        repeat(3) { reply(502, """{"error":"translate_failed","message":"still failing"}""") }
+        val e = shouldThrow<FukidashiException> { translate() }
+        e.code shouldBe "translate_failed"
+        e.message shouldBe "still failing"
     }
 }

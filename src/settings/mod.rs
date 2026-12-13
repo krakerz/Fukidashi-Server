@@ -45,6 +45,7 @@ pub struct Settings {
     cache: Arc<Cache>,
     allow_public: AtomicBool,
     inpaint_dilate: Arc<AtomicUsize>,
+    skip_sfx_inpaint: Arc<AtomicBool>,
     check_updates: AtomicBool,
     render_cache: Arc<AtomicBool>,
     render_ahead: Arc<AtomicUsize>,
@@ -87,6 +88,7 @@ impl Settings {
             cache,
             allow_public: AtomicBool::new(config.allow_public),
             inpaint_dilate: Arc::new(AtomicUsize::new(config.inpaint_dilate)),
+            skip_sfx_inpaint: Arc::new(AtomicBool::new(config.skip_sfx_inpaint)),
             check_updates: AtomicBool::new(config.check_updates),
             render_cache: Arc::new(AtomicBool::new(config.render_cache)),
             render_ahead: Arc::new(AtomicUsize::new(config.render_ahead)),
@@ -172,6 +174,9 @@ impl Settings {
         ) || pending(
             o.threads.is_some(),
             saved.and_then(|f| f.threads) != started.threads,
+        ) || pending(
+            o.classifier_model.is_some(),
+            saved.and_then(|f| f.classifier_model.as_ref()) != started.classifier_model.as_ref(),
         )
     }
 
@@ -183,6 +188,11 @@ impl Settings {
     /// Shared live `inpaint_dilate` setting for the job worker.
     pub fn inpaint_dilate_shared(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.inpaint_dilate)
+    }
+
+    /// Shared live `skip_sfx_inpaint` setting for the inpainter and render worker.
+    pub fn skip_sfx_inpaint_shared(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.skip_sfx_inpaint)
     }
 
     /// Shared live `render_cache` setting for the job worker.
@@ -283,6 +293,8 @@ impl Settings {
         let inpaint_flag = o.inpaint.then_some("--inpaint");
         let saved_inpaint = saved.and_then(|f| f.inpaint);
         let inpaint_dilate_flag = o.inpaint_dilate.map(|_| "--inpaint-dilate");
+        let classifier_flag = o.classifier_model.as_ref().map(|_| "--classifier-model");
+        let saved_classifier = saved.and_then(|f| f.classifier_model.clone());
         let allowed = self.allowed_lrr.read().expect("lock poisoned").clone();
         let tr = self.translate.read().expect("lock poisoned").clone();
         let layout = *self.layout.read().expect("lock poisoned");
@@ -356,6 +368,28 @@ impl Settings {
                 apply: LIVE,
                 restart_pending: false,
             },
+            classifier_model: FieldView {
+                value: started
+                    .classifier_model
+                    .as_ref()
+                    .map(|v| v.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
+                saved: saved_classifier
+                    .as_ref()
+                    .map(|v| v.to_string_lossy().into_owned()),
+                default: String::new(),
+                flag: classifier_flag,
+                apply: RESTART,
+                restart_pending: pending(
+                    classifier_flag,
+                    saved_classifier.as_ref() != started.classifier_model.as_ref(),
+                ),
+            },
+            skip_sfx_inpaint: live_field(
+                self.skip_sfx_inpaint.load(Ordering::Relaxed),
+                saved.and_then(|f| f.skip_sfx_inpaint),
+                default.skip_sfx_inpaint,
+            ),
             cache_max_mb: FieldView {
                 value: self.cache.max_mb(),
                 saved: saved.and_then(|f| f.cache_max_mb),
@@ -546,7 +580,8 @@ impl Settings {
             || fields.inpaint.restart_pending
             || fields.fetch_concurrency.restart_pending
             || fields.job_idle_minutes.restart_pending
-            || fields.threads.restart_pending;
+            || fields.threads.restart_pending
+            || fields.classifier_model.restart_pending;
         self.restart_pending.store(any_pending, Ordering::Relaxed);
 
         SettingsView {
@@ -631,6 +666,10 @@ impl Settings {
                 if self.overrides.inpaint_dilate.is_none() {
                     self.inpaint_dilate.store(dilate, Ordering::Relaxed);
                 }
+            }
+            if let Some(skip) = update.skip_sfx_inpaint {
+                changed.push("skip_sfx_inpaint");
+                self.skip_sfx_inpaint.store(skip, Ordering::Relaxed);
             }
             if let Some(v) = update.render_cache {
                 changed.push("render_cache");
@@ -747,6 +786,7 @@ impl Settings {
                 (update.job_idle_minutes.is_some(), "job_idle_minutes"),
                 (update.threads.is_some(), "threads"),
                 (update.inpaint.is_some(), "inpaint"),
+                (update.classifier_model.is_some(), "classifier_model"),
             ] {
                 if set {
                     changed.push(key);
@@ -799,6 +839,8 @@ struct SettingsFields {
     cache_dir: FieldView<String>,
     inpaint: FieldView<bool>,
     inpaint_dilate: FieldView<usize>,
+    classifier_model: FieldView<String>,
+    skip_sfx_inpaint: FieldView<bool>,
     cache_max_mb: FieldView<u64>,
     allow_public: FieldView<bool>,
     fetch_concurrency: FieldView<usize>,
@@ -1046,5 +1088,54 @@ mod tests {
         let (saved, err) = s.read_saved();
         let view = s.view(&jobs, saved.as_ref(), err, 0);
         assert!(!view.fields.openai_api_key.set && !view.fields.openai_api_key.saved);
+    }
+
+    #[tokio::test]
+    async fn classifier_model_and_skip_sfx_inpaint_apply_and_track_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let cache = Arc::new(Cache::new(dir.path(), 1, 1));
+        let jobs = Jobs::new(
+            Arc::new(DummyRecognizer),
+            Arc::clone(&cache),
+            crate::jobs::JobsConfig::default(),
+            reqwest::Client::new(),
+        );
+        let s = Arc::new(Settings::new(
+            &Config::default(),
+            Some(config_path),
+            Overrides::default(),
+            cache,
+        ));
+        let shared_skip = s.skip_sfx_inpaint_shared();
+        assert!(shared_skip.load(Ordering::Relaxed));
+
+        let update: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "skip_sfx_inpaint": false,
+            "classifier_model": "/tmp/custom-classifier.onnx"
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(update).await.unwrap();
+        assert!(!shared_skip.load(Ordering::Relaxed));
+        assert!(s.has_restart_pending());
+
+        let (saved, err) = s.read_saved();
+        let view = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(!view.fields.skip_sfx_inpaint.value);
+        assert_eq!(view.fields.skip_sfx_inpaint.saved, Some(false));
+        assert!(view.fields.classifier_model.restart_pending);
+        assert_eq!(
+            view.fields.classifier_model.saved.as_deref(),
+            Some("/tmp/custom-classifier.onnx")
+        );
+
+        let clear: SettingsUpdate =
+            serde_json::from_value(serde_json::json!({ "classifier_model": "" })).unwrap();
+        Arc::clone(&s).apply(clear).await.unwrap();
+        assert!(!s.has_restart_pending());
+        let (saved, err) = s.read_saved();
+        let cleared = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(!cleared.fields.classifier_model.restart_pending);
+        assert_eq!(cleared.fields.classifier_model.saved, None);
     }
 }

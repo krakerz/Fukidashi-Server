@@ -12,7 +12,7 @@ For [BunkoRead](https://github.com/krakerz/BunkoRead) and [LANraragi](https://gi
 
 - **Cross-vendor GPU acceleration with CPU fallback:** Runs via WebGPU/Dawn (Vulkan on Linux for AMD, Intel, and NVIDIA; Direct3D 12 on Windows; Metal on macOS), DirectML on Windows, optional CUDA, or multi-threaded CPU.
 - **LANraragi book read-ahead & single-image endpoints:** Prefetches and caches upcoming pages in the background while prioritizing the page currently being read, or processes standalone image uploads.
-- **Optional LaMa inpainting & server-side typesetting:** Erases text on textured backgrounds with LaMa (`lama-manga`), traces bubble interiors, splits joined multi-lobe bubbles, and fits translated text with built-in or on-demand Noto/Comic Neue fonts.
+- **Optional LaMa inpainting & server-side typesetting:** Erases text on textured backgrounds with LaMa (`lama-manga`), traces bubble interiors, splits joined multi-lobe bubbles, classifies regions (bubble, narration, SFX, shout) with `region-classifier.onnx` (auto-detected), and fits translated text with built-in or on-demand Noto/Comic Neue fonts (including SFX art styling, shout cap, and optional `skip_sfx_inpaint` to preserve hand-drawn SFX).
 - **Multiple translation backends:** Supports OpenAI-compatible LLM servers (including local models) as well as unofficial `google_web`, `bing_web`, and `deepl_web` endpoints.
 - **Local `/settings` web UI:** Live status, cache management, OCR pause/resume, `config.toml` editing (distinguishing live vs. restart-required settings with a restart banner button), and self-update controls—restricted to the host machine.
 - **Linux & Windows system tray:** Status, Open settings, Pause/Resume OCR, Start with system, Check for updates / install updates, Restart server, Open log folder, and Quit.
@@ -127,7 +127,8 @@ Options:
 - `--threads N` — CPU intra-op threads (default: half the logical CPUs).
 - `--allow-public` — Accept clients outside private/LAN IP ranges.
 - `--inpaint` — Enable LaMa text erasure over textured backgrounds (GPU only; downloads 109 MB model).
-- `--inpaint-dilate N` — Extra dilation around detected text masks when inpainting (`0–16` px, default `5`).
+- `--inpaint-dilate N` — Extra dilation around detected text masks when inpainting (`0–16` px, default `3`).
+- `--classifier-model FILE` — Path to `region-classifier.onnx` (~3.26 MB fp16; auto-detected from `assets/models/region-classifier.onnx` by default).
 - `--offline` — Never download models; fail if any required model is missing.
 - `--config FILE` — Path to `config.toml`.
 - `--headless` — Run without a system tray icon.
@@ -151,10 +152,10 @@ Settings load in order: built-in defaults → `config.toml` → CLI flags. Defau
 - Windows: `%APPDATA%\fukidashi-server\config\config.toml`
 
 `http://127.0.0.1:8790/settings` is served only to the local machine (other peers receive `403`). It shows queue status, pages read, and cache usage; lets you pause OCR, clear the cache, check/install updates, and edit `config.toml` while preserving comments.
-- **Applied immediately:** `cache_max_mb`, `allow_public`, `allowed_lrr_servers`, translation defaults, and layout tuning keys.
-- **Require restart:** `listen`, `device`, `models_dir`, `inpaint`, `inpaint_dilate` (the page marks these and shows a **Restart server** banner button when saved).
+- **Applied immediately:** `cache_max_mb`, `allow_public`, `allowed_lrr_servers`, `skip_sfx_inpaint`, translation defaults, and layout tuning keys.
+- **Require restart:** `listen`, `device`, `models_dir`, `inpaint`, `inpaint_dilate`, `classifier_model` (the page marks these and shows a **Restart server** banner button when saved).
 
-Core `config.toml` keys: `listen`, `device`, `models_dir`, `cache_dir`, `cache_max_mb`, `allow_public`, `fetch_concurrency`, `job_idle_minutes`, `threads`, `inpaint`, `inpaint_dilate`, `check_updates`, `allowed_lrr_servers` (list of allowed LANraragi base URLs; empty = any). See [Translated pages](#translated-pages) for translation and layout keys.
+Core `config.toml` keys: `listen`, `device`, `models_dir`, `cache_dir`, `cache_max_mb`, `allow_public`, `fetch_concurrency`, `job_idle_minutes`, `threads`, `inpaint`, `inpaint_dilate`, `classifier_model`, `skip_sfx_inpaint`, `check_updates`, `allowed_lrr_servers` (list of allowed LANraragi base URLs; empty = any). See [Translated pages](#translated-pages) for translation and layout keys.
 
 ### Logs
 
@@ -187,7 +188,11 @@ Measured on an AMD RX 9070 XT (Linux, Vulkan/RADV): ~0.4–0.9 s per page; CPU (
 
 ### Inpainting
 
-Opt-in (`inpaint = true` in `config.toml`, `--inpaint`, or `/settings`; requires a restart). Downloads `lama-manga` (fp16, 109 MB, SHA-256 pinned) into `models_dir` and runs only on a GPU (`webgpu`, `directml`, `cuda`). On CPU, the server logs a warning and leaves inpainting disabled. Regions on textured backgrounds get an on-demand clean patch (~0.2 s per region on WebGPU), cached alongside OCR results; plain bubbles are left for the client or typesetter to fill flat.
+Opt-in (`inpaint = true` in `config.toml`, `--inpaint`, or `/settings`; requires a restart). Downloads `lama-manga` (fp16, 109 MB, SHA-256 pinned) into `models_dir` and runs only on a GPU (`webgpu`, `directml`, `cuda`). On CPU, the server logs a warning and leaves inpainting disabled. Regions on textured backgrounds get an on-demand clean patch (~0.2 s per region on WebGPU), cached alongside OCR results; plain bubbles are left for the client or typesetter to fill flat. Set `skip_sfx_inpaint = true` to preserve hand-drawn SFX when inpainting.
+
+### Region classifier
+
+The bundled `assets/models/region-classifier.onnx` (~3.26 MB fp16) is auto-detected by default (override with `--classifier-model` or `classifier_model`). It classifies regions to drive SFX art styling and shout cap behavior. An optional training toolkit is available in `tools/region-classifier/` (`./tools/region-classifier/train.sh`).
 
 ### Cache
 
