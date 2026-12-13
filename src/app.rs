@@ -1,5 +1,6 @@
 //! Command line and startup shared by the `fukidashi-server` and `fukidashi-tray` binaries.
 
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -265,9 +266,7 @@ async fn serve(
         jobs: Arc::clone(&jobs),
         settings: Arc::clone(&settings),
     });
-    let listener = tokio::net::TcpListener::bind(config.listen)
-        .await
-        .with_context(|| format!("binding {}", config.listen))?;
+    let listener = bind_with_retry(config.listen).await?;
     if let Ok(addr) = listener.local_addr() {
         settings.set_bound_addr(addr);
     }
@@ -289,6 +288,31 @@ async fn serve(
     })
     .await?;
     Ok(())
+}
+
+const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+const BIND_MAX_ATTEMPTS: usize = 50; // ~10s for a restarting process to release the port
+
+async fn bind_with_retry(addr: SocketAddr) -> Result<tokio::net::TcpListener> {
+    let mut logged = false;
+    let mut attempts = 0;
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempts < BIND_MAX_ATTEMPTS => {
+                attempts += 1;
+                if !logged {
+                    info!(
+                        listen = %addr,
+                        "port still in use; waiting for previous instance to exit"
+                    );
+                    logged = true;
+                }
+                tokio::time::sleep(BIND_RETRY_INTERVAL).await;
+            }
+            Err(e) => return Err(e).with_context(|| format!("binding {addr}")),
+        }
+    }
 }
 
 #[cfg(feature = "tray")]

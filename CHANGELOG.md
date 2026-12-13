@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+## [0.9.0] — 2026-12-13
+
+### Added
+- Restart server button in the settings page restart banner and in the system tray menu (outside of self-update).
+- App icon for the KomaKit plugin APK.
+
 ## [0.8.1] — 2026-12-12
 
 ### Fixed

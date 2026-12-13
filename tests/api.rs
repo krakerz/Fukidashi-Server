@@ -775,6 +775,28 @@ async fn clear_cache_frees_space() {
     assert!(body["freed_bytes"].as_u64().unwrap() > 0, "{body}");
 }
 
+#[tokio::test]
+async fn settings_status_includes_pid_and_restart_is_local_only() {
+    let t = test_app("127.0.0.1:5000");
+    let (status, view) = get_json(&t.app, "/v1/settings").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        view["status"]["pid"].as_u64(),
+        Some(u64::from(std::process::id()))
+    );
+
+    let public = app_for(&t.state, "8.8.8.8:5000");
+    let (status, _) = send_json(
+        &public,
+        Method::POST,
+        "/v1/settings/restart",
+        json!({}),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
 // ---- translation and rendering -------------------------------------------------------------
 
 /// Reads every page as one Japanese region covering the whole image.

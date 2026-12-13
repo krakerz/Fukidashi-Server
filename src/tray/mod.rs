@@ -68,6 +68,7 @@ struct Status {
     pages_read: u64,
     paused: bool,
     autostart: bool,
+    restart_pending: bool,
     update: UpdateTrayStatus,
 }
 
@@ -104,6 +105,7 @@ impl Status {
             pages_read: jobs.pages_read(),
             paused: jobs.is_paused(),
             autostart: autostart::is_enabled(),
+            restart_pending: settings.has_restart_pending(),
             update: UpdateTrayStatus::from_settings(settings),
         }
     }
@@ -118,6 +120,7 @@ impl Status {
             pages_read: jobs.pages_read(),
             paused: jobs.is_paused(),
             autostart,
+            restart_pending: settings.has_restart_pending(),
             update: UpdateTrayStatus::from_settings(settings),
         }
     }
@@ -162,6 +165,19 @@ impl Status {
                 Some((format!("Restart to {v}"), Some(Action::RestartToUpdate)))
             }
         }
+    }
+
+    fn restart_item(&self) -> (String, bool) {
+        let enabled = !matches!(
+            self.update,
+            UpdateTrayStatus::Downloading(_) | UpdateTrayStatus::Extracting(_)
+        );
+        let label = if self.restart_pending {
+            "Restart server (settings pending)"
+        } else {
+            "Restart server"
+        };
+        (label.into(), enabled)
     }
 
     fn tooltip(&self) -> String {
@@ -241,6 +257,7 @@ enum Action {
     CheckUpdates,
     InstallUpdate,
     RestartToUpdate,
+    Restart,
     Quit,
 }
 
@@ -281,6 +298,11 @@ fn perform(ctx: &TrayContext, action: Action) {
         Action::RestartToUpdate => {
             if let Err(e) = ctx.settings.updater().relaunch() {
                 warn!(error = %format!("{e:#}"), "cannot restart to apply update");
+            }
+        }
+        Action::Restart => {
+            if let Err(e) = ctx.settings.updater().restart() {
+                warn!(error = %format!("{e:#}"), "cannot restart server");
             }
         }
         Action::Quit => ctx.shutdown.notify_waiters(),

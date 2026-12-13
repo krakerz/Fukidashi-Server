@@ -544,20 +544,25 @@ async function loadUpdate() {
   }
 }
 
-/** After a restart, reload the page once the server answers again (new version, or back after being down). */
-async function reloadWhenBack(oldVersion) {
+/** After a restart, reload the page once the server answers again (new PID/version, or back after being down). */
+async function reloadWhenBack(oldVersion, oldPid) {
   const deadline = Date.now() + RESTART_WAIT_MS;
   let wentDown = false;
   while (Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 1000));
+    await new Promise((r) => setTimeout(r, 500));
     try {
-      const res = await fetch('/v1/health', { cache: 'no-store' });
+      const res = await fetch('/v1/settings', { cache: 'no-store' });
       if (!res.ok) {
         wentDown = true;
         continue;
       }
-      const health = await res.json();
-      if (wentDown || health.version !== oldVersion) {
+      const data = await res.json();
+      const st = data && data.status;
+      if (
+        wentDown ||
+        (oldVersion && st && st.version !== oldVersion) ||
+        (oldPid && st && st.pid !== oldPid)
+      ) {
         location.reload();
         return;
       }
@@ -566,6 +571,22 @@ async function reloadWhenBack(oldVersion) {
     }
   }
   setMessage('The server is taking long to restart. Refresh this page once it is back.', true);
+}
+
+async function restartServer() {
+  const btn = $('btn-restart');
+  const label = $('btn-restart-label');
+  btn.disabled = true;
+  label.textContent = 'Restarting…';
+  try {
+    await api('POST', '/v1/settings/restart');
+    setMessage('Restarting server…', false);
+    reloadWhenBack(lastView?.status?.version, lastView?.status?.pid);
+  } catch (e) {
+    btn.disabled = false;
+    label.textContent = 'Restart server';
+    setMessage(e.message, true);
+  }
 }
 
 async function runUpdateAction() {
@@ -577,7 +598,7 @@ async function runUpdateAction() {
     renderUpdate(view);
     if (action === 'restart') {
       setMessage('Restarting server…', false);
-      reloadWhenBack(view.current_version);
+      reloadWhenBack(view.current_version, lastView?.status?.pid);
     }
   } catch (e) {
     setMessage(e.message, true);
@@ -731,6 +752,7 @@ $('btn-clear').addEventListener('click', showClearConfirm);
 $('btn-clear-confirm').addEventListener('click', confirmClearCache);
 $('btn-clear-cancel').addEventListener('click', hideClearConfirm);
 $('btn-pause').addEventListener('click', togglePause);
+$('btn-restart').addEventListener('click', restartServer);
 $('btn-update').addEventListener('click', runUpdateAction);
 
 function syncSavebarPadding() {
