@@ -22,7 +22,7 @@ use super::mask::{Mask, dilate};
 use crate::models;
 
 /// Version of the model and the window/paste-back recipe; keys the clean-patch cache.
-pub const INPAINT_VERSION: u32 = 2;
+pub const INPAINT_VERSION: u32 = 3;
 
 /// Model input side (fixed by the export).
 const SIDE: usize = 512;
@@ -31,7 +31,7 @@ const CONTEXT: f32 = 1.6;
 /// Smallest window side in page pixels.
 const MIN_WINDOW: u32 = 160;
 /// Default extra dilation of the region mask, in page pixels.
-pub const DEFAULT_EXTRA_DILATE: usize = 5;
+pub const DEFAULT_EXTRA_DILATE: usize = 3;
 /// Largest accepted extra dilation of the region mask, in page pixels.
 pub const MAX_EXTRA_DILATE: usize = 16;
 /// Gaussian sigma of the paste-back feather.
@@ -431,7 +431,7 @@ fn inpaint_region(
     // Paste back only this region's own mask, with a feathered edge. Blurring a
     // further-dilated mask keeps the alpha at 1 over the whole core.
     let core = dilated(&mine, extra_dilate);
-    let alpha = imageops::blur(&dilated(&core, 2), FEATHER_SIGMA);
+    let alpha = imageops::blur(&dilated(&core, 1), FEATHER_SIGMA);
     let [l, t, r, b] = clamped;
     let mut patch =
         imageops::crop_imm(page, l as u32, t as u32, (r - l) as u32, (b - t) as u32).to_image();
@@ -885,5 +885,27 @@ mod tests {
         let bytes = STANDARD.decode(&patches[0].png).unwrap();
         let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
         assert_ne!(*img.get_pixel(15, 15), Rgb([15, 15, 15]));
+    }
+
+    #[test]
+    fn default_dilate_preserves_pixels_outside_tight_stroke_margin() {
+        let page = striped_page();
+        // 40x40 box with a 4x4 blob at the centre (18..22).
+        let mut mask = GrayImage::new(40, 40);
+        for y in 18..22 {
+            for x in 18..22 {
+                mask.put_pixel(x, y, Luma([255]));
+            }
+        }
+        let bbox = [80, 80, 120, 120];
+        let regions = [region_with_mask(1, bbox, &mask)];
+        let patches = clean_page(&page, &regions, DEFAULT_EXTRA_DILATE, &mut grey_model).unwrap();
+        assert_eq!(patches.len(), 1);
+        let bytes = STANDARD.decode(&patches[0].png).unwrap();
+        let img = image::load_from_memory(&bytes).unwrap().to_rgb8();
+        // Centre is inpainted.
+        assert_eq!(img.get_pixel(20, 20), &Rgb([128, 128, 128]));
+        // 8 px away from the 4x4 blob (x=10, y=20) is untouched page artwork.
+        assert_eq!(img.get_pixel(10, 20), page.get_pixel(90, 100));
     }
 }

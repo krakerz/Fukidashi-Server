@@ -36,6 +36,10 @@ const REF_PX: f32 = 64.0;
 const MIN_PX_FLOOR: f32 = 8.0;
 /// Fill and stroke closer than this in luminance get a contrasting stroke.
 const MIN_CONTRAST: f32 = 60.0;
+/// Minimum gap (px) kept between neighbouring floating text boxes.
+const SIBLING_GAP: f32 = 6.0;
+/// Minimum padding (px) inside a traced bubble/lobe outline.
+const MIN_BUBBLE_PAD: f32 = 4.0;
 
 /// One translated region to draw.
 #[derive(Debug, Clone, PartialEq)]
@@ -166,7 +170,7 @@ impl LayoutTypesetter {
 
 impl Typesetter for LayoutTypesetter {
     fn version(&self) -> u32 {
-        7
+        8
     }
 
     fn tuning_key(&self) -> String {
@@ -206,31 +210,45 @@ impl Typesetter for LayoutTypesetter {
         let mut measurer = Measurer::new(&mut fs, font);
 
         let tune = self.tuning.read().expect("lock poisoned").typeset;
+        let active: Vec<(&TextItem, String)> = input
+            .items
+            .iter()
+            .zip(texts)
+            .filter(|(_, text)| has_text(text))
+            .collect();
+        let active_items: Vec<&TextItem> = active.iter().map(|(item, _)| *item).collect();
+        let mut geos: Vec<Geometry> = active_items
+            .iter()
+            .map(|item| target_box(item, pw, ph, &tune))
+            .collect();
+        deoverlap_floating(&active_items, &mut geos, &tune);
+
         let mut planned = Vec::new();
-        for (item, text) in input.items.iter().zip(texts) {
-            if !has_text(&text) {
-                continue;
-            }
-            let mut geo = target_box(item, pw, ph, &tune);
+        for ((item, text), mut geo) in active.into_iter().zip(geos) {
             if geo.inner.width() < 1.0 || geo.inner.height() < 1.0 {
                 continue;
             }
             let (min_px, max_px) = size_bounds(ph, input.style, item.bubble.is_none());
+            let fit_min = if item.bubble.is_some() && item.outline.is_some() {
+                MIN_PX_FLOOR.min(min_px)
+            } else {
+                min_px
+            };
             let fit = fit_text(
                 &mut measurer,
                 &text,
                 &geo.inner,
                 input.style.line_spacing,
-                (min_px, max_px),
+                (fit_min, max_px),
                 hyphenate,
             );
-            geo.clip = overflow_clip(&mut measurer, &geo, &fit, input.style, (pw, ph));
+            geo.clip = overflow_clip(&mut measurer, item, &geo, &fit, input.style, (pw, ph));
             planned.push(Planned {
                 item,
                 text,
                 geo,
                 fit,
-                bounds: (min_px, max_px),
+                bounds: (fit_min, max_px),
             });
         }
 
@@ -257,7 +275,8 @@ impl Typesetter for LayoutTypesetter {
                     (p.bounds.0, cap.max(p.bounds.0)),
                     hyphenate,
                 );
-                p.geo.clip = overflow_clip(&mut measurer, &p.geo, &p.fit, input.style, (pw, ph));
+                p.geo.clip =
+                    overflow_clip(&mut measurer, p.item, &p.geo, &p.fit, input.style, (pw, ph));
             }
         }
         drop(measurer);
@@ -279,6 +298,7 @@ impl Typesetter for LayoutTypesetter {
 /// wider than the box at the minimum size, hyphen pieces, the outline), so no glyph is cut.
 fn overflow_clip(
     m: &mut Measurer<'_>,
+    item: &TextItem,
     geo: &Geometry,
     fit: &Fit,
     style: &RenderStyle,
@@ -289,13 +309,25 @@ fn overflow_clip(
     let margin = fit.px * style.stroke_width + 2.0;
     let (cx, cy) = geo.inner.centre();
     let text = Rect::with_size(cx, cy, widest + 2.0 * margin, height + 2.0 * margin);
-    Rect {
+    let expanded = Rect {
         l: geo.clip.l.min(text.l),
         t: geo.clip.t.min(text.t),
         r: geo.clip.r.max(text.r),
         b: geo.clip.b.max(text.b),
     }
-    .clamped(pw, ph)
+    .clamped(pw, ph);
+    if item.bubble.is_some()
+        && let Some(o) = item.outline
+    {
+        let o = Rect::from_i32(o).clamped(pw, ph);
+        return Rect {
+            l: expanded.l.max(o.l),
+            t: expanded.t.max(o.t),
+            r: expanded.r.min(o.r),
+            b: expanded.b.min(o.b),
+        };
+    }
+    expanded
 }
 
 /// Whether a text has anything to read: at least one letter or digit. Symbol-only text
@@ -507,6 +539,8 @@ impl Rect {
 /// Where one item's text goes.
 #[derive(Debug, Clone, Copy)]
 struct Geometry {
+    /// Target box before padding.
+    outer: Rect,
     /// Box the lines are fitted into (padded).
     inner: Rect,
     /// Nothing is drawn outside this (the target box before padding).
@@ -529,7 +563,7 @@ fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geomet
     // How far widening may reach: the bubble's outline, else the room, else nowhere.
     let limit = match (item.bubble, outline, room) {
         (Some(_), Some(o), _) => {
-            let inset = outer.height().min(outer.width()) * tune.padding;
+            let inset = (outer.height().min(outer.width()) * tune.padding).max(MIN_BUBBLE_PAD);
             Some(o.inset(inset))
         }
         (None, _, Some(room)) => Some(room),
@@ -551,7 +585,12 @@ fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geomet
         outer = Rect::with_size(cx, cy, w, outer.height());
     }
     let outer = outer.clamped(pw, ph);
-    let pad = outer.width().min(outer.height()) * tune.padding;
+    let min_pad = if item.bubble.is_some() && outline.is_some() {
+        MIN_BUBBLE_PAD
+    } else {
+        0.0
+    };
+    let pad = (outer.width().min(outer.height()) * tune.padding).max(min_pad);
     let clip = match (item.bubble, outline, room) {
         (Some(_), Some(o), _) => o,
         (None, _, Some(room)) => room,
@@ -565,8 +604,118 @@ fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geomet
         b: clip.b.max(outer.b),
     };
     Geometry {
+        outer,
         inner: outer.inset(pad),
         clip,
+    }
+}
+
+/// Clamps floating (bubble-less) target boxes against all siblings' boxes/targets
+/// and splits overlapping floating pairs at the midpoint between their original boxes.
+fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &TypesetTuning) {
+    let n = items.len().min(geos.len());
+    for i in 0..n {
+        if items[i].bubble.is_some() {
+            continue;
+        }
+        let bi = Rect::from_i32(items[i].bbox);
+        let mut oi = geos[i].outer;
+        for j in 0..n {
+            if i == j {
+                continue;
+            }
+            let sb = if items[j].bubble.is_some() {
+                geos[j].outer
+            } else {
+                Rect::from_i32(items[j].bbox)
+            };
+            let overlap = oi.l < sb.r + SIBLING_GAP
+                && oi.r > sb.l - SIBLING_GAP
+                && oi.t < sb.b + SIBLING_GAP
+                && oi.b > sb.t - SIBLING_GAP;
+            if !overlap {
+                continue;
+            }
+            let horiz_sep = (bi.l - sb.r).max(sb.l - bi.r);
+            let vert_sep = (bi.t - sb.b).max(sb.t - bi.b);
+            if horiz_sep >= vert_sep {
+                if sb.l + sb.r <= bi.l + bi.r {
+                    oi.l = oi.l.max((sb.r + SIBLING_GAP).min(bi.l));
+                } else {
+                    oi.r = oi.r.min((sb.l - SIBLING_GAP).max(bi.r));
+                }
+            } else if sb.t + sb.b <= bi.t + bi.b {
+                oi.t = oi.t.max((sb.b + SIBLING_GAP).min(bi.t));
+            } else {
+                oi.b = oi.b.min((sb.t - SIBLING_GAP).max(bi.b));
+            }
+        }
+        geos[i].outer = oi;
+    }
+
+    let half_gap = SIBLING_GAP / 2.0;
+    for i in 0..n {
+        if items[i].bubble.is_some() {
+            continue;
+        }
+        for j in (i + 1)..n {
+            if items[j].bubble.is_some() {
+                continue;
+            }
+            let (mut oi, mut oj) = (geos[i].outer, geos[j].outer);
+            let overlap = oi.l < oj.r + SIBLING_GAP
+                && oi.r > oj.l - SIBLING_GAP
+                && oi.t < oj.b + SIBLING_GAP
+                && oi.b > oj.t - SIBLING_GAP;
+            if !overlap {
+                continue;
+            }
+            let (bi, bj) = (Rect::from_i32(items[i].bbox), Rect::from_i32(items[j].bbox));
+            let horiz_sep = (bi.l - bj.r).max(bj.l - bi.r);
+            let vert_sep = (bi.t - bj.b).max(bj.t - bi.b);
+            if horiz_sep >= vert_sep {
+                let left_first = bi.l + bi.r <= bj.l + bj.r;
+                let (bl, br) = if left_first { (bi, bj) } else { (bj, bi) };
+                let mid = if bl.r <= br.l {
+                    (bl.r + br.l) / 2.0
+                } else {
+                    (bl.l + bl.r + br.l + br.r) / 4.0
+                };
+                if left_first {
+                    oi.r = oi.r.min((mid - half_gap).max(bi.r));
+                    oj.l = oj.l.max((mid + half_gap).min(bj.l));
+                } else {
+                    oj.r = oj.r.min((mid - half_gap).max(bj.r));
+                    oi.l = oi.l.max((mid + half_gap).min(bi.l));
+                }
+            } else {
+                let top_first = bi.t + bi.b <= bj.t + bj.b;
+                let (bt, bb) = if top_first { (bi, bj) } else { (bj, bi) };
+                let mid = if bt.b <= bb.t {
+                    (bt.b + bb.t) / 2.0
+                } else {
+                    (bt.t + bt.b + bb.t + bb.b) / 4.0
+                };
+                if top_first {
+                    oi.b = oi.b.min((mid - half_gap).max(bi.b));
+                    oj.t = oj.t.max((mid + half_gap).min(bj.t));
+                } else {
+                    oj.b = oj.b.min((mid - half_gap).max(bj.b));
+                    oi.t = oi.t.max((mid + half_gap).min(bi.t));
+                }
+            }
+            geos[i].outer = oi;
+            geos[j].outer = oj;
+        }
+    }
+
+    for i in 0..n {
+        if items[i].bubble.is_none() {
+            let outer = geos[i].outer;
+            let pad = outer.width().min(outer.height()) * tune.padding;
+            geos[i].inner = outer.inset(pad);
+            geos[i].clip = outer;
+        }
     }
 }
 
@@ -1565,7 +1714,7 @@ mod tests {
             style: &st,
             lang: "en",
         };
-        let mut out = page;
+        let mut out = page.clone();
         let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
         (out, drawn, geo)
     }
@@ -1881,5 +2030,119 @@ mod tests {
         ts.typeset(&input, &mut page).unwrap();
         page.save(std::path::Path::new(&dir).join("bubble.png"))
             .unwrap();
+    }
+
+    #[test]
+    fn adjacent_horizontal_floating_regions_do_not_overlap() {
+        let page = RgbImage::from_pixel(600, 400, Rgb([255, 255, 255]));
+        let items = [
+            TextItem {
+                id: 1,
+                text: "OUR ROSE COMPANY ENDED UP AS A PRISONER OF WAR".into(),
+                bbox: [80, 60, 150, 220],
+                bubble: None,
+                outline: None,
+                room: Some([20, 60, 240, 220]),
+                vertical: true,
+                ink: Some([10, 10, 10]),
+            },
+            TextItem {
+                id: 2,
+                text: "DUE TO A SERIES OF MISFORTUNES".into(),
+                bbox: [200, 60, 270, 220],
+                bubble: None,
+                outline: None,
+                room: Some([100, 60, 340, 220]),
+                vertical: true,
+                ink: Some([10, 10, 10]),
+            },
+        ];
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: &items,
+            style: &st,
+            lang: "en",
+        };
+        let mut out = page.clone();
+        let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
+        assert_eq!(drawn.len(), 2);
+        let r0 = drawn[0].rect;
+        let r1 = drawn[1].rect;
+        assert!(r0[2] <= r1[0], "drawn rects overlap: {r0:?} vs {r1:?}");
+    }
+
+    #[test]
+    fn adjacent_vertical_floating_regions_do_not_overlap() {
+        let page = RgbImage::from_pixel(500, 400, Rgb([255, 255, 255]));
+        let items = [
+            TextItem {
+                id: 1,
+                text: "TOP FLOATING LINE OF NARRATION".into(),
+                bbox: [80, 60, 320, 120],
+                bubble: None,
+                outline: None,
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+            },
+            TextItem {
+                id: 2,
+                text: "BOTTOM FLOATING LINE OF NARRATION".into(),
+                bbox: [80, 130, 320, 190],
+                bubble: None,
+                outline: None,
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+            },
+        ];
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: &items,
+            style: &st,
+            lang: "en",
+        };
+        let mut out = page.clone();
+        let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
+        assert_eq!(drawn.len(), 2);
+        let r0 = drawn[0].rect;
+        let r1 = drawn[1].rect;
+        assert!(
+            r0[3] <= r1[1],
+            "vertical drawn rects overlap: {r0:?} vs {r1:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_split_lobe_stays_strictly_inside_traced_outline() {
+        let page = RgbImage::from_pixel(400, 1500, Rgb([255, 255, 255]));
+        let outline = [100, 200, 168, 420];
+        let item = TextItem {
+            id: 1,
+            text: "WHERE'S THE HORSE?!".into(),
+            bbox: [110, 210, 158, 410],
+            bubble: Some([110, 210, 158, 410]),
+            outline: Some(outline),
+            room: None,
+            vertical: true,
+            ink: Some([10, 10, 10]),
+        };
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: std::slice::from_ref(&item),
+            style: &st,
+            lang: "en",
+        };
+        let mut out = page.clone();
+        let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
+        assert_eq!(drawn.len(), 1);
+        let r = drawn[0].rect;
+        assert!(
+            r[0] >= outline[0] && r[1] >= outline[1] && r[2] <= outline[2] && r[3] <= outline[3],
+            "drawn rect {r:?} spilled outside outline {outline:?}"
+        );
     }
 }

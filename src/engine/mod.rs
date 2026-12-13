@@ -31,7 +31,7 @@ use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 9;
+pub const OCR_VERSION: u32 = 10;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;
@@ -226,6 +226,12 @@ impl Pipeline {
                 room: trace.room,
                 lobes,
             });
+        }
+        let boxes: Vec<[i32; 4]> = regions.iter().map(|r| r.bbox).collect();
+        let mut rooms: Vec<Option<[i32; 4]>> = regions.iter().map(|r| r.room).collect();
+        bubble::clamp_sibling_rooms(&boxes, &mut rooms);
+        for (region, room) in regions.iter_mut().zip(rooms) {
+            region.room = room;
         }
         let stats = Stats {
             detect_ms,
