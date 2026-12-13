@@ -56,6 +56,7 @@ pub struct Settings {
     allowed_lrr: RwLock<Vec<String>>,
     /// Serialises `config.toml` writes together with in-memory live updates.
     apply_lock: Mutex<()>,
+    restart_pending: AtomicBool,
     updater: Arc<Updater>,
 }
 
@@ -93,6 +94,7 @@ impl Settings {
             translate: RwLock::new(TranslateDefaults::from_config(config)),
             allowed_lrr: RwLock::new(config.allowed_lrr_servers.clone()),
             apply_lock: Mutex::new(()),
+            restart_pending: AtomicBool::new(false),
             updater: Arc::new(Updater::new(shutdown)),
         }
     }
@@ -121,6 +123,56 @@ impl Settings {
     /// Whether startup update checks are enabled.
     pub fn check_updates(&self) -> bool {
         self.check_updates.load(Ordering::Relaxed)
+    }
+
+    /// Whether any saved setting requires a server restart to take effect.
+    pub fn has_restart_pending(&self) -> bool {
+        self.restart_pending.load(Ordering::Relaxed)
+    }
+
+    fn any_restart_pending(&self, saved: Option<&FileConfig>) -> bool {
+        let default = Config::default();
+        let started = &self.started;
+        let o = &self.overrides;
+        let pending = |overridden: bool, differs: bool| !overridden && differs;
+
+        pending(
+            o.listen.is_some(),
+            saved.and_then(|f| f.listen).unwrap_or(default.listen) != started.listen,
+        ) || pending(
+            o.device.is_some(),
+            saved.and_then(|f| f.device).unwrap_or(default.device) != started.device,
+        ) || pending(
+            o.models_dir.is_some(),
+            saved
+                .and_then(|f| f.models_dir.as_ref())
+                .unwrap_or(&default.models_dir)
+                != &started.models_dir,
+        ) || pending(
+            o.cache_dir.is_some(),
+            saved
+                .and_then(|f| f.cache_dir.as_ref())
+                .unwrap_or(&default.cache_dir)
+                != &started.cache_dir,
+        ) || pending(
+            o.inpaint,
+            saved.and_then(|f| f.inpaint).unwrap_or(default.inpaint) != started.inpaint,
+        ) || pending(
+            false,
+            saved
+                .and_then(|f| f.fetch_concurrency)
+                .unwrap_or(default.fetch_concurrency)
+                != started.fetch_concurrency,
+        ) || pending(
+            false,
+            saved
+                .and_then(|f| f.job_idle_minutes)
+                .unwrap_or(default.job_idle_minutes)
+                != started.job_idle_minutes,
+        ) || pending(
+            o.threads.is_some(),
+            saved.and_then(|f| f.threads) != started.threads,
+        )
     }
 
     /// In-app self-updater.
@@ -487,6 +539,16 @@ impl Settings {
             ),
         };
 
+        let any_pending = fields.listen.restart_pending
+            || fields.device.restart_pending
+            || fields.models_dir.restart_pending
+            || fields.cache_dir.restart_pending
+            || fields.inpaint.restart_pending
+            || fields.fetch_concurrency.restart_pending
+            || fields.job_idle_minutes.restart_pending
+            || fields.threads.restart_pending;
+        self.restart_pending.store(any_pending, Ordering::Relaxed);
+
         SettingsView {
             config_file: self.file.as_ref().map(|p| p.display().to_string()),
             log_file: logging::log_pattern(),
@@ -510,6 +572,7 @@ impl Settings {
             },
             status: SettingsStatus {
                 version: env!("CARGO_PKG_VERSION"),
+                pid: std::process::id(),
                 device: jobs.device().to_owned(),
                 queue: jobs.queue(),
                 pages_read: jobs.pages_read(),
@@ -537,9 +600,15 @@ impl Settings {
             // Keep disk write and in-memory updates in one transaction so concurrent PUTs cannot reorder them.
             let _guard = self.apply_lock.lock().await;
             let written = update.clone();
-            spawn_blocking(move || store::write_file(&file, &written))
-                .await
-                .map_err(|_| ApiError::Internal)??;
+            let file_for_read = file.clone();
+            let saved = spawn_blocking(move || {
+                store::write_file(&file, &written)?;
+                Ok::<_, ApiError>(FileConfig::read(&file_for_read).ok().flatten())
+            })
+            .await
+            .map_err(|_| ApiError::Internal)??;
+            self.restart_pending
+                .store(self.any_restart_pending(saved.as_ref()), Ordering::Relaxed);
 
             if let Some(mb) = update.cache_max_mb {
                 changed.push("cache_max_mb");
@@ -798,6 +867,7 @@ struct FieldView<T> {
 #[derive(Debug, Serialize)]
 struct SettingsStatus {
     version: &'static str,
+    pid: u32,
     device: String,
     queue: usize,
     pages_read: u64,
@@ -875,6 +945,8 @@ mod tests {
         let (saved, err) = s.read_saved();
         assert!(err.is_none());
         let initial = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(!s.has_restart_pending());
+        assert_eq!(initial.status.pid, std::process::id());
         assert!(!initial.fields.cache_dir.restart_pending);
         assert!(!initial.fields.fetch_concurrency.restart_pending);
         assert!(!initial.fields.job_idle_minutes.restart_pending);
@@ -894,6 +966,7 @@ mod tests {
         let (saved, err) = s.read_saved();
         assert!(err.is_none());
         let after = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(s.has_restart_pending());
         assert!(after.fields.cache_dir.restart_pending);
         assert!(after.fields.fetch_concurrency.restart_pending);
         assert!(after.fields.job_idle_minutes.restart_pending);
@@ -905,8 +978,19 @@ mod tests {
         Arc::clone(&s).apply(clear_threads).await.unwrap();
         let (saved, err) = s.read_saved();
         let cleared = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(s.has_restart_pending());
         assert!(!cleared.fields.threads.restart_pending);
         assert_eq!(cleared.fields.threads.saved, None);
+
+        // Also verify apply() updates has_restart_pending() without calling view().
+        let reset_rest: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "cache_dir": Config::default().cache_dir,
+            "fetch_concurrency": Config::default().fetch_concurrency,
+            "job_idle_minutes": Config::default().job_idle_minutes
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(reset_rest).await.unwrap();
+        assert!(!s.has_restart_pending());
     }
 
     #[tokio::test]

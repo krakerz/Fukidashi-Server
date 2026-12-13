@@ -1,0 +1,85 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- Viewfinder corner brackets -->
+    <path
+        android:pathData="M30.38,40.71 L30.38,31.86 Q30.38,30.38 31.86,30.38 L40.71,30.38"
+        android:strokeColor="#94A3B8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.43" />
+    <path
+        android:pathData="M67.29,30.38 L76.14,30.38 Q77.62,30.38 77.62,31.86 L77.62,40.71"
+        android:strokeColor="#94A3B8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.43" />
+    <path
+        android:pathData="M30.38,67.29 L30.38,76.14 Q30.38,77.62 31.86,77.62 L40.71,77.62"
+        android:strokeColor="#94A3B8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.43" />
+    <path
+        android:pathData="M67.29,77.62 L76.14,77.62 Q77.62,77.62 77.62,76.14 L77.62,67.29"
+        android:strokeColor="#94A3B8"
+        android:strokeLineCap="round"
+        android:strokeLineJoin="round"
+        android:strokeWidth="4.43" />
+
+    <!-- Text bars -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M40.71,39.24 L67.29,39.24 A2.21,2.21 0 0 1 67.29,43.67 L40.71,43.67 A2.21,2.21 0 0 1 40.71,39.24 Z" />
+    <path
+        android:fillAlpha="0.85"
+        android:fillColor="#E2E8F0"
+        android:pathData="M40.71,48.83 L59.9,48.83 A2.21,2.21 0 0 1 59.9,53.26 L40.71,53.26 A2.21,2.21 0 0 1 40.71,48.83 Z" />
+    <path
+        android:fillAlpha="0.45"
+        android:fillColor="#E2E8F0"
+        android:pathData="M40.71,64.33 L64.33,64.33 A2.21,2.21 0 0 1 64.33,68.76 L40.71,68.76 A2.21,2.21 0 0 1 40.71,64.33 Z" />
+
+    <!-- Scan beam gradient -->
+    <path android:pathData="M25.95,56.95 L82.05,56.95 L82.05,67.29 L25.95,67.29 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="25.95"
+                android:endY="67.29"
+                android:startX="25.95"
+                android:startY="56.95"
+                android:type="linear">
+                <item
+                    android:color="#5938BDF8"
+                    android:offset="0" />
+                <item
+                    android:color="#0038BDF8"
+                    android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Accent scan bar -->
+    <path android:pathData="M24.48,55.48 L83.52,55.48 A1.48,1.48 0 0 1 83.52,58.43 L24.48,58.43 A1.48,1.48 0 0 1 24.48,55.48 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="85"
+                android:endY="56.95"
+                android:startX="23"
+                android:startY="56.95"
+                android:type="linear">
+                <item
+                    android:color="#38BDF8"
+                    android:offset="0" />
+                <item
+                    android:color="#818CF8"
+                    android:offset="1" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

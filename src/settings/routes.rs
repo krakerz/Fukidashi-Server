@@ -28,6 +28,7 @@ pub fn routes(settings: Arc<Settings>) -> Router<AppState> {
         .route("/v1/settings", get(get_settings).put(put_settings))
         .route("/v1/settings/clear-cache", post(clear_cache))
         .route("/v1/settings/pause", post(pause))
+        .route("/v1/settings/restart", post(restart))
         .route("/v1/settings/update", get(get_update).post(post_update))
         .route_layer(middleware::from_fn_with_state(settings, local_only))
 }
@@ -177,4 +178,18 @@ async fn post_update(
         }
     }
     Ok(Json(updater.view()))
+}
+
+#[derive(Debug, Serialize)]
+struct RestartResponse {
+    restarting: bool,
+}
+
+async fn restart(State(state): State<AppState>) -> Result<Json<RestartResponse>, ApiError> {
+    state
+        .settings
+        .updater()
+        .restart()
+        .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
+    Ok(Json(RestartResponse { restarting: true }))
 }

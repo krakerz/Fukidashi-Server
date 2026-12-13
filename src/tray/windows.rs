@@ -108,6 +108,7 @@ struct Ui {
     pause: MenuItem,
     autostart: CheckMenuItem,
     update: MenuItem,
+    restart: MenuItem,
     ids: Ids,
 }
 
@@ -117,6 +118,7 @@ struct Ids {
     pause: MenuId,
     autostart: MenuId,
     update: MenuId,
+    restart: MenuId,
     quit: MenuId,
 }
 
@@ -132,6 +134,8 @@ impl Ids {
             Some(Action::ToggleAutostart)
         } else if *id == self.update {
             status.and_then(|s| s.update_item().and_then(|(_, act)| act))
+        } else if *id == self.restart {
+            Some(Action::Restart)
         } else if *id == self.quit {
             Some(Action::Quit)
         } else {
@@ -166,6 +170,8 @@ impl App {
             |(l, a)| (l, a.is_some()),
         );
         let update = MenuItem::new(update_label, update_enabled, None);
+        let (restart_label, restart_enabled) = status.restart_item();
+        let restart = MenuItem::new(restart_label, restart_enabled, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
         menu.append_items(&[
@@ -179,6 +185,7 @@ impl App {
             &autostart,
             &update,
             &PredefinedMenuItem::separator(),
+            &restart,
             &quit,
         ])?;
         let icon = TrayIconBuilder::new()
@@ -193,6 +200,7 @@ impl App {
             pause: pause.id().clone(),
             autostart: autostart.id().clone(),
             update: update.id().clone(),
+            restart: restart.id().clone(),
             quit: quit.id().clone(),
         };
         Ok(Ui {
@@ -201,6 +209,7 @@ impl App {
             pause,
             autostart,
             update,
+            restart,
             ids,
         })
     }
@@ -219,6 +228,9 @@ impl App {
         );
         ui.update.set_text(update_label);
         ui.update.set_enabled(update_enabled);
+        let (restart_label, restart_enabled) = status.restart_item();
+        ui.restart.set_text(restart_label);
+        ui.restart.set_enabled(restart_enabled);
         if let Err(e) = ui.icon.set_tooltip(Some(status.tooltip())) {
             warn!(error = %e, "cannot update the tray tooltip");
         }

@@ -614,6 +614,29 @@ impl Updater {
         if !ready {
             bail!("no update is ready to restart");
         }
+        self.spawn_and_shutdown()
+    }
+
+    /// Spawns a fresh server process with the original arguments and triggers shutdown.
+    ///
+    /// Works for both installed bundles and source builds, but refuses to run while an
+    /// update is being downloaded or installed.
+    ///
+    /// # Errors
+    /// Returns an error if an update is currently downloading or extracting, or if spawning
+    /// the new process fails.
+    pub fn restart(&self) -> Result<()> {
+        let busy = matches!(
+            *self.state.read().expect("lock poisoned"),
+            UpdateState::Downloading { .. } | UpdateState::Extracting { .. }
+        );
+        if busy {
+            bail!("cannot restart while an update is in progress");
+        }
+        self.spawn_and_shutdown()
+    }
+
+    fn spawn_and_shutdown(&self) -> Result<()> {
         let exe = self
             .exe_path
             .as_ref()
@@ -1062,5 +1085,21 @@ mod tests {
         assert!(verify_signature_with_key(msg, sig.as_ref(), &pub_b64).is_ok());
         assert!(verify_signature_with_key(b"tampered", sig.as_ref(), &pub_b64).is_err());
         assert!(verify_signature_with_key(msg, &sig.as_ref()[..63], &pub_b64).is_err());
+    }
+
+    #[test]
+    fn restart_rejected_while_downloading_or_extracting() {
+        let updater = Updater::new(Arc::new(Notify::new()));
+        updater.set_state(UpdateState::Downloading {
+            version: "v0.9.9".into(),
+            received: 0,
+            total: 100,
+        });
+        assert!(updater.restart().is_err());
+
+        updater.set_state(UpdateState::Extracting {
+            version: "v0.9.9".into(),
+        });
+        assert!(updater.restart().is_err());
     }
 }

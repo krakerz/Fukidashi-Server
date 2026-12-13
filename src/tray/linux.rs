@@ -97,6 +97,12 @@ impl Tray for FukidashiTray {
             items.push(Self::item(label, action.is_some(), action));
         }
         items.push(MenuItem::Separator);
+        let (restart_label, restart_enabled) = s.restart_item();
+        items.push(Self::item(
+            restart_label,
+            restart_enabled,
+            Some(Action::Restart),
+        ));
         items.push(Self::item("Quit".into(), true, Some(Action::Quit)));
         items
     }
