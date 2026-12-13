@@ -37,6 +37,8 @@ const MIN_LOBE_PX: u32 = 32;
 const LOBE_MIN_WIDTH_SHARE: f32 = 0.5;
 /// Moving-average radius (px) applied to the width profiles before looking for waists.
 const PROFILE_SMOOTH: u32 = 2;
+/// Minimum gap (px) kept between a region's `room` and any sibling box or `room`.
+const ROOM_SIBLING_GAP: i32 = 6;
 
 /// Layout areas around one text box, in page pixels `[l, t, r, b]`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -665,6 +667,107 @@ fn free_room(
         return None;
     }
     Some([(l - gl) as i32, t as i32, (r + gr) as i32, b as i32])
+}
+
+/// Clamps each region's `room` so it never intrudes into any sibling region's `bbox`
+/// (keeping [`ROOM_SIBLING_GAP`] px) and splits overlapping sibling `room`s at the
+/// midpoint between their original boxes.
+pub fn clamp_sibling_rooms(boxes: &[[i32; 4]], rooms: &mut [Option<[i32; 4]>]) {
+    let n = boxes.len().min(rooms.len());
+    // 1. Clamp each room against every sibling's original bbox.
+    for i in 0..n {
+        let Some(mut ri) = rooms[i] else { continue };
+        let bi = boxes[i];
+        for (j, &bj) in boxes.iter().enumerate().take(n) {
+            if i == j {
+                continue;
+            }
+            let vert_overlap = ri[1] < bj[3] + ROOM_SIBLING_GAP && ri[3] > bj[1] - ROOM_SIBLING_GAP;
+            let horiz_overlap =
+                ri[0] < bj[2] + ROOM_SIBLING_GAP && ri[2] > bj[0] - ROOM_SIBLING_GAP;
+            if !(vert_overlap && horiz_overlap) {
+                continue;
+            }
+            let horiz_sep = (bi[0] - bj[2]).max(bj[0] - bi[2]);
+            let vert_sep = (bi[1] - bj[3]).max(bj[1] - bi[3]);
+            if horiz_sep >= vert_sep {
+                if bj[0] + bj[2] <= bi[0] + bi[2] {
+                    ri[0] = ri[0].max((bj[2] + ROOM_SIBLING_GAP).min(bi[0]));
+                } else {
+                    ri[2] = ri[2].min((bj[0] - ROOM_SIBLING_GAP).max(bi[2]));
+                }
+            } else if bj[1] + bj[3] <= bi[1] + bi[3] {
+                ri[1] = ri[1].max((bj[3] + ROOM_SIBLING_GAP).min(bi[1]));
+            } else {
+                ri[3] = ri[3].min((bj[1] - ROOM_SIBLING_GAP).max(bi[3]));
+            }
+        }
+        rooms[i] = Some(ri);
+    }
+
+    // 2. Split any remaining overlapping sibling rooms at the midpoint between their boxes.
+    let half_gap = ROOM_SIBLING_GAP / 2;
+    let other_gap = ROOM_SIBLING_GAP - half_gap;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let (Some(mut ri), Some(mut rj)) = (rooms[i], rooms[j]) else {
+                continue;
+            };
+            let overlap = ri[0] < rj[2] + ROOM_SIBLING_GAP
+                && ri[2] > rj[0] - ROOM_SIBLING_GAP
+                && ri[1] < rj[3] + ROOM_SIBLING_GAP
+                && ri[3] > rj[1] - ROOM_SIBLING_GAP;
+            if !overlap {
+                continue;
+            }
+            let (bi, bj) = (boxes[i], boxes[j]);
+            let horiz_sep = (bi[0] - bj[2]).max(bj[0] - bi[2]);
+            let vert_sep = (bi[1] - bj[3]).max(bj[1] - bi[3]);
+            if horiz_sep >= vert_sep {
+                let left_first = bi[0] + bi[2] <= bj[0] + bj[2];
+                let (bl, br) = if left_first { (bi, bj) } else { (bj, bi) };
+                let mid = if bl[2] <= br[0] {
+                    (bl[2] + br[0]) / 2
+                } else {
+                    (bl[0] + bl[2] + br[0] + br[2]) / 4
+                };
+                if left_first {
+                    ri[2] = ri[2].min((mid - half_gap).max(bi[2]));
+                    rj[0] = rj[0].max((mid + other_gap).min(bj[0]));
+                } else {
+                    rj[2] = rj[2].min((mid - half_gap).max(bj[2]));
+                    ri[0] = ri[0].max((mid + other_gap).min(bi[0]));
+                }
+            } else {
+                let top_first = bi[1] + bi[3] <= bj[1] + bj[3];
+                let (bt, bb) = if top_first { (bi, bj) } else { (bj, bi) };
+                let mid = if bt[3] <= bb[1] {
+                    (bt[3] + bb[1]) / 2
+                } else {
+                    (bt[1] + bt[3] + bb[1] + bb[3]) / 4
+                };
+                if top_first {
+                    ri[3] = ri[3].min((mid - half_gap).max(bi[3]));
+                    rj[1] = rj[1].max((mid + other_gap).min(bj[1]));
+                } else {
+                    rj[3] = rj[3].min((mid - half_gap).max(bj[3]));
+                    ri[1] = ri[1].max((mid + other_gap).min(bi[1]));
+                }
+            }
+            rooms[i] = Some(ri);
+            rooms[j] = Some(rj);
+        }
+    }
+
+    // 3. Drop any room that collapsed back into its own bbox.
+    for i in 0..n {
+        if let Some(r) = rooms[i] {
+            let b = boxes[i];
+            if r[0] >= b[0] && r[2] <= b[2] && r[1] >= b[1] && r[3] <= b[3] {
+                rooms[i] = None;
+            }
+        }
+    }
 }
 
 fn mask_at(g: &GrayImage, rx: u32, ry: u32, bw: u32, bh: u32) -> bool {
@@ -1526,5 +1629,28 @@ mod tests {
             rect[2] <= 190 || rect[1] >= 190,
             "bubble rect crossed into dark notch: {rect:?}"
         );
+    }
+
+    #[test]
+    fn sibling_rooms_split_at_midpoint_without_overlapping() {
+        let boxes = [[100, 100, 140, 220], [180, 100, 220, 220]];
+        let mut rooms = [Some([20, 100, 260, 220]), Some([60, 100, 300, 220])];
+        clamp_sibling_rooms(&boxes, &mut rooms);
+        let r0 = rooms[0].expect("left room kept");
+        let r1 = rooms[1].expect("right room kept");
+        assert!(r0[2] + ROOM_SIBLING_GAP <= r1[0], "r0={r0:?} r1={r1:?}");
+        assert!(
+            r0[2] <= 160 && r1[0] >= 160,
+            "midpoint split: r0={r0:?} r1={r1:?}"
+        );
+    }
+
+    #[test]
+    fn sibling_room_clamps_against_bubble_without_room() {
+        let boxes = [[100, 100, 140, 220], [170, 100, 230, 220]];
+        let mut rooms = [Some([40, 100, 220, 220]), None];
+        clamp_sibling_rooms(&boxes, &mut rooms);
+        let r0 = rooms[0].expect("left room kept");
+        assert!(r0[2] + ROOM_SIBLING_GAP <= boxes[1][0], "r0={r0:?}");
     }
 }

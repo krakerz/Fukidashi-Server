@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.9.1] — 2026-12-13
+
+### Fixed
+- Adjacent floating narration blocks no longer expand horizontally into each other and overlap.
+- Text in narrow speech bubbles and split lobes stays inside the traced bubble outline instead of crossing borders.
+- Tightened default inpainting mask dilation (`inpaint_dilate` default 3) to reduce smudging into surrounding artwork.
+
 ## [0.9.0] — 2026-12-13
 
 ### Added

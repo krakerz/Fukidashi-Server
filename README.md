@@ -1,338 +1,339 @@
 # Fukidashi Server
 
-A manga OCR server: [comic-text-detector](https://github.com/dmMaze/comic-text-detector)
-finds the speech bubbles and [manga-ocr](https://github.com/kha-white/manga-ocr)
-reads them. Inference runs on the GPU through WebGPU/Vulkan (AMD, Intel and
-NVIDIA) and falls back to the CPU. [BunkoRead](https://github.com/krakerz/BunkoRead) is the first client.
+A LAN manga OCR, inpainting, translation, and typesetting server powered by `comic-text-detector` and `manga-ocr`.
 
-It runs on a PC in your network, reads whole
-[LANraragi](https://github.com/Difegue/LANraragi) books ahead of the reader and
-hands the client the speech bubbles (box, reading order, vertical or
-horizontal, Japanese text). It can also translate and typeset a page on the PC
-and serve the finished image (see [Translated pages](#translated-pages)).
+## Description
 
-Models: [comic-text-detector](https://github.com/dmMaze/comic-text-detector)
-(bubble and text-line detection) and
-[manga-ocr](https://github.com/kha-white/manga-ocr) (recognition), as ONNX
-exports (Apache-2.0) from Hugging Face. They are downloaded on first start
-(about 555 MB) and checked against pinned sha256 sums.
+Reading raw manga on a phone or tablet usually means running heavy OCR models on-device or copying text manually. Fukidashi Server runs on a PC in your local network, detects speech bubbles and text lines with [comic-text-detector](https://github.com/dmMaze/comic-text-detector) and reads Japanese text with [manga-ocr](https://github.com/kha-white/manga-ocr) (ONNX exports, Apache-2.0, downloaded from Hugging Face on first start and verified against pinned SHA-256 checksums).
 
-## Run
+For [BunkoRead](https://github.com/krakerz/BunkoRead) and [LANraragi](https://github.com/Difegue/LANraragi), it reads whole books ahead of the reader and serves structured speech bubbles (bounding box, reading order, orientation, Japanese text, optional text masks). For clients without LANraragi—such as the bundled [KomaKit](https://github.com/krakerz/Fukidashi-Server) Android plugin—it also accepts single-image uploads. With inpainting enabled, it can erase original text, translate bubbles, and typeset finished pages on the PC.
+
+## Features
+
+- **Cross-vendor GPU acceleration with CPU fallback:** Runs via WebGPU/Dawn (Vulkan on Linux for AMD, Intel, and NVIDIA; Direct3D 12 on Windows; Metal on macOS), DirectML on Windows, optional CUDA, or multi-threaded CPU.
+- **LANraragi book read-ahead & single-image endpoints:** Prefetches and caches upcoming pages in the background while prioritizing the page currently being read, or processes standalone image uploads.
+- **Optional LaMa inpainting & server-side typesetting:** Erases text on textured backgrounds with LaMa (`lama-manga`), traces bubble interiors, splits joined multi-lobe bubbles, and fits translated text with built-in or on-demand Noto/Comic Neue fonts.
+- **Multiple translation backends:** Supports OpenAI-compatible LLM servers (including local models) as well as unofficial `google_web`, `bing_web`, and `deepl_web` endpoints.
+- **Local `/settings` web UI:** Live status, cache management, OCR pause/resume, `config.toml` editing (distinguishing live vs. restart-required settings with a restart banner button), and self-update controls—restricted to the host machine.
+- **Linux & Windows system tray:** Status, Open settings, Pause/Resume OCR, Start with system, Check for updates / install updates, Restart server, Open log folder, and Quit.
+- **KomaKit Android plugin APK:** Companion plugin shipped alongside server releases for live translation in KomaKit (KomaKit text overlay or server-rendered typeset).
+
+## Dependencies
+
+### Runtime
+
+- **Linux (GPU):** System Vulkan loader (`libvulkan` and a Vulkan driver such as Mesa RADV/ANV or proprietary NVIDIA). `libwebgpu_dawn.so` is shipped next to the binary.
+- **Linux (tray, optional):** A StatusNotifierItem host (e.g., waybar `tray` module, KDE, or GNOME with the AppIndicator extension) and `xdg-open`. If none is present, the server still runs without the tray icon.
+- **Windows:** DirectML (`DirectML.dll`, bundled in the release archive) or Direct3D 12. No extra runtime installs needed.
+- **CPU-only / headless:** No GPU or display dependencies.
+- **Models (downloaded on first start):** ~555 MB for `comic-text-detector` and `manga-ocr` (+ 109 MB for `lama-manga` when inpainting is enabled), SHA-256 verified.
+
+### Build
+
+- **Server:** Rust >= 1.92 and Cargo. Default Linux/Windows builds require no extra system dev libraries (`pkg-config` is used on Linux if needed by `-sys` crates).
+- **KomaKit plugin APK (optional, in `komakit-fukidashi/`):** JDK 25 (Temurin), Android SDK (`platforms;android-37.2`, `build-tools;36.0.0`), and Git submodules (`komakit-plugin-api`).
+
+## Installation
+
+### Linux
+
+1. Download `fukidashi-server-v<version>-linux-x86_64.tar.gz` from [GitHub Releases](https://github.com/krakerz/Fukidashi-Server/releases) and unpack it:
+   ```sh
+   tar xzf fukidashi-server-v*-linux-x86_64.tar.gz
+   cd fukidashi-server
+   ```
+2. Install for your user (puts binaries and `libwebgpu_dawn.so` in `~/.local/share/fukidashi-server/app`, symlinks in `~/.local/bin`, and adds a desktop entry):
+   ```sh
+   ./install.sh
+   ```
+   Or run directly from the unpacked folder with `./fukidashi-server` (keep `libwebgpu_dawn.so` next to the binary).
+3. To reach it from other devices on your LAN, open TCP port `8790` in your firewall for your local subnet only (for example, `sudo ufw allow from 192.168.0.0/16 to any port 8790 proto tcp`).
+
+### Windows
+
+1. Download `fukidashi-server-v<version>-windows-x86_64.zip` from [GitHub Releases](https://github.com/krakerz/Fukidashi-Server/releases) and extract it.
+2. Double-click `fukidashi-tray.exe` to run with a system tray icon and no console window, or run `.\fukidashi-server.exe` in PowerShell. Keep the bundled `.dll` files in the same folder as the `.exe`.
+3. Allow the program or TCP port `8790` through Windows Firewall for **Private** networks only.
+
+### KomaKit plugin (Android)
+
+Each release includes `fukidashi-komakit-plugin-v<version>-release.apk`:
+
+1. Download and install the `.apk` on your Android device.
+2. In KomaKit, open **Settings → Plugins** and trust the plugin.
+3. Set the Fukidashi Server address in the plugin settings.
+4. Choose your display mode (KomaKit text overlay or server-rendered typeset) and toggle **Translate** in the reader toolbar.
+
+## Building from source
+
+### Server
+
+Requires Rust 1.92 or newer:
+
+```sh
+# Linux default (WebGPU + system tray)
+cargo build --release
+# Copy libwebgpu_dawn.so (symlinked into target/release) alongside the binary:
+cp -L target/release/libwebgpu_dawn.so /path/to/install/
+
+# Linux headless (WebGPU, no tray)
+cargo build --release --no-default-features --features webgpu
+
+# CPU-only, no tray (single self-contained binary)
+cargo build --release --no-default-features
+
+# Windows (DirectML + system tray; ort does not bundle WebGPU + DirectML together on Windows)
+cargo build --release --no-default-features --features tray
+
+# Optional NVIDIA CUDA provider (not picked by `--device auto`)
+cargo build --release --features cuda
+```
+
+### KomaKit plugin APK
+
+```sh
+git submodule update --init --recursive
+cd komakit-fukidashi
+./gradlew :app:distApk
+```
+
+## Usage
+
+Start the server (downloads and verifies models on first run, then listens on `0.0.0.0:8790`):
+
+```sh
+fukidashi-server
+```
+
+Open `http://127.0.0.1:8790/settings` in a browser on the same PC to configure settings, or pass `--headless` / `serve` to run without a tray icon.
+
+### CLI commands and flags
 
 ```text
-fukidashi-server [serve] [--device auto|webgpu|directml|cpu|cuda]
-                  [--listen 0.0.0.0:8790] [--models-dir DIR] [--cache-dir DIR]
-                  [--cache-max-mb 2048] [--threads N] [--allow-public]
-                  [--inpaint] [--offline] [--config FILE]
-fukidashi-server tray [same options]   # server + system tray icon
-fukidashi-server models fetch      # only download and verify the models
-fukidashi-tray [same options]      # same as `fukidashi-server tray`, no console window on Windows
+fukidashi-server [OPTIONS] [COMMAND]
+  serve                         Run without a system tray icon
+  tray                          Run with a system tray icon (default when built with `tray`)
+  models fetch                  Only download and verify the ONNX models
+
+fukidashi-tray [OPTIONS]        Same as `fukidashi-server tray`, no console window on Windows
 ```
 
-`serve` (the default) is headless and never touches D-Bus or a display. `tray`
-adds a tray icon with the status, Open settings, Pause/Resume OCR, Start with
-system, Open log folder and Quit. On Linux it needs a StatusNotifierItem host (the waybar `tray`
-module, KDE; GNOME with the AppIndicator extension) and `xdg-open`; if none is
-there, the server runs without the icon. Start with system writes
-`~/.config/autostart/fukidashi-server.desktop` (Linux) or a Run registry value
-(Windows) that starts `fukidashi-tray` next to the running program (or
-`fukidashi-server tray` when it is not there).
+Options:
+- `--device auto|webgpu|directml|cpu|cuda` — Execution provider (default `auto`).
+- `--listen ADDR` — Listen address (default `0.0.0.0:8790`).
+- `--models-dir DIR` — Model storage directory.
+- `--cache-dir DIR` — Result cache directory.
+- `--cache-max-mb N` — Cache size cap in MB (default `2048`).
+- `--threads N` — CPU intra-op threads (default: half the logical CPUs).
+- `--allow-public` — Accept clients outside private/LAN IP ranges.
+- `--inpaint` — Enable LaMa text erasure over textured backgrounds (GPU only; downloads 109 MB model).
+- `--inpaint-dilate N` — Extra dilation around detected text masks when inpainting (`0–16` px, default `5`).
+- `--offline` — Never download models; fail if any required model is missing.
+- `--config FILE` — Path to `config.toml`.
+- `--headless` — Run without a system tray icon.
 
-In tray mode (both programs) the log also goes to a daily-rotated file, the last
-7 days kept, panics included; `serve` logs to the terminal only. The page at
-/settings shows the path. Folder: `~/.local/share/fukidashi-server/logs`
-(Linux), `%LOCALAPPDATA%\fukidashi-server\data\logs` (Windows), files named
-`fukidashi-server.YYYY-MM-DD.log`.
+### System tray
 
-Settings come from built-in defaults, then `config.toml` in the user config
-directory (or `--config`), then flags. Keys: `listen`, `device`, `models_dir`,
-`cache_dir`, `cache_max_mb`, `allow_public`, `fetch_concurrency`,
-`job_idle_minutes`, `threads`, `inpaint` (bool, default off; see Inpainting), `allowed_lrr_servers` (list of LANraragi base
-URLs books may come from; empty = any). Models and cache default to the user data and
-cache directories; set `--models-dir` to keep them elsewhere. `--offline`
-never downloads and fails if a model is missing.
+In tray mode (`fukidashi-server tray` or `fukidashi-tray`), the menu provides:
+- Status summary (queued pages / pages read)
+- **Open settings** (opens `http://127.0.0.1:8790/settings`)
+- **Pause OCR** / **Resume OCR**
+- **Start with system** (writes `~/.config/autostart/fukidashi-server.desktop` on Linux or a Windows `Run` registry entry)
+- **Check for updates** (and **Update to `<version>`** / **Restart to `<version>`** when an update is available on installed release builds)
+- **Restart server** (shows `(settings pending)` when restart-required settings were saved)
+- **Open log folder**
+- **Quit**
 
-Open TCP port 8790 on the PC's firewall for your LAN. The server only answers
-loopback, private (192.168/16, 10/8, 172.16/12), link-local, CGNAT
-(100.64/10) and IPv6 ULA / link-local peers unless you pass `--allow-public`.
-Do not expose it to the internet: it has no login.
+### Settings page and configuration
 
-Logs go to stderr; `RUST_LOG=fukidashi_server=debug` for more.
+Settings load in order: built-in defaults → `config.toml` → CLI flags. Default `config.toml` locations:
+- Linux: `~/.config/fukidashi-server/config.toml` (or `$XDG_CONFIG_HOME/fukidashi-server/config.toml`)
+- Windows: `%APPDATA%\fukidashi-server\config\config.toml`
 
-## GPU
+`http://127.0.0.1:8790/settings` is served only to the local machine (other peers receive `403`). It shows queue status, pages read, and cache usage; lets you pause OCR, clear the cache, check/install updates, and edit `config.toml` while preserving comments.
+- **Applied immediately:** `cache_max_mb`, `allow_public`, `allowed_lrr_servers`, translation defaults, and layout tuning keys.
+- **Require restart:** `listen`, `device`, `models_dir`, `inpaint`, `inpaint_dilate` (the page marks these and shows a **Restart server** banner button when saved).
 
-`--device auto` tries, in order: WebGPU (through Dawn: Vulkan on Linux, so AMD,
-Intel and NVIDIA all work; Direct3D 12 on Windows; Metal on macOS), DirectML on
-Windows, then the CPU. `health` reports the provider that is in use. A provider
-that cannot start is skipped with a warning (an explicit `--device webgpu`
-fails instead). There is no NVIDIA-only path in the default build; CUDA needs
-`cargo build --features cuda` and `--device cuda`.
+Core `config.toml` keys: `listen`, `device`, `models_dir`, `cache_dir`, `cache_max_mb`, `allow_public`, `fetch_concurrency`, `job_idle_minutes`, `threads`, `inpaint`, `inpaint_dilate`, `check_updates`, `allowed_lrr_servers` (list of allowed LANraragi base URLs; empty = any). See [Translated pages](#translated-pages) for translation and layout keys.
 
-Measured on an AMD RX 9070 XT (Linux, Vulkan/RADV): about 0.4 to 0.9 s per
-page, CPU about 1.3 s per page (16 threads).
+### Logs
 
-### Files next to the binary
+- **`serve` / `--headless`:** Logs to stderr (`RUST_LOG=fukidashi_server=debug` for verbose logs).
+- **`tray`:** Also writes daily-rotated log files (`fukidashi-server.YYYY-MM-DD.log`, 7 days kept, panics included) to `~/.local/share/fukidashi-server/logs` (Linux) or `%LOCALAPPDATA%\fukidashi-server\data\logs` (Windows).
 
-- A WebGPU build (the default) needs `libwebgpu_dawn.so` (12 MB) in the same
-  folder as `fukidashi-server`. The binary looks there (`$ORIGIN` runpath), so
-  copying both files together is enough. After `cargo build --release` it is
-  at `target/release/libwebgpu_dawn.so` (a link into the build cache: copy it
-  with `cp -L`). The system Vulkan loader must be installed.
-- `cargo build --release --no-default-features` makes a CPU-only build without
-  the tray: one self-contained file (about 33 MB), no extra libraries.
-- Windows (DirectML, WebGPU on Direct3D 12) and macOS builds are not tested yet.
-  The system tray is implemented for Linux and Windows only.
+### Systemd user service (Linux)
 
-### Building from source
-
-Rust 1.92 or newer. `cargo build --release` builds the default features
-(`webgpu`, `tray`); the tray needs no system libraries. Headless build:
-`cargo build --release --no-default-features --features webgpu`. Windows builds
-use DirectML only (no WebGPU provider there): `cargo build --release
---no-default-features --features tray`.
-
-## API
-
-JSON, `snake_case`. Errors: `{ "error": "<code>", "message": "..." }` with
-`bad_request` (400), `lrr_unauthorized` (401),
-`archive_not_found` / `job_not_found` (404), `unsupported_image` (415),
-`lrr_unreachable` (502), `busy` (503), `internal` (500), `forbidden` (403,
-peer outside the LAN), `lrr_not_allowed` (403, server not in
-`allowed_lrr_servers`), `paused` (503, OCR paused), `not_local` (403, settings
-endpoints from another computer), `config_file` (500, `config.toml` not writable), `image_not_found` (404),
-`render_unavailable` (404), `render_profile_missing` (409), `translate_failed`
-(502), `translate_rate_limited` (429), `font_unavailable` (502), see below.
-
-| Endpoint | Purpose |
-|---|---|
-| `GET /v1/health` | `{name, version, ocr_version, device, queue, paused, inpaint, inpaint_version, render, render_version, typesetter_version, render_ahead, image_translate, translate_version}`; `image_translate` is true when the single-image endpoints exist; `render` is true when pages can be rendered (inpainting is on), `render_version` and `typesetter_version` change when page composition or typesetting changes, `translate_version` changes when translation output changes, `render_ahead` is the number of pages rendered ahead; `inpaint` is true only when inpainting is enabled and its model loaded on a GPU. `inpaint_version` changes whenever `/clean` patches for the same page change: key cached patches on it. |
-| `POST /v1/books` | body `{lrr_url, archive_id, page, api_key}` (`api_key` optional, kept in memory only). Returns `{job_id, pages, ocr_version, done}` (plus `render`, see below, when the book has a render profile). Idempotent per server + archive: re-focuses the job on `page` and retries failed pages. An optional `render` object sets the [translation profile](#translated-pages). |
-| `GET /v1/books/{job_id}/pages/{index}?wait=0..30&prefetch=1` | `200` page result when ready, else bumps the page to the front of the queue (the newest such request wins; older ones fall back to read-ahead) and waits up to `wait` s, then `202 {status: "pending", position}`. With `prefetch=1` (or `true`) the request is speculative: it never takes the front or demotes the page being read, the page just stays at read-ahead priority. `404 job_not_found` after a restart: post the book again. |
-| `GET /v1/books/{job_id}/pages/{index}/clean?wait=0..30&prefetch=1` | `200 {index, inpaint_version, patches: [{id, box: [l, t, r, b], png}]}`: the region's box area with its text erased (base64 RGB PNG of exactly `box`, clamped to the page), only for regions on textured backgrounds (may be empty). Waits for the page's OCR like the page endpoint, then answers the same `202 {status: "pending", position}` on timeout. `404 inpaint_disabled` when inpainting is off, `404 job_not_found`, `400` for an index out of range. |
-| `GET /v1/books/{job_id}/pages/{index}/rendered?wait=0..30&prefetch=1&format=jpeg\|webp\|png&lang=xx` | The page cleaned, translated and typeset: `200` image (`jpeg` q90 by default, `webp` is lossless), headers `ETag` (changes with every setting that changes the image; `If-None-Match` answers `304`), `X-Fukidashi-Render-Version`. `202 {status: "pending", position}` while the page's OCR or a font download is pending. See [Translated pages](#translated-pages). |
-| `GET /v1/books/{job_id}/pages/{index}/translated?wait=0..30&prefetch=1&lang=xx` | `200 {index, lang, engine, texts: {"<region id>": "text"}, partial}`; `202 {status: "pending", position}` like `/rendered`. Works without inpainting. |
-| `GET /v1/fonts` | `[{name, family, scripts, bundled, downloaded, size_bytes}]`: the names `style.font` accepts. |
-| `GET /v1/books/{job_id}/pages?since=<seq>&wait=0..30` | `{seq, done, total, pages: [...]}`: pages finished after `seq` (pages that were already cached count as finished when the job opens). Waits when there are none. |
-| `POST /v1/ocr/image` | multipart field `image` (up to 25 MB): one page, `index` 0, `200` result or `415 unsupported_image`. Cached by the sha256 of the bytes. `503 paused` while OCR is paused. |
-| `POST /v1/images/translate?wait=0..30&clean=0\|1&rendered=0\|1` | Translate one uploaded image without LANraragi, see [Single images](#single-images). |
-| `GET /v1/images/{image_id}/translated?wait=&clean=&rendered=` | The same answer by id, without re-uploading. `404 image_not_found` when unknown or evicted. |
-| `GET /v1/images/{image_id}/rendered?wait=0..30&format=jpeg\|webp\|png` | The full rendered page, with `ETag` / `304` and `202` like the book `/rendered`. |
-| `GET /v1/settings`, `PUT /v1/settings` | Settings page data and update (this computer only). |
-| `POST /v1/settings/clear-cache` | Deletes all cached results, answers `{freed_bytes}` (this computer only). |
-| `POST /v1/settings/pause` | body `{paused: bool}`: pause or resume OCR (this computer only). |
-
-Page result:
-
-```json
-{ "index": 5, "w": 1280, "h": 1817, "ocr_version": 3, "ms": 640,
-  "regions": [ { "id": 1, "box": [l, t, r, b], "vertical": true,
-                 "text": "...", "conf": 0.91, "lines": [[l, t, r, b]],
-                 "mask": { "w": 31, "h": 74, "png": "<base64>" } } ],
-  "error": null }
-```
-
-Boxes are in pixels of the decoded LANraragi page (`w` x `h`); `id` is the
-reading order from 1. `mask` (optional, left out when no text pixel was found)
-holds the region's text pixels: a base64 8-bit grayscale PNG, 255 = text, that
-covers exactly `box`; `w` x `h` is the mask's own (reduced) resolution, so scale
-it to the box. A page that failed has `error` set (`unsupported_image`,
-`lrr_unreachable`, `lrr_unauthorized`, `page_not_found`, `internal`), no
-regions, and is not cached. `index` is the position in LANraragi's
-`/api/archives/{id}/files` list, 0-based.
-
-## Translated pages
-
-Open the book with a `render` object (every part is optional; missing parts use the
-server defaults from `config.toml`) and ask for `/rendered`:
-
-```json
-"render": {
-  "source_lang": "ja", "target_lang": "en",
-  "translator": { "kind": "openai", "base_url": "http://192.168.1.10:1234",
-                  "model": "plamo-2-translate", "prompt_style": "plamo", "json_mode": false,
-                  "disable_thinking": true, "unload_other_models": false,
-                  "timeout_s": 20, "api_key": "sk-..." },
-  "style": { "font": "comic-neue-bold", "text_color": "#000000", "stroke_color": "#ffffff",
-             "stroke_width": 0.07, "art_text_color": "#ffffff", "font_scale": 1.0,
-             "art_font_scale": 1.0, "min_size_px": null, "max_size_px": null,
-             "line_spacing": 1.1, "uppercase": true },
-  "skip_outside_bubbles": false, "use_context": true,
-  "glossary": [["先輩", "senpai"]]
-}
-```
-
-- `kind` is `google_web`, `bing_web`, `deepl_web` (the public web endpoints, no key) or
-  `openai` (any OpenAI-compatible server; `prompt_style` `plamo` or `chat_json`).
-  Unknown fields inside `render` are rejected. `text_color` left out means "the
-  colour of the original ink".
-- Re-opening a book without a `render` field keeps its profile, an object replaces
-  it, `"render": null` removes it. The answer echoes `render: {target_lang,
-  translator_kind, translator_source, font}` (never a key); `translator_source` is
-  `server` when `allow_client_translator = false` made the server ignore the
-  client's translator.
-- Rendering needs inpainting (`render_unavailable` otherwise): the server erases the
-  text of every region (LaMa), runs a second pass over leftover strokes on flat
-  backgrounds, then typesets the translation. `render_profile_missing` means the book
-  was opened without a profile. A translator that fails answers `translate_failed`
-  (`translate_rate_limited` for HTTP 429); when some texts are cached they are used.
-- Two cache levels: translated texts (keyed by the translation settings) and images
-  (additionally by style, format, inpaint settings and typesetter version), so a style
-  change re-renders without translating again. The API key is never part of a key or
-  written to the cache. `render_cache = false` keeps images off the disk.
-- `render_ahead` (default 3, max 10, 0 = off) renders the following pages in the
-  background at low priority, only while no reader request waits, within the book and
-  while the book is in use. A client's `prefetch=1` request for such a page shares the
-  work. The page JSON gets `translated` (`{"<region id>": "text"}`) and
-  `translated_lang` once the texts of that page are cached; it never starts a
-  translation.
-- Fonts: Comic Neue (default) and Noto Sans are built in (SIL OFL 1.1, licences in
-  `assets/fonts/`). Chinese, Japanese, Korean and Thai targets use Noto Sans CJK / Thai,
-  downloaded on first use (sha256 pinned, into `<models_dir>/fonts/`); until then the
-  request answers `202`, and `502 font_unavailable` when the download failed.
-
-**Security.** `translator.api_key` travels over plain HTTP on your LAN and is held in
-memory only. On a network you do not trust, set `allow_client_translator = false` and
-keep the key on the server (`openai_api_key`, stored in plain text in `config.toml`;
-the settings page only shows whether one is set). A client-supplied `base_url` makes the
-server call that address, which is why the switch exists. The server's own key is never
-sent to a client-chosen `base_url`. The free web translators are unofficial endpoints
-and can break without notice.
-
-**LLM on `localhost`.** The server now calls the LLM, so `localhost` in a client's
-`base_url` means the PC the server runs on, not the phone.
-
-Config keys (all optional, also on the settings page): `render_cache` (true),
-`translate_backend` (`google_web`), `translate_target` (`en`), `openai_base_url`,
-`openai_model`, `openai_api_key`, `allow_client_translator` (true), `render_ahead` (3).
-
-Layout keys (optional, also on the settings page; floats unless noted). `split_bubbles`
-(true) gives a joined bubble one translation piece per lobe; `split_waist_ratio`
-(0.75, 0.40-0.90) and `split_min_lobe` (0.25, 0.10-0.45) tune where it splits.
-Bubble tracing: `bubble_color_tolerance` (26, 8-60, int), `bubble_seal_gap` (1, 0-3,
-int), `bubble_border_inset` (4, 0-16, int), `bubble_leak_area_max` (14.0, 4.0-40.0),
-`bubble_outside_min` (0.15, 0.0-1.0), `room_max_aspect` (0.75, 0.30-1.50),
-`room_clean` (0.97, 0.80-1.00). Text fitting: `text_padding` (0.06, 0.0-0.20),
-`text_vertical_min_aspect` (0.75, 0.30-1.50), `text_art_grow` (0.10, 0.0-0.50),
-`text_bubble_grow_limit` (1.3, 1.0-2.0), `text_art_max_factor` (1.6, 1.0-3.0).
-Values apply live; tracing and split-shape keys affect pages read after the change
-(cached pages read with other values are read again), the others re-render. Books that
-are already open keep their `split_bubbles` value and their in-memory pages until reopened.
-An out-of-range value is rejected, naming the key.
-
-## Single images
-
-For clients without LANraragi (e.g. the KomaKit plugin): `POST /v1/images/translate` takes
-multipart `image` (up to 25 MB, required), `render` (optional JSON, the same object as
-above, same validation, `allow_client_translator` applies) and `context` (optional text:
-the previous page's source text). `wait` (0..30 s) is how long the request waits;
-`clean=1` adds patches, `rendered=1` adds crops of the rendered page.
-
-```json
-{ "image_id": "<64 hex>", "w": 1280, "h": 1817, "lang": "en", "engine": "openai", "partial": false,
-  "regions": [ { "id": 1, "box": [l, t, r, b], "text": "...", "translated": "..." } ],
-  "patches": [ { "id": 1, "box": [l, t, r, b], "png": "<base64>" } ],
-  "rendered": [ { "id": 1, "box": [l, t, r, b], "png": "<base64>" } ] }
-```
-
-- `regions` are the page-result regions plus `translated` (`null` when a region has no
-  text or no translation). `patches` (only with `clean=1`) are the clean patches of the
-  book `/clean` answer; they are left out when inpainting is off. `rendered` (only with
-  `rendered=1`) holds a crop of the final page per typeset region: the box is the union
-  of the cleaned area and the text rectangle, clamped to the page; regions with nothing
-  to typeset are left out. `rendered=1` and `/rendered` need inpainting (`404
-  render_unavailable`).
-- `image_id` is the sha256 over the bytes, the translation settings, the style and the
-  context: the same upload with the same settings gives the same id and is served from the
-  cache. Identical concurrent uploads share one run; the work goes on after `wait` ends:
-  `202 {status: "pending", image_id, position}`, then `GET /v1/images/{image_id}/translated`.
-- The image is stored in the cache (`images/`, within `cache_max_mb`). The profile
-  (with a client's key) is kept in memory only, so an id is unknown (`404 image_not_found`)
-  after a restart or eviction: upload again.
-- Errors as above: `translate_failed`, `translate_rate_limited`, `paused` (only when OCR
-  has to run), `unsupported_image`, `413` too large, `400` bad profile.
-
-## KomaKit plugin
-
-Each release carries `fukidashi-komakit-plugin-v<version>-release.apk`, a plugin for
-live translation in KomaKit, next to the server bundles.
-
-1. Download the `.apk` from the release and install it.
-2. In KomaKit, open Settings → Plugins and trust the plugin.
-3. Set the server address in the plugin settings.
-4. Choose the look: KomaKit text or the server's typeset. The reader toolbar has a
-   Translate toggle.
-
-## Inpainting
-
-Opt-in (`inpaint = true` in `config.toml`, `--inpaint`, or the settings page; needs a
-restart). It downloads the LaMa manga model (Liiesl lama-manga, fp16, 109 MB, sha256
-pinned) into the models folder and runs only on a GPU device (WebGPU, DirectML, CUDA);
-on the CPU the server logs a warning and leaves it disabled. A region counts as
-textured when the luminance spread of the strip just outside its text (inside its box)
-is high; plain bubbles get no patch, the client fills those with a flat colour. The
-patch is computed on demand (about 0.2 s per textured region on WebGPU), cached next
-to the page's OCR result and counted by the cache cap; inpainting never takes
-the OCR engine lock, but both share the GPU.
-
-## Cache
-
-`<cache_dir>/v<ocr_version>/<hash>/<index>.json` (and `<index>.clean<n>.json` for
-inpainted patches, `<n>` = the inpaint version; `<index>.tr<n>_<key>.json` for
-translated texts and `<index>.r<n>_<key>.<ext>` for rendered images). The folder name is a hash of
-the LANraragi URL and the archive id; the API key is never part of it or
-stored. When a book's page count changes its cache is dropped. Above
-`cache_max_mb` the least recently modified books are deleted. Bumping
-`OCR_VERSION` (models or processing changed) starts a fresh cache.
-
-## Settings page
-
-Open `http://127.0.0.1:8790/settings` on the computer the server runs on. It is
-only served to this computer (loopback, or the address the server is bound to);
-other peers get `403`. It shows the status (queue, pages read, cache usage), lets
-you pause OCR and clear the cache, and edits `config.toml`, keeping comments and
-other keys.
-
-Applied at once: cache cap, `allow_public`, `allowed_lrr_servers`. Applied after a
-restart: `listen`, `device`, `models_dir`, `inpaint` (the page marks them). A setting given
-as a command-line flag wins over the file; the page shows the flag, and the saved
-value applies when the server starts without it.
-
-## Run as a user service (Linux)
-
-Example `~/.config/systemd/user/fukidashi-server.service` (adjust the path):
+Example `~/.config/systemd/user/fukidashi-server.service` (adjust the binary path):
 
 ```ini
 [Unit]
 Description=Fukidashi Server
 
 [Service]
-ExecStart=%h/bin/fukidashi-server serve
+ExecStart=%h/.local/bin/fukidashi-server serve
 Restart=on-failure
 
 [Install]
 WantedBy=default.target
 ```
 
-`systemctl --user enable --now fukidashi-server`.
+Enable and start with `systemctl --user enable --now fukidashi-server`.
 
-## Fonts and licences
+### GPU and benchmarks
 
-Comic Neue (Craig Rozynski) and Noto Sans / Noto Sans CJK / Noto Sans Thai (Google, the
-Noto Project Authors) are used under the SIL Open Font License 1.1; the licence texts are
-in `assets/fonts/`.
+`--device auto` tries, in order: WebGPU (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS), DirectML on Windows, then CPU. Providers that fail to initialize are skipped with a warning (passing `--device webgpu` explicitly fails instead). `GET /v1/health` reports the active provider.
 
-## Development
+Measured on an AMD RX 9070 XT (Linux, Vulkan/RADV): ~0.4–0.9 s per page; CPU (16 threads): ~1.3 s per page.
 
-```text
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings      # and with --no-default-features [--features webgpu|tray]
-cargo test
-FUKIDASHI_SERVER_MODELS=<dir> FUKIDASHI_SERVER_PAGE=<image> cargo test --release -- --ignored
-cargo run --release --example bench -- --device auto --models <dir> --pages <dir> --out <dir>
-python3 -I bench/score.py <bench out dir>      # accuracy against bench/gt.py
+### Inpainting
+
+Opt-in (`inpaint = true` in `config.toml`, `--inpaint`, or `/settings`; requires a restart). Downloads `lama-manga` (fp16, 109 MB, SHA-256 pinned) into `models_dir` and runs only on a GPU (`webgpu`, `directml`, `cuda`). On CPU, the server logs a warning and leaves inpainting disabled. Regions on textured backgrounds get an on-demand clean patch (~0.2 s per region on WebGPU), cached alongside OCR results; plain bubbles are left for the client or typesetter to fill flat.
+
+### Cache
+
+Results are stored under `<cache_dir>/v<ocr_version>/<hash>/`:
+- `<index>.json` — OCR result
+- `<index>.clean<n>.json` — inpainted patches (`<n>` = `inpaint_version`)
+- `<index>.tr<n>_<key>.json` — translated texts
+- `<index>.r<n>_<key>.<ext>` — rendered images
+
+The book folder name is a hash of the LANraragi URL and archive ID (the API key is never stored or hashed). If a book's page count changes, its cache is dropped. Above `cache_max_mb`, the least recently modified books are evicted.
+
+## API Reference
+
+JSON, `snake_case`. Errors use `{ "error": "<code>", "message": "..." }` with codes: `bad_request` (400), `lrr_unauthorized` (401), `forbidden` (403, peer outside LAN), `lrr_not_allowed` (403, server not in `allowed_lrr_servers`), `not_local` (403, settings endpoints from another host), `archive_not_found` / `job_not_found` / `image_not_found` / `render_unavailable` (404), `render_profile_missing` (409), `unsupported_image` (415), `translate_rate_limited` (429), `internal` / `config_file` (500), `lrr_unreachable` / `translate_failed` / `font_unavailable` (502), `busy` / `paused` (503).
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /v1/health` | `{name, version, ocr_version, device, queue, paused, inpaint, inpaint_version, render, render_version, typesetter_version, render_ahead, image_translate, translate_version}` |
+| `POST /v1/books` | Body `{lrr_url, archive_id, page, api_key}` (`api_key` optional, memory-only) + optional `render` object. Returns `{job_id, pages, ocr_version, done}` (plus `render` when active). Idempotent per server + archive. |
+| `GET /v1/books/{job_id}/pages/{index}?wait=0..30&prefetch=1` | `200` page result, or prioritizes `index` (unless `prefetch=1`) and waits up to `wait` s, then `202 {status: "pending", position}`. |
+| `GET /v1/books/{job_id}/pages/{index}/clean?wait=0..30&prefetch=1` | `200 {index, inpaint_version, patches: [{id, box: [l, t, r, b], png}]}` for textured-background regions. `404 inpaint_disabled` when inpainting is off. |
+| `GET /v1/books/{job_id}/pages/{index}/rendered?wait=0..30&prefetch=1&format=jpeg\|webp\|png&lang=xx` | Cleaned, translated, and typeset page image (`jpeg` q90 default, lossless `webp`) with `ETag` (`If-None-Match` → `304`) and `X-Fukidashi-Render-Version`. `202` while pending. |
+| `GET /v1/books/{job_id}/pages/{index}/translated?wait=0..30&prefetch=1&lang=xx` | `200 {index, lang, engine, texts: {"<region id>": "text"}, partial}`. Works without inpainting. |
+| `GET /v1/fonts` | `[{name, family, scripts, bundled, downloaded, size_bytes}]` for `style.font`. |
+| `GET /v1/books/{job_id}/pages?since=<seq>&wait=0..30` | `{seq, done, total, pages: [...]}` for pages finished after `seq`. |
+| `POST /v1/ocr/image` | Multipart field `image` (up to 25 MB): single page (`index` 0), cached by byte SHA-256. |
+| `POST /v1/images/translate?wait=0..30&clean=0\|1&rendered=0\|1` | Translate one uploaded image without LANraragi (see [Single images](#single-images)). |
+| `GET /v1/images/{image_id}/translated?wait=&clean=&rendered=` | Fetch single-image translation result by `image_id`. |
+| `GET /v1/images/{image_id}/rendered?wait=0..30&format=jpeg\|webp\|png` | Full rendered page for a single-image upload, with `ETag` / `304` and `202`. |
+| `GET /v1/settings`, `PUT /v1/settings` | Settings page data and update (local host only). |
+| `POST /v1/settings/clear-cache` | Deletes all cached results, returns `{freed_bytes}` (local host only). |
+| `POST /v1/settings/pause` | Body `{paused: bool}`: pause or resume OCR (local host only). |
+| `POST /v1/settings/restart` | Restart the server process (local host only). |
+| `GET /v1/settings/update`, `POST /v1/settings/update` | Query update status or trigger `{action: "check" \| "install" \| "restart"}` (local host only). |
+
+### Page result
+
+```json
+{
+  "index": 5,
+  "w": 1280,
+  "h": 1817,
+  "ocr_version": 3,
+  "ms": 640,
+  "regions": [
+    {
+      "id": 1,
+      "box": [100, 200, 180, 340],
+      "vertical": true,
+      "text": "...",
+      "conf": 0.91,
+      "lines": [[110, 210, 170, 330]],
+      "mask": { "w": 31, "h": 74, "png": "<base64>" }
+    }
+  ],
+  "error": null
+}
 ```
 
-`<dir>` for models holds `ctd/comic-text-detector.onnx` and
-`mocr/{encoder_model,decoder_model}.onnx` + `mocr/vocab.txt` (what
-`models fetch` writes). The decoder uses beam search (4 beams, 3-gram ban,
-length penalty 2.0) like the reference implementation.
+Boxes are in pixels of the decoded page (`w` × `h`); `id` is 1-based reading order. `mask` (omitted if no text pixels were found) is an 8-bit grayscale PNG scaled to `box`. Failed pages set `error` (`unsupported_image`, `lrr_unreachable`, `lrr_unauthorized`, `page_not_found`, `internal`) with no `regions` and are not cached.
+
+### Translated pages
+
+Open a book with an optional `render` object (omitted fields fall back to `config.toml` defaults) and request `/rendered`:
+
+```json
+"render": {
+  "source_lang": "ja",
+  "target_lang": "en",
+  "translator": {
+    "kind": "openai",
+    "base_url": "http://192.168.1.10:1234",
+    "model": "plamo-2-translate",
+    "prompt_style": "plamo",
+    "json_mode": false,
+    "disable_thinking": true,
+    "unload_other_models": false,
+    "timeout_s": 20,
+    "api_key": "sk-..."
+  },
+  "style": {
+    "font": "comic-neue-bold",
+    "text_color": "#000000",
+    "stroke_color": "#ffffff",
+    "stroke_width": 0.07,
+    "art_text_color": "#ffffff",
+    "font_scale": 1.0,
+    "art_font_scale": 1.0,
+    "min_size_px": null,
+    "max_size_px": null,
+    "line_spacing": 1.1,
+    "uppercase": true
+  },
+  "skip_outside_bubbles": false,
+  "use_context": true,
+  "glossary": [["先輩", "senpai"]]
+}
+```
+
+- `kind` is `google_web`, `bing_web`, `deepl_web`, or `openai` (`prompt_style`: `plamo` or `chat_json`). Unknown fields inside `render` are rejected. Omitting `text_color` uses the original ink colour.
+- Re-opening a book without `render` keeps its profile; an object replaces it; `"render": null` removes it.
+- Rendering requires inpainting (`404 render_unavailable` otherwise). Translated texts and rendered images are cached separately so style changes re-render without re-translating.
+- `render_ahead` (default `3`, max `10`, `0` = off) renders upcoming pages at low priority while no reader request is waiting.
+- Built-in fonts: Comic Neue (default) and Noto Sans (SIL OFL 1.1, licences in `assets/fonts/`). CJK and Thai targets download Noto Sans CJK / Thai on first use into `<models_dir>/fonts/` (returning `202` until ready, or `502 font_unavailable` on download failure).
+- **Translation config keys:** `render_cache` (`true`), `translate_backend` (`google_web`), `translate_target` (`en`), `openai_base_url`, `openai_model`, `openai_api_key`, `allow_client_translator` (`true`), `render_ahead` (`3`).
+- **Layout tuning keys (floats unless noted):** `split_bubbles` (`true`), `split_waist_ratio` (`0.75`, `0.40–0.90`), `split_min_lobe` (`0.25`, `0.10–0.45`), `bubble_color_tolerance` (`26`, `8–60`, int), `bubble_seal_gap` (`1`, `0–3`, int), `bubble_border_inset` (`4`, `0–16`, int), `bubble_leak_area_max` (`14.0`, `4.0–40.0`), `bubble_outside_min` (`0.15`, `0.0–1.0`), `room_max_aspect` (`0.75`, `0.30–1.50`), `room_clean` (`0.97`, `0.80–1.00`), `text_padding` (`0.06`, `0.0–0.20`), `text_vertical_min_aspect` (`0.75`, `0.30–1.50`), `text_art_grow` (`0.10`, `0.0–0.50`), `text_bubble_grow_limit` (`1.3`, `1.0–2.0`), `text_art_max_factor` (`1.6`, `1.0–3.0`).
+
+### Single images
+
+For clients without LANraragi (e.g., the KomaKit plugin): `POST /v1/images/translate` accepts multipart `image` (up to 25 MB, required), `render` (optional JSON), and `context` (optional previous-page source text), with query params `wait` (`0–30`), `clean=1`, and `rendered=1`.
+
+```json
+{
+  "image_id": "<64 hex>",
+  "w": 1280,
+  "h": 1817,
+  "lang": "en",
+  "engine": "openai",
+  "partial": false,
+  "regions": [{ "id": 1, "box": [100, 200, 180, 340], "text": "...", "translated": "..." }],
+  "patches": [{ "id": 1, "box": [100, 200, 180, 340], "png": "<base64>" }],
+  "rendered": [{ "id": 1, "box": [100, 200, 180, 340], "png": "<base64>" }]
+}
+```
+
+`image_id` is the SHA-256 of the image bytes, translation settings, style, and context. Concurrent identical uploads share one run; if `wait` expires (`202 {status: "pending", image_id, position}`), poll `GET /v1/images/{image_id}/translated`.
+
+## FAQ
+
+**Which GPUs are supported?**
+AMD, Intel, and NVIDIA GPUs all work out of the box via WebGPU/Vulkan on Linux and DirectML on Windows. An optional CUDA build (`--features cuda`) is also available for NVIDIA.
+
+**Can I expose Fukidashi Server to the internet?**
+No—the server has no authentication. By default it only accepts loopback, private LAN (`192.168/16`, `10/8`, `172.16/12`), link-local, CGNAT (`100.64/10`), and IPv6 ULA/link-local peers. On untrusted LANs, set `allow_client_translator = false` and keep any `openai_api_key` in `config.toml` on the server.
+
+**Why does `localhost` in a client's LLM `base_url` fail from my phone?**
+Fukidashi Server calls the LLM on behalf of the client, so `localhost` refers to the PC running Fukidashi Server, not the phone.
+
+**What is the difference between BunkoRead and KomaKit support?**
+BunkoRead connects to LANraragi via `/v1/books` for whole-book read-ahead caching. KomaKit uses the Android plugin APK against `/v1/images/translate` for standalone single-page translation.
+
+**What licences apply to the bundled fonts?**
+Comic Neue (Craig Rozynski) and Noto Sans / Noto Sans CJK / Noto Sans Thai (Google / Noto Project Authors) are distributed under the SIL Open Font License 1.1; licence files are in `assets/fonts/`.
+
+---
+
+### Notes
+
+Built and maintained with the help of AI.
