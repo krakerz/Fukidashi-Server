@@ -90,6 +90,10 @@ pub struct Config {
     pub inpaint: bool,
     /// Extra dilation around detected text masks when inpainting, in page pixels.
     pub inpaint_dilate: usize,
+    /// Optional ONNX region classifier model path.
+    pub classifier_model: Option<PathBuf>,
+    /// Skip erasing regions classified as `Sfx` when inpainting.
+    pub skip_sfx_inpaint: bool,
     /// Check for updates on startup (installed release builds only).
     pub check_updates: bool,
     /// Keep rendered page images on disk.
@@ -133,6 +137,8 @@ impl Default for Config {
             allowed_lrr_servers: Vec::new(),
             inpaint: false,
             inpaint_dilate: DEFAULT_EXTRA_DILATE,
+            classifier_model: None,
+            skip_sfx_inpaint: true,
             check_updates: true,
             render_cache: true,
             translate_backend: BackendKind::GoogleWeb,
@@ -163,6 +169,8 @@ pub struct FileConfig {
     pub(crate) allowed_lrr_servers: Option<Vec<String>>,
     pub(crate) inpaint: Option<bool>,
     pub(crate) inpaint_dilate: Option<usize>,
+    pub(crate) classifier_model: Option<PathBuf>,
+    pub(crate) skip_sfx_inpaint: Option<bool>,
     pub(crate) check_updates: Option<bool>,
     pub(crate) render_cache: Option<bool>,
     pub(crate) translate_backend: Option<BackendKind>,
@@ -238,6 +246,7 @@ pub struct Overrides {
     pub threads: Option<usize>,
     pub inpaint: bool,
     pub inpaint_dilate: Option<usize>,
+    pub classifier_model: Option<PathBuf>,
 }
 
 impl Config {
@@ -281,6 +290,8 @@ impl Config {
         self.threads = f.threads.or(self.threads);
         self.inpaint = f.inpaint.unwrap_or(self.inpaint);
         self.inpaint_dilate = f.inpaint_dilate.unwrap_or(self.inpaint_dilate);
+        self.classifier_model = f.classifier_model.or_else(|| self.classifier_model.take());
+        self.skip_sfx_inpaint = f.skip_sfx_inpaint.unwrap_or(self.skip_sfx_inpaint);
         self.check_updates = f.check_updates.unwrap_or(self.check_updates);
         self.render_cache = f.render_cache.unwrap_or(self.render_cache);
         self.translate_backend = f.translate_backend.unwrap_or(self.translate_backend);
@@ -341,6 +352,7 @@ impl Config {
         self.threads = o.threads.or(self.threads);
         self.inpaint |= o.inpaint;
         self.inpaint_dilate = o.inpaint_dilate.unwrap_or(self.inpaint_dilate);
+        self.classifier_model = o.classifier_model.or_else(|| self.classifier_model.take());
     }
 }
 

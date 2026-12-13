@@ -2,16 +2,17 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use crate::api::{self, AppState};
 use crate::cache::Cache;
 use crate::config::{Config, Device, Overrides};
+use crate::engine::classify::OnnxRegionClassifier;
 use crate::engine::device::Provider;
 use crate::engine::inpaint::{Inpainter, LamaInpainter};
-use crate::engine::{Engine, OCR_VERSION, PageRecognizer, default_threads};
+use crate::engine::{Engine, OCR_VERSION, PageRecognizer, RegionClassifier, default_threads};
 use crate::jobs::{Jobs, JobsConfig, RenderSetup};
 use crate::lrr;
 use crate::models::{self, Fetch};
@@ -75,6 +76,9 @@ pub struct Options {
     /// Extra dilation around detected text masks when inpainting (0-16 px, default 5).
     #[arg(long, global = true)]
     inpaint_dilate: Option<usize>,
+    /// Path to an optional region-classifier ONNX model.
+    #[arg(long, global = true)]
+    classifier_model: Option<PathBuf>,
     /// Never download models; fail when they are missing.
     #[arg(long, global = true)]
     offline: bool,
@@ -121,6 +125,7 @@ pub async fn run(o: Options, command: Command) -> Result<()> {
         threads: o.threads,
         inpaint: o.inpaint,
         inpaint_dilate: o.inpaint_dilate,
+        classifier_model: o.classifier_model,
     };
     let config = Config::load(config_path.as_deref(), overrides.clone())?;
     let fetch = if o.offline {
@@ -152,7 +157,11 @@ pub async fn run(o: Options, command: Command) -> Result<()> {
 
 /// Loads LaMa on the GPU provider of the OCR models; `None` (with a warning) on CPU
 /// or when the model does not load.
-async fn load_inpainter(config: &Config, provider: Provider) -> Option<Arc<dyn Inpainter>> {
+async fn load_inpainter(
+    config: &Config,
+    provider: Provider,
+    skip_sfx: Arc<std::sync::atomic::AtomicBool>,
+) -> Option<Arc<dyn Inpainter>> {
     if !provider.is_gpu() {
         warn!(%provider, "inpaint needs a GPU device; it stays disabled");
         return None;
@@ -161,10 +170,12 @@ async fn load_inpainter(config: &Config, provider: Provider) -> Option<Arc<dyn I
         config.models_dir.clone(),
         config.threads.unwrap_or_else(default_threads),
     );
-    let loaded = tokio::task::spawn_blocking(move || LamaInpainter::load(&dir, provider, threads))
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r);
+    let loaded = tokio::task::spawn_blocking(move || {
+        LamaInpainter::load(&dir, provider, threads).map(|lama| lama.with_skip_sfx_shared(skip_sfx))
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
     match loaded {
         Ok(lama) => {
             info!("inpainting ready");
@@ -172,6 +183,48 @@ async fn load_inpainter(config: &Config, provider: Provider) -> Option<Arc<dyn I
         }
         Err(e) => {
             warn!(error = %format!("{e:#}"), "inpaint model did not load; it stays disabled");
+            None
+        }
+    }
+}
+
+/// Resolves the region classifier model path: explicit config, or auto-detected bundled/local file.
+fn resolve_classifier_path(config: &Config) -> Option<PathBuf> {
+    if let Some(path) = &config.classifier_model {
+        return Some(path.clone());
+    }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut candidates = vec![config.models_dir.join("region-classifier.onnx")];
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("assets/models/region-classifier.onnx"));
+        candidates.push(dir.join("region-classifier.onnx"));
+    }
+    candidates.push(PathBuf::from("assets/models/region-classifier.onnx"));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Loads the optional region classifier if configured or auto-detected; `None` (with a warning) on failure.
+async fn load_classifier(config: &Config) -> Option<Arc<dyn RegionClassifier>> {
+    let path = resolve_classifier_path(config)?;
+    let device = config.device;
+    let log_path = path.display().to_string();
+    let loaded = tokio::task::spawn_blocking(move || OnnxRegionClassifier::load(&path, device))
+        .await
+        .map_err(anyhow::Error::from)
+        .and_then(|r| r);
+    match loaded {
+        Ok(classifier) => {
+            info!(path = %log_path, "region classifier ready");
+            Some(Arc::new(classifier))
+        }
+        Err(e) => {
+            warn!(
+                path = %log_path,
+                error = %format!("{e:#}"),
+                "region classifier did not load; continuing without it"
+            );
             None
         }
     }
@@ -220,8 +273,15 @@ async fn serve(
             .context("loading models")?
     };
     info!(device = engine.device(), "engine ready");
+    let classifier = load_classifier(&config).await;
+    let engine = engine.with_classifier(classifier);
     let inpainter = if config.inpaint {
-        load_inpainter(&config, engine.provider()).await
+        load_inpainter(
+            &config,
+            engine.provider(),
+            settings.skip_sfx_inpaint_shared(),
+        )
+        .await
     } else {
         None
     };
@@ -247,6 +307,7 @@ async fn serve(
             fetch_concurrency: config.fetch_concurrency,
             idle: Duration::from_secs(config.job_idle_minutes.max(1).saturating_mul(60)),
             inpaint_dilate: settings.inpaint_dilate_shared(),
+            skip_sfx_inpaint: settings.skip_sfx_inpaint_shared(),
             render_cache: settings.render_cache_shared(),
             render_ahead: settings.render_ahead_shared(),
             ..JobsConfig::default()

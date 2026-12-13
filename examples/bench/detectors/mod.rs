@@ -330,6 +330,8 @@ impl Spike {
                 outline: None,
                 room: None,
                 lobes: Vec::new(),
+                role: None,
+                style: None,
             });
             region_diag.push(RegionDiag {
                 id: regions.len(),

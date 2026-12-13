@@ -473,6 +473,7 @@ impl Inner {
         let typesetter = Arc::clone(&self.typesetter);
         let (style, lang) = (profile.style.clone(), entry.tgt.clone());
         let split = profile.split_parts;
+        let skip_sfx = self.cfg.skip_sfx_inpaint.load(Ordering::Relaxed);
         let (work_page, work_texts) = (Arc::clone(page), texts.clone());
         let start = Instant::now();
         let out = Self::with_image_bytes(bytes, move |original| {
@@ -486,6 +487,7 @@ impl Inner {
                     &style,
                     &lang,
                     dilate,
+                    skip_sfx,
                     split,
                 )
                 .and_then(|composed| {

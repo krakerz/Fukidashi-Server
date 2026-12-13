@@ -242,7 +242,7 @@ fn trace_fill(
         fill_enclosed_holes(&mut filled, ww, wh);
     }
 
-    if leaked_to_perimeter(&filled, ww, wh, wl > 0, wt > 0, wr < iw, wb < ih) {
+    if leaked_to_perimeter(&filled, ww, wh, wl == 0, wt == 0, wr == iw, wb == ih) {
         return None;
     }
     let count = filled.iter().filter(|&&f| f).count();
@@ -844,33 +844,33 @@ fn leaked_to_perimeter(
     filled: &[bool],
     ww: u32,
     wh: u32,
-    check_left: bool,
-    check_top: bool,
-    check_right: bool,
-    check_bottom: bool,
+    page_left: bool,
+    page_top: bool,
+    page_right: bool,
+    page_bottom: bool,
 ) -> bool {
-    let mut total = 0usize;
-    let mut hit = 0usize;
-    if check_top {
-        total += ww as usize;
-        hit += (0..ww).filter(|&x| filled[x as usize]).count();
+    let top_hit = (0..ww).filter(|&x| filled[x as usize]).count();
+    let bottom_row = ((wh - 1) * ww) as usize;
+    let bottom_hit = (0..ww).filter(|&x| filled[bottom_row + x as usize]).count();
+    let left_hit = (0..wh).filter(|&y| filled[(y * ww) as usize]).count();
+    let right_hit = (0..wh)
+        .filter(|&y| filled[(y * ww + ww - 1) as usize])
+        .count();
+
+    let total = 2 * (ww as usize + wh as usize);
+    let hit = top_hit + bottom_hit + left_hit + right_hit;
+    if total > 0 && (hit as f32) / (total as f32) > LEAK_PERIM_MAX {
+        return true;
     }
-    if check_bottom {
-        total += ww as usize;
-        let row = ((wh - 1) * ww) as usize;
-        hit += (0..ww).filter(|&x| filled[row + x as usize]).count();
-    }
-    if check_left {
-        total += wh as usize;
-        hit += (0..wh).filter(|&y| filled[(y * ww) as usize]).count();
-    }
-    if check_right {
-        total += wh as usize;
-        hit += (0..wh)
-            .filter(|&y| filled[(y * ww + ww - 1) as usize])
-            .count();
-    }
-    total > 0 && (hit as f32) / (total as f32) > LEAK_PERIM_MAX
+
+    // Reject unbounded strips running along an open page border (e.g. a narrow
+    // white page margin): the page-edge side is almost completely filled and
+    // the fill also reaches both perpendicular edges of the search window.
+    let full_edge = |edge_hit: usize, len: u32| edge_hit * 10 >= (len as usize) * 9;
+    (page_left && full_edge(left_hit, wh) && top_hit > 0 && bottom_hit > 0)
+        || (page_right && full_edge(right_hit, wh) && top_hit > 0 && bottom_hit > 0)
+        || (page_top && full_edge(top_hit, ww) && left_hit > 0 && right_hit > 0)
+        || (page_bottom && full_edge(bottom_hit, ww) && left_hit > 0 && right_hit > 0)
 }
 
 fn horizontal_runs(
@@ -1386,14 +1386,38 @@ mod tests {
     fn narration_strip_at_page_edge() {
         let mut img = RgbImage::from_pixel(200, 400, Rgb([250, 250, 250]));
         fill_rect(&mut img, [100, 0, 108, 400], 10);
-        // Dark panel to the left of the line.
+        // Dark panel to the left of the line: the open white strip is a page margin, not a bubble.
         fill_rect(&mut img, [0, 0, 100, 400], 60);
         let bbox = [140, 100, 170, 300];
+        let tr = trace_bubble(&img, bbox, None, &TraceTuning::default());
+        assert_eq!(tr.rect, None, "open page margin should not be a bubble");
+        let room = tr.room.expect("margin strip still gets room");
+        assert!(contains(room, bbox), "{room:?}");
+        assert!(room[0] >= 108, "{room:?}");
+    }
+
+    #[test]
+    fn open_right_margin_is_rejected_even_when_narrow() {
+        // 60px white right margin next to dark panel artwork (no top/bottom/right border).
+        let mut img = RgbImage::from_pixel(400, 800, Rgb([250, 250, 250]));
+        fill_rect(&mut img, [0, 0, 340, 800], 30);
+        let bbox = [355, 250, 385, 550];
+        let tr = trace_bubble(&img, bbox, None, &TraceTuning::default());
+        assert_eq!(tr.rect, None);
+        assert_eq!(tr.outline, None);
+        let room = tr.room.expect("fallback room");
+        assert!(contains(room, bbox), "{room:?}");
+        assert!(room[0] >= 340, "{room:?}");
+    }
+
+    #[test]
+    fn corner_cropped_bubble_at_page_edge_is_still_detected() {
+        let img = draw_oval_bubble(300, 300, 270, 30, 100, 100);
+        let bbox = [210, 15, 250, 85];
         let rect = trace_bubble(&img, bbox, None, &TraceTuning::default())
             .rect
-            .expect("strip");
+            .expect("corner-cropped bubble");
         assert!(contains(rect, bbox), "{rect:?}");
-        assert!(rect[0] >= 108, "{rect:?}");
     }
 
     #[test]

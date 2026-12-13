@@ -5,11 +5,13 @@ const BASE_KEYS = [
   'device',
   'threads',
   'models_dir',
+  'classifier_model',
   'cache_dir',
   'cache_max_mb',
   'job_idle_minutes',
   'inpaint',
   'inpaint_dilate',
+  'skip_sfx_inpaint',
   'allow_public',
   'fetch_concurrency',
   'allowed_lrr_servers',
@@ -110,6 +112,7 @@ function readInput(key) {
   switch (key) {
     case 'allow_public':
     case 'inpaint':
+    case 'skip_sfx_inpaint':
     case 'check_updates':
     case 'render_cache':
     case 'split_bubbles':
@@ -145,6 +148,7 @@ function writeInput(key, value) {
   switch (key) {
     case 'allow_public':
     case 'inpaint':
+    case 'skip_sfx_inpaint':
     case 'check_updates':
     case 'render_cache':
     case 'split_bubbles':

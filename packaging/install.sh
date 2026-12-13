@@ -34,6 +34,10 @@ for extra in config.example.toml INSTALL.txt LICENSE icon.svg uninstall.sh; do
     cp -f "$script_dir/$extra" "$app_dir/$extra"
   fi
 done
+if [ -f "$script_dir/assets/models/region-classifier.onnx" ]; then
+  mkdir -p "$app_dir/assets/models"
+  cp -f "$script_dir/assets/models/region-classifier.onnx" "$app_dir/assets/models/region-classifier.onnx"
+fi
 [ -f "$app_dir/uninstall.sh" ] && chmod 755 "$app_dir/uninstall.sh"
 
 ln -sfn "$app_dir/fukidashi-server" "$bin_dir/fukidashi-server"

@@ -474,6 +474,8 @@ pub fn compose(
                 room,
                 vertical: r.vertical,
                 ink,
+                role: r.role,
+                style: r.style,
             };
             let items = match region_parts(r, text, split) {
                 Some(pieces) => pieces
@@ -779,6 +781,8 @@ mod tests {
             outline: None,
             room: None,
             lobes: Vec::new(),
+            role: None,
+            style: None,
         }
     }
 

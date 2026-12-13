@@ -66,6 +66,8 @@ impl PageRecognizer for FakeEngine {
                 outline: None,
                 room: None,
                 lobes: Vec::new(),
+                role: None,
+                style: None,
             }],
             error: None,
         })
@@ -827,6 +829,8 @@ impl PageRecognizer for TextEngine {
                 outline: None,
                 room: None,
                 lobes: Vec::new(),
+                role: None,
+                style: None,
             }],
             error: None,
         })

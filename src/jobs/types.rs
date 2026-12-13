@@ -29,6 +29,8 @@ pub struct JobsConfig {
     pub max_jobs: usize,
     /// Extra dilation around detected text masks when inpainting, in page pixels.
     pub inpaint_dilate: Arc<AtomicUsize>,
+    /// Whether `Sfx` regions are kept untouched during inpainting (live setting).
+    pub skip_sfx_inpaint: Arc<AtomicBool>,
     /// Whether rendered page images are stored on disk (live setting).
     pub render_cache: Arc<AtomicBool>,
     /// Pages rendered ahead of the one being read, 0 = off (live setting).
@@ -42,6 +44,7 @@ impl Default for JobsConfig {
             idle: std::time::Duration::from_secs(30 * 60),
             max_jobs: 4,
             inpaint_dilate: Arc::new(AtomicUsize::new(DEFAULT_EXTRA_DILATE)),
+            skip_sfx_inpaint: Arc::new(AtomicBool::new(true)),
             render_cache: Arc::new(AtomicBool::new(true)),
             render_ahead: Arc::new(AtomicUsize::new(DEFAULT_RENDER_AHEAD)),
         }

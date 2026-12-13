@@ -53,6 +53,8 @@ pub(super) struct SettingsUpdate {
     pub(super) allowed_lrr_servers: Option<Vec<String>>,
     pub(super) inpaint: Option<bool>,
     pub(super) inpaint_dilate: Option<usize>,
+    pub(super) classifier_model: Option<PathBuf>,
+    pub(super) skip_sfx_inpaint: Option<bool>,
     pub(super) check_updates: Option<bool>,
     pub(super) render_cache: Option<bool>,
     pub(super) translate_backend: Option<BackendKind>,
@@ -293,6 +295,20 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(v) = update.inpaint_dilate {
         doc["inpaint_dilate"] = toml_edit::value(i64::try_from(v)?);
     }
+    if let Some(v) = &update.classifier_model {
+        let s = v
+            .to_str()
+            .ok_or_else(|| anyhow!("classifier_model is not valid UTF-8"))?
+            .trim();
+        if s.is_empty() {
+            doc.remove("classifier_model");
+        } else {
+            doc["classifier_model"] = toml_edit::value(s);
+        }
+    }
+    if let Some(v) = update.skip_sfx_inpaint {
+        doc["skip_sfx_inpaint"] = toml_edit::value(v);
+    }
     if let Some(v) = update.check_updates {
         doc["check_updates"] = toml_edit::value(v);
     }
@@ -532,5 +548,31 @@ mod tests {
         let cleared = apply_update(&out, &clear).unwrap();
         assert!(!cleared.contains("openai_api_key"));
         assert!(body(serde_json::json!({})).openai_api_key.is_none());
+    }
+
+    #[test]
+    fn classifier_model_and_skip_sfx_round_trip() {
+        let body = |v: serde_json::Value| serde_json::from_value::<SettingsUpdate>(v).unwrap();
+        let mut u = body(serde_json::json!({
+            "classifier_model": "/tmp/classifier.onnx",
+            "skip_sfx_inpaint": false
+        }));
+        u.validate().unwrap();
+        let out = apply_update("", &u).unwrap();
+        let file = FileConfig::parse(&out).unwrap();
+        assert_eq!(
+            file.classifier_model.as_deref(),
+            Some(std::path::Path::new("/tmp/classifier.onnx"))
+        );
+        assert_eq!(file.skip_sfx_inpaint, Some(false));
+
+        // Blank string removes classifier_model from config.toml.
+        let mut clear = body(serde_json::json!({ "classifier_model": "" }));
+        clear.validate().unwrap();
+        let cleared = apply_update(&out, &clear).unwrap();
+        assert!(!cleared.contains("classifier_model"));
+        let file = FileConfig::parse(&cleared).unwrap();
+        assert_eq!(file.classifier_model, None);
+        assert_eq!(file.skip_sfx_inpaint, Some(false));
     }
 }

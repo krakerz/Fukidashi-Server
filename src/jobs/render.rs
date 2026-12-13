@@ -16,7 +16,7 @@ use super::types::{
 use super::{GateId, Inner, Jobs};
 use crate::cache::BookKey;
 use crate::engine::inpaint::{CleanSpec, Inpainter, leftover_specs};
-use crate::engine::{PageResult, Region};
+use crate::engine::{PageResult, Region, RegionRole};
 use crate::lrr::LrrSource;
 use crate::render::fonts::{self, FontStatus, FontStore};
 use crate::render::{
@@ -382,6 +382,7 @@ impl Inner {
 
         let tkey = profile.translation_key(self.engine.ocr_version(), &tgt);
         let dilate = self.cfg.inpaint_dilate.load(Ordering::Relaxed);
+        let skip_sfx = self.cfg.skip_sfx_inpaint.load(Ordering::Relaxed);
         let rkey = profile.render_key(
             &tkey,
             dilate,
@@ -447,6 +448,7 @@ impl Inner {
                     &style,
                     &work_lang,
                     dilate,
+                    skip_sfx,
                     split,
                     format,
                 ))
@@ -649,11 +651,12 @@ fn render_image(
     style: &crate::render::RenderStyle,
     lang: &str,
     dilate: usize,
+    skip_sfx: bool,
     split: bool,
     format: ImageFormat,
 ) -> Result<Vec<u8>, RenderError> {
     let composed = compose_page(
-        inpainter, typesetter, original, page, texts, style, lang, dilate, split,
+        inpainter, typesetter, original, page, texts, style, lang, dilate, skip_sfx, split,
     )?;
     composed.page.encode(format).map_err(|e| {
         warn!(error = %format!("{e:#}"), "encoding failed");
@@ -672,6 +675,7 @@ pub(super) fn compose_page(
     style: &crate::render::RenderStyle,
     lang: &str,
     dilate: usize,
+    skip_sfx: bool,
     split: bool,
 ) -> Result<Composed, RenderError> {
     // A region with nothing to typeset (no translation, or only symbols such as a heart)
@@ -679,7 +683,10 @@ pub(super) fn compose_page(
     let regions: Vec<Region> = page
         .regions
         .iter()
-        .filter(|r| texts.get(&r.id).is_some_and(|t| has_text(t)))
+        .filter(|r| {
+            texts.get(&r.id).is_some_and(|t| has_text(t))
+                && !(skip_sfx && r.role == Some(RegionRole::Sfx))
+        })
         .cloned()
         .collect();
     let specs: Vec<CleanSpec> = regions
@@ -914,6 +921,8 @@ mod tests {
             outline: None,
             room: None,
             lobes: Vec::new(),
+            role: None,
+            style: None,
         }
     }
 
@@ -951,6 +960,7 @@ mod tests {
             &RenderStyle::default(),
             "en",
             4,
+            true,
             true,
             ImageFormat::Png,
         )
