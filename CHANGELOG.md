@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.16.0] — 2026-12-14
+
+### Added
+- Single-page re-translate support (`forceRefresh` in the KomaKit plugin and `force=1` cache bypass on `POST /v1/images/translate`).
+
 ## [0.15.0] — 2026-12-14
 
 ### Added

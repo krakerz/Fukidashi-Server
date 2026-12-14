@@ -120,6 +120,7 @@ struct Want {
     crops: bool,
     /// The full rendered image in this format.
     image: Option<ImageFormat>,
+    force: bool,
 }
 
 /// The finished work of a run.
@@ -244,6 +245,10 @@ impl Inner {
         }
         let profile = entry.profile();
         let mut memo = entry.memo.lock().await;
+        if want.force {
+            memo.texts = None;
+            memo.render = None;
+        }
         let mut held = given;
 
         let page = match &memo.page {
@@ -266,17 +271,20 @@ impl Inner {
         let (texts, partial) = match &memo.texts {
             Some(texts) => (texts.clone(), false),
             None => {
-                let (cache, id, key) = (
-                    Arc::clone(&self.cache),
-                    entry.sha.clone(),
-                    entry.text_key.clone(),
-                );
-                let cached =
+                let cached = if want.force {
+                    BTreeMap::new()
+                } else {
+                    let (cache, id, key) = (
+                        Arc::clone(&self.cache),
+                        entry.sha.clone(),
+                        entry.text_key.clone(),
+                    );
                     tokio::task::spawn_blocking(move || cache.get_upload_translation(&id, &key))
                         .await
                         .ok()
                         .flatten()
-                        .unwrap_or_default();
+                        .unwrap_or_default()
+                };
                 let context = entry.context.clone();
                 let fetched = self
                     .translate_missing(&profile, &page, &entry.tgt, move || context, cached)
@@ -353,7 +361,7 @@ impl Inner {
             if let Some(m) = memo.render.as_ref().filter(|m| m.rkey == rkey) {
                 image = Some(m.image.clone());
                 crops = Some(Arc::clone(&m.crops));
-            } else if cache_on {
+            } else if cache_on && !want.force {
                 let (cache, id) = (Arc::clone(&self.cache), entry.sha.clone());
                 let (read_r, read_c) = (rkey.clone(), ckey.clone());
                 let ext = format.extension();
@@ -594,6 +602,7 @@ impl Jobs {
             bytes,
             profile,
             context,
+            force,
         } = request;
         let tgt = target_lang(&profile, None)?;
         let context = context
@@ -634,7 +643,8 @@ impl Jobs {
                 profile: Mutex::new(Arc::clone(&profile)),
                 memo: tokio::sync::Mutex::new(Memo::default()),
             });
-        self.finish_image(entry, Some(bytes), parts, wait).await
+        self.finish_image(entry, Some(bytes), parts, force, wait)
+            .await
     }
 
     /// The answer of [`Jobs::translate_image`] again, by image id, without the bytes.
@@ -649,7 +659,7 @@ impl Jobs {
         wait: Duration,
     ) -> Result<ImageWait, RenderError> {
         let entry = self.inner.known_image(image_id).await?;
-        self.finish_image(entry, None, parts, wait).await
+        self.finish_image(entry, None, parts, false, wait).await
     }
 
     async fn finish_image(
@@ -657,12 +667,14 @@ impl Jobs {
         entry: Arc<ImageEntry>,
         given: Option<Arc<Vec<u8>>>,
         parts: ImageParts,
+        force: bool,
         wait: Duration,
     ) -> Result<ImageWait, RenderError> {
         let want = Want {
             clean: parts.clean,
             crops: parts.rendered,
             image: None,
+            force,
         };
         let done = self
             .inner
@@ -691,6 +703,7 @@ impl Jobs {
             clean: false,
             crops: false,
             image: Some(format),
+            force: false,
         };
         let done = self.inner.await_image(entry, None, want, wait).await?;
         Ok(match done.and_then(|d| d.image) {

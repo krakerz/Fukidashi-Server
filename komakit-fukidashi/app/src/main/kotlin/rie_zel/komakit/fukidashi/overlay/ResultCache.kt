@@ -62,6 +62,14 @@ class ResultCache(
         }
     }
 
+    fun evict(key: String) {
+        synchronized(memory) { memory.remove(key) }
+        synchronized(trimLock) {
+            val file = fileFor(key)
+            if (file.isFile) file.delete()
+        }
+    }
+
     fun clear() {
         synchronized(memory) { memory.clear() }
         synchronized(trimLock) {
