@@ -16,7 +16,7 @@ async fn main() -> Result<()> {
             Command::Serve
         });
     // Held until exit so the log file is flushed.
-    let _log = logging::init(matches!(command, Command::Tray));
+    let _log = logging::init(true);
     if let Err(e) = app::run(cli.options, command).await {
         tracing::error!(error = %format!("{e:#}"), "startup failed");
         drop(_log);

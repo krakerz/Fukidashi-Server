@@ -79,6 +79,10 @@
           <span>Server &amp; Network</span>
           <span class="tab-dirty-dot" hidden aria-hidden="true"></span>
         </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-logs" aria-controls="panel-logs" aria-selected="false" tabindex="-1">
+          <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+          <span>Live Logs</span>
+        </button>
       </div>
 
       <!-- Tab 1: Status & Updates -->
@@ -797,6 +801,34 @@
                 </div>
               </div>
             </details>
+          </section>
+        </div>
+      </div>
+
+      <!-- Tab 5: Live Logs -->
+      <div class="tab-panel" role="tabpanel" id="panel-logs" aria-labelledby="tab-logs" hidden>
+        <div class="panel-stack">
+          <section class="card card-wide" aria-labelledby="h-live-logs">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-live-logs">Live Server Logs</h2>
+                  <p class="card-sub">Recent server stdout/stderr events (last 500 lines, polled every 1s while open).</p>
+                </div>
+              </div>
+              <div class="logs-toolbar">
+                <label class="logs-autoscroll">
+                  <input type="checkbox" id="logs-autoscroll" checked>
+                  <span>Auto-scroll</span>
+                </label>
+                <button type="button" id="btn-logs-pause" class="btn btn-sm ghost">Pause</button>
+                <button type="button" id="btn-logs-clear" class="btn btn-sm ghost">Clear view</button>
+              </div>
+            </div>
+            <pre id="logs-output" class="logs-output" aria-live="off"></pre>
           </section>
         </div>
       </div>

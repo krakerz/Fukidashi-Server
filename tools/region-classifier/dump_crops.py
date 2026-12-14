@@ -51,24 +51,92 @@ def compute_padded_crop_box(
     return (left, top, right, bottom)
 
 
-def load_existing_ids(manifest_path: Path) -> set[str]:
-    """Read already-dumped region IDs from an existing manifest.jsonl."""
-    existing: set[str] = set()
-    if not manifest_path.exists():
-        return existing
-    with manifest_path.open("r", encoding="utf-8") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                rec = json.loads(line)
-                rid = rec.get("id")
-                if isinstance(rid, str):
-                    existing.add(rid)
-            except json.JSONDecodeError:
-                continue
-    return existing
+def load_existing_state(manifest_path: Path, done_pages_path: Path | None = None) -> tuple[set[str], set[str]]:
+    """Read already-dumped region IDs and page hashes from manifest.jsonl (and optional done-pages file)."""
+    existing_ids: set[str] = set()
+    existing_pages: set[str] = set()
+    if manifest_path.exists():
+        with manifest_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                    rid = rec.get("id")
+                    if isinstance(rid, str):
+                        existing_ids.add(rid)
+                    ph = rec.get("page_hash")
+                    if isinstance(ph, str):
+                        existing_pages.add(ph)
+                except json.JSONDecodeError:
+                    continue
+    if done_pages_path is not None and done_pages_path.exists():
+        with done_pages_path.open("r", encoding="utf-8") as fh:
+            for line in fh:
+                ph = line.strip()
+                if ph:
+                    existing_pages.add(ph)
+    return existing_ids, existing_pages
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, int(round(seconds)))
+    h, rem = divmod(secs, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m{s:02d}s"
+    if m > 0:
+        return f"{m}m{s:02d}s"
+    return f"{s}s"
+
+
+class _ProgressBar:
+    """Zero-dependency terminal progress bar with ETA."""
+
+    def __init__(self, label: str, total: int, width: int = 24) -> None:
+        self.label = label
+        self.total = max(0, total)
+        self.width = width
+        self.start = time.monotonic()
+        self.last_print = 0.0
+        self.is_tty = sys.stdout.isatty()
+
+    def update(self, done: int, extra: str = "", force: bool = False) -> None:
+        now = time.monotonic()
+        if not force and not self.is_tty and (now - self.last_print) < 5.0:
+            return
+        if not force and self.is_tty and (now - self.last_print) < 0.1:
+            return
+        self.last_print = now
+
+        elapsed = max(0.001, now - self.start)
+        rate = done / elapsed
+        if self.total > 0:
+            frac = min(1.0, done / self.total)
+            filled = int(round(self.width * frac))
+            bar = "█" * filled + "░" * (self.width - filled)
+            rem = max(0, self.total - done)
+            eta = _format_duration(rem / rate) if rate > 0 and done > 0 else "--"
+            pct = frac * 100.0
+            msg = (
+                f"{self.label} [{bar}] {pct:5.1f}% ({done}/{self.total}) "
+                f"| {rate:.1f}p/s ETA {eta}"
+            )
+        else:
+            msg = f"{self.label} {done} pages | {rate:.1f}p/s"
+        if extra:
+            msg += f" | {extra}"
+
+        if self.is_tty:
+            print(f"\r\033[K{msg}", end="", flush=True)
+        else:
+            print(msg, flush=True)
+
+    def finish(self, done: int, extra: str = "") -> None:
+        self.update(done, extra=extra, force=True)
+        if self.is_tty:
+            print(flush=True)
 
 
 def iter_cache_pages(cache_dir: Path) -> list[tuple[str, Path, Path]]:
@@ -99,7 +167,7 @@ def dump_crops(
     crops_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "manifest.jsonl"
 
-    existing_ids = load_existing_ids(manifest_path)
+    existing_ids, _ = load_existing_state(manifest_path)
     pages = iter_cache_pages(cache_dir)
 
     stats = {
@@ -111,10 +179,14 @@ def dump_crops(
         "total_manifest": len(existing_ids),
     }
 
+    bar = _ProgressBar("Cache", len(pages)) if pages else None
+    processed = 0
+
     with manifest_path.open("a", encoding="utf-8") as mf:
         for page_hash, image_path, json_path in pages:
             if limit > 0 and stats["total_manifest"] >= limit:
                 break
+            processed += 1
 
             try:
                 data: dict[str, Any] = json.loads(json_path.read_text(encoding="utf-8"))
@@ -179,6 +251,18 @@ def dump_crops(
                     stats["total_manifest"] += 1
                 stats["dumped"] += 1
 
+            if bar is not None:
+                bar.update(
+                    processed,
+                    extra=f"dumped={stats['dumped']} skipped={stats['skipped_existing']}",
+                )
+
+    if bar is not None:
+        bar.finish(
+            processed,
+            extra=f"dumped={stats['dumped']} skipped={stats['skipped_existing']}",
+        )
+
     return stats
 
 
@@ -207,6 +291,30 @@ def _multipart_ocr(server: str, fname: str, data: bytes, timeout: int = 120) -> 
     )
     with urllib.request.urlopen(req, timeout=timeout) as resp:
         return json.loads(resp.read().decode("utf-8"))
+
+
+def _count_raw_pages(raw_dir: Path, max_pages: int = 0) -> int:
+    """Count loose images and .cbz/.zip image entries under raw_dir without decoding bytes."""
+    count = 0
+    for path in sorted(raw_dir.rglob("*")):
+        if not path.is_file():
+            continue
+        suf = path.suffix.lower()
+        if suf in IMAGE_EXTS:
+            count += 1
+            if max_pages > 0 and count >= max_pages:
+                return max_pages
+        elif suf in {".cbz", ".zip"}:
+            try:
+                with zipfile.ZipFile(path, "r") as zf:
+                    for n in zf.namelist():
+                        if not n.endswith("/") and Path(n).suffix.lower() in IMAGE_EXTS:
+                            count += 1
+                            if max_pages > 0 and count >= max_pages:
+                                return max_pages
+            except zipfile.BadZipFile:
+                continue
+    return count
 
 
 def _iter_raw_pages(raw_dir: Path, max_pages: int = 0):
@@ -286,29 +394,56 @@ def dump_from_raw(
     crops_dir = out_dir / "crops"
     crops_dir.mkdir(parents=True, exist_ok=True)
     manifest_path = out_dir / "manifest.jsonl"
-    existing_ids = load_existing_ids(manifest_path)
+    done_pages_path = out_dir / ".raw_done_hashes"
+    existing_ids, existing_pages = load_existing_state(manifest_path, done_pages_path)
+
+    total_pages = _count_raw_pages(raw_dir, max_pages=raw_pages)
+    print(f"Raw scan: {total_pages} pages found", flush=True)
 
     stats = {
         "raw_pages": 0,
+        "skipped_pages": 0,
         "dumped": 0,
         "skipped_existing": 0,
         "skipped_invalid": 0,
         "total_manifest": len(existing_ids),
     }
 
+    bar = _ProgressBar("Raw", total_pages) if total_pages > 0 else None
+
     try:
-        with manifest_path.open("a", encoding="utf-8") as mf:
+        with (
+            manifest_path.open("a", encoding="utf-8") as mf,
+            done_pages_path.open("a", encoding="utf-8") as df,
+        ):
             for fname, data in _iter_raw_pages(raw_dir, max_pages=raw_pages):
                 if limit > 0 and stats["total_manifest"] >= limit:
                     break
+
+                page_hash = hashlib.sha256(data).hexdigest()[:16]
+                if page_hash in existing_pages:
+                    stats["raw_pages"] += 1
+                    stats["skipped_pages"] += 1
+                    if bar is not None:
+                        bar.update(
+                            stats["raw_pages"],
+                            extra=f"dumped={stats['dumped']} skipped_pages={stats['skipped_pages']}",
+                        )
+                    continue
+
                 try:
                     res = _multipart_ocr(server_url, fname, data)
                 except Exception as exc:
-                    print(f"warn: failed OCR on {fname}: {exc}", file=sys.stderr)
+                    print(f"\nwarn: failed OCR on {fname}: {exc}", file=sys.stderr)
+                    stats["raw_pages"] += 1
+                    if bar is not None:
+                        bar.update(
+                            stats["raw_pages"],
+                            extra=f"dumped={stats['dumped']} skipped_pages={stats['skipped_pages']}",
+                        )
                     continue
 
                 stats["raw_pages"] += 1
-                page_hash = hashlib.sha256(data).hexdigest()[:16]
                 try:
                     with Image.open(io.BytesIO(data)) as im:
                         img = im.convert("RGB")
@@ -354,12 +489,22 @@ def dump_from_raw(
                         stats["total_manifest"] += 1
                     stats["dumped"] += 1
 
-                if stats["raw_pages"] % 25 == 0:
-                    print(
-                        f"  Raw progress: {stats['raw_pages']} pages, dumped={stats['dumped']}...",
-                        flush=True,
+                existing_pages.add(page_hash)
+                df.write(page_hash + "\n")
+                mf.flush()
+                df.flush()
+
+                if bar is not None:
+                    bar.update(
+                        stats["raw_pages"],
+                        extra=f"dumped={stats['dumped']} skipped_pages={stats['skipped_pages']}",
                     )
     finally:
+        if bar is not None:
+            bar.finish(
+                stats["raw_pages"],
+                extra=f"dumped={stats['dumped']} skipped_pages={stats['skipped_pages']}",
+            )
         if proc is not None:
             proc.terminate()
             try:
@@ -442,9 +587,9 @@ def main() -> int:
             raw_pages=args.raw_pages,
         )
         print(
-            f"Raw done: raw_pages={rstats['raw_pages']} dumped={rstats['dumped']} "
-            f"skipped_existing={rstats['skipped_existing']} skipped_invalid={rstats['skipped_invalid']} "
-            f"total_manifest={rstats['total_manifest']}"
+            f"Raw done: raw_pages={rstats['raw_pages']} skipped_pages={rstats['skipped_pages']} "
+            f"dumped={rstats['dumped']} skipped_existing={rstats['skipped_existing']} "
+            f"skipped_invalid={rstats['skipped_invalid']} total_manifest={rstats['total_manifest']}"
         )
 
     if cache_dir.is_dir():

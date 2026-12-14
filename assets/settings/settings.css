@@ -1453,3 +1453,35 @@ body.paused #btn-pause:hover:not(:disabled) {
     transition: none !important;
   }
 }
+
+/* ---------- Live Logs ---------- */
+.logs-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.logs-autoscroll {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  cursor: pointer;
+}
+
+.logs-output {
+  margin: 0;
+  padding: 0.85rem 1rem;
+  min-height: 22rem;
+  max-height: 62vh;
+  overflow: auto;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--inset);
+  color: var(--text-primary);
+  font: 0.76rem/1.5 var(--mono);
+  white-space: pre-wrap;
+  word-break: break-word;
+}

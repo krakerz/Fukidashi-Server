@@ -1,7 +1,7 @@
 use std::sync::Arc;
 
-use axum::extract::State;
 use axum::extract::rejection::JsonRejection;
+use axum::extract::{Query, State};
 use axum::http::header;
 use axum::middleware;
 use axum::response::IntoResponse;
@@ -30,6 +30,7 @@ pub fn routes(settings: Arc<Settings>) -> Router<AppState> {
         .route("/v1/settings/pause", post(pause))
         .route("/v1/settings/restart", post(restart))
         .route("/v1/settings/update", get(get_update).post(post_update))
+        .route("/v1/settings/logs", get(get_logs))
         .route_layer(middleware::from_fn_with_state(settings, local_only))
 }
 
@@ -63,6 +64,22 @@ async fn icon() -> impl IntoResponse {
         [(header::CONTENT_TYPE, "image/svg+xml")],
         include_str!("../../assets/icon.svg"),
     )
+}
+
+#[derive(Debug, Deserialize)]
+struct LogsQuery {
+    after: Option<u64>,
+}
+
+#[derive(Debug, Serialize)]
+struct LogsResponse {
+    next_seq: u64,
+    lines: Vec<crate::logging::LogEntry>,
+}
+
+async fn get_logs(Query(q): Query<LogsQuery>) -> Json<LogsResponse> {
+    let (next_seq, lines) = crate::logging::recent_logs(q.after);
+    Json(LogsResponse { next_seq, lines })
 }
 
 async fn current_view(state: &AppState) -> Result<Json<SettingsView>, ApiError> {

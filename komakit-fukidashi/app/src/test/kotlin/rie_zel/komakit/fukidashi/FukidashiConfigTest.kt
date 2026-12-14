@@ -19,7 +19,7 @@ class FukidashiConfigTest {
     @Test
     fun `the cache key follows look, languages and the translator`() {
         val base = FukidashiConfig()
-        base.cacheKey() shouldNotBe base.copy(look = Look.SERVER).cacheKey()
+        base.cacheKey() shouldNotBe base.copy(look = Look.HOST).cacheKey()
         base.cacheKey() shouldNotBe base.copy(targetLang = "de").cacheKey()
         base.cacheKey() shouldNotBe base.copy(sourceLang = "ja").cacheKey()
         base.cacheKey() shouldNotBe base.copy(translator = "google_web").cacheKey()

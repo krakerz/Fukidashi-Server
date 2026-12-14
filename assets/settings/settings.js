@@ -839,7 +839,86 @@ function activateTab(tabId, { focusTab = false, updateHash = true } = {}) {
   if (updateHash && history.replaceState) {
     history.replaceState(null, '', `#${target.id}`);
   }
+  syncLogPolling();
 }
+
+let logsSeq = 0;
+let logsPaused = false;
+let logsTimer = null;
+
+function isLogsTabActive() {
+  const tab = $('tab-logs');
+  return Boolean(tab && tab.getAttribute('aria-selected') === 'true');
+}
+
+async function fetchLogs() {
+  if (logsPaused || !isLogsTabActive()) {
+    return;
+  }
+  try {
+    const res = await fetch(`/v1/settings/logs?after=${logsSeq}`, { cache: 'no-store' });
+    if (!res.ok) {
+      return;
+    }
+    const data = await res.json();
+    if (typeof data.next_seq === 'number') {
+      logsSeq = data.next_seq;
+    }
+    if (Array.isArray(data.lines) && data.lines.length > 0) {
+      const box = $('logs-output');
+      if (!box) {
+        return;
+      }
+      const chunk = data.lines.map((entry) => entry.line).join('\n') + '\n';
+      box.textContent += chunk;
+      if (box.textContent.length > 200000) {
+        box.textContent = box.textContent.slice(-150000);
+      }
+      const auto = $('logs-autoscroll');
+      if (!auto || auto.checked) {
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+  } catch {
+    // ignore transient poll errors while restarting
+  }
+}
+
+function syncLogPolling() {
+  if (isLogsTabActive()) {
+    if (!logsTimer) {
+      fetchLogs();
+      logsTimer = setInterval(fetchLogs, 1000);
+    }
+  } else if (logsTimer) {
+    clearInterval(logsTimer);
+    logsTimer = null;
+  }
+}
+
+function initLogsControls() {
+  const pauseBtn = $('btn-logs-pause');
+  const clearBtn = $('btn-logs-clear');
+  if (pauseBtn) {
+    pauseBtn.addEventListener('click', () => {
+      logsPaused = !logsPaused;
+      pauseBtn.textContent = logsPaused ? 'Resume' : 'Pause';
+      if (!logsPaused) {
+        fetchLogs();
+      }
+    });
+  }
+  if (clearBtn) {
+    clearBtn.addEventListener('click', () => {
+      const box = $('logs-output');
+      if (box) {
+        box.textContent = '';
+      }
+    });
+  }
+}
+
+initLogsControls();
 
 function initTabs() {
   const tabs = Array.from(document.querySelectorAll('.tab-btn[role="tab"]'));
