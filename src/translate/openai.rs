@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use tokio::sync::OnceCell;
 
 use super::prompt::{
-    ChatOptions, chat_request_body, parse_chat_json, parse_numbered_lines, plamo_prompt,
-    plamo_request_body,
+    ChatOptions, chat_request_body, gemma_request_body, index_request_body, parse_chat_json,
+    parse_numbered_lines, plamo_prompt, plamo_request_body,
 };
 use super::{
     HttpError, PromptStyle, Segment, TranslateError, TranslateRequest, TranslatorSpec, lang, send,
@@ -141,19 +141,47 @@ impl OpenaiTranslator {
         timeout: Option<Duration>,
     ) -> Result<BTreeMap<usize, String>, TranslateError> {
         let ids: Vec<usize> = segs.iter().map(|s| s.id).collect();
-        let plamo = self.spec.prompt_style == PromptStyle::Plamo;
-        let (path, body) = if plamo {
-            let tgt_code = lang::by_code(req.tgt).map_or(req.tgt, |l| l.plamo_code);
-            let prompt = plamo_prompt(segs, tgt_code, req.context, req.glossary);
-            (
-                "/v1/completions",
-                plamo_request_body(&self.spec.model, &prompt, segs),
-            )
-        } else {
-            let name = |code: &str| {
-                lang::by_code(code).map_or_else(|| code.to_owned(), |l| l.label.to_owned())
-            };
-            (
+        let style = self.spec.prompt_style;
+        let plamo = style == PromptStyle::Plamo;
+        let disable_thinking =
+            self.spec.disable_thinking && !self.reasoning_rejected.load(Ordering::SeqCst);
+        let name = |code: &str| {
+            lang::by_code(code).map_or_else(|| code.to_owned(), |l| l.label.to_owned())
+        };
+        let (path, body) = match style {
+            PromptStyle::Plamo => {
+                let tgt_code = lang::by_code(req.tgt).map_or(req.tgt, |l| l.plamo_code);
+                let prompt = plamo_prompt(segs, tgt_code, req.context, req.glossary);
+                (
+                    "/v1/completions",
+                    plamo_request_body(&self.spec.model, &prompt, segs),
+                )
+            }
+            PromptStyle::Index => (
+                "/v1/chat/completions",
+                index_request_body(
+                    &self.spec.model,
+                    segs,
+                    &name(req.src),
+                    &name(req.tgt),
+                    req.context,
+                    req.glossary,
+                    disable_thinking,
+                ),
+            ),
+            PromptStyle::Gemma => (
+                "/v1/chat/completions",
+                gemma_request_body(
+                    &self.spec.model,
+                    segs,
+                    &name(req.src),
+                    &name(req.tgt),
+                    req.context,
+                    req.glossary,
+                    disable_thinking,
+                ),
+            ),
+            PromptStyle::ChatJson => (
                 "/v1/chat/completions",
                 chat_request_body(
                     &self.spec.model,
@@ -164,11 +192,10 @@ impl OpenaiTranslator {
                     req.glossary,
                     ChatOptions {
                         json_mode: self.spec.json_mode,
-                        disable_thinking: self.spec.disable_thinking
-                            && !self.reasoning_rejected.load(Ordering::SeqCst),
+                        disable_thinking,
                     },
                 ),
-            )
+            ),
         };
 
         let raw = self.post(path, body, retry, timeout).await?;
@@ -203,10 +230,11 @@ impl OpenaiTranslator {
             }
             content.to_owned()
         };
-        Ok(if plamo {
-            parse_numbered_lines(&text, Some(&ids))
-        } else {
-            parse_chat_json(&text, Some(&ids))
+        Ok(match style {
+            PromptStyle::Plamo | PromptStyle::Index | PromptStyle::Gemma => {
+                parse_numbered_lines(&text, Some(&ids))
+            }
+            PromptStyle::ChatJson => parse_chat_json(&text, Some(&ids)),
         })
     }
 

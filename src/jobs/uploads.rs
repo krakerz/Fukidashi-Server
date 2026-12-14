@@ -329,8 +329,26 @@ impl Inner {
             let format = want.image.unwrap_or_default();
             let tsv = self.typesetter.version();
             let tuning = self.typesetter.tuning_key();
-            let rkey = profile.render_key(&entry.id, dilate, format, tsv, &tuning);
-            let ckey = profile.render_key(&entry.id, dilate, ImageFormat::default(), tsv, &tuning);
+            let flat_bubble_cleanup = self.cfg.flat_bubble_cleanup.load(Ordering::Relaxed);
+            let skip_sfx = self.cfg.skip_sfx_inpaint.load(Ordering::Relaxed);
+            let rkey = profile.render_key(
+                &entry.id,
+                dilate,
+                format,
+                tsv,
+                &tuning,
+                flat_bubble_cleanup,
+                skip_sfx,
+            );
+            let ckey = profile.render_key(
+                &entry.id,
+                dilate,
+                ImageFormat::default(),
+                tsv,
+                &tuning,
+                flat_bubble_cleanup,
+                skip_sfx,
+            );
             let cache_on = self.cfg.render_cache.load(Ordering::Relaxed);
             if let Some(m) = memo.render.as_ref().filter(|m| m.rkey == rkey) {
                 image = Some(m.image.clone());
@@ -474,6 +492,7 @@ impl Inner {
         let (style, lang) = (profile.style.clone(), entry.tgt.clone());
         let split = profile.split_parts;
         let skip_sfx = self.cfg.skip_sfx_inpaint.load(Ordering::Relaxed);
+        let flat_bubble_cleanup = self.cfg.flat_bubble_cleanup.load(Ordering::Relaxed);
         let (work_page, work_texts) = (Arc::clone(page), texts.clone());
         let start = Instant::now();
         let out = Self::with_image_bytes(bytes, move |original| {
@@ -488,6 +507,7 @@ impl Inner {
                     &lang,
                     dilate,
                     skip_sfx,
+                    flat_bubble_cleanup,
                     split,
                 )
                 .and_then(|composed| {

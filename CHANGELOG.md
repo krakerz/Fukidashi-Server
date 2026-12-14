@@ -2,6 +2,21 @@
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-14
+
+### Added
+- `text_font_size_aware` layout setting to cap each bubble's typeset font size at the raw source text size deduced from its detected lines (shrinking only when needed to fit).
+- `text_fill_bubble` layout setting to grow text to fill each speech bubble as much as possible while leaving text outside bubbles (such as SFX) at its normal capped size.
+- `openai_prompt_style` setting (`auto`, `plamo`, `index`, `gemma`, `generic`) with model-name auto-detection and dedicated `index` (numbered lines) and `gemma` (Gemma / TranslateGemma) prompt strategies.
+- `flat_bubble_cleanup` setting (enabled by default) to fill uniform light speech bubbles directly with their sampled background colour instead of neural inpainting, avoiding leftover specks.
+
+### Changed
+- Retrained bundled `region-classifier.onnx` on 10,590 labeled manga region crops across all 4 heads (`role`, `style`, `split`, `placement`).
+
+### Fixed
+- Multiple text blocks sharing a bubble or overlapping bubbles are split at their midpoint instead of rendering on top of each other, including when their original detection boxes touch or overlap.
+- Compound words with hyphens, em-dashes, en-dashes, or slashes now wrap across lines and tall boxes allow up to 24 lines instead of shrinking text to fit an unbreakable compound token.
+
 ## [0.11.0] — 2026-12-14
 
 ### Added

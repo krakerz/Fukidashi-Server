@@ -30,7 +30,7 @@ use crate::engine::{PageResult, Region};
 use crate::translate::{Glossary, TRANSLATE_VERSION, Translator, lang, parts};
 
 /// Bumped when the composition (not the typesetter) changes output for the same input.
-pub const RENDER_VERSION: u32 = 1;
+pub const RENDER_VERSION: u32 = 4;
 
 /// JPEG quality of rendered pages.
 const JPEG_QUALITY: u8 = 90;
@@ -186,6 +186,10 @@ impl RenderProfile {
 
     /// Level-2 cache key: the texts plus everything that changes the drawn image, so a style
     /// change re-renders from the cached texts.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one hash key from all render inputs"
+    )]
     pub fn render_key(
         &self,
         translation_key: &str,
@@ -193,6 +197,8 @@ impl RenderProfile {
         format: ImageFormat,
         typesetter_version: u32,
         typeset_key: &str,
+        flat_bubble_cleanup: bool,
+        skip_sfx_inpaint: bool,
     ) -> String {
         hash_parts([
             translation_key,
@@ -202,6 +208,8 @@ impl RenderProfile {
             &self.style.cache_key(),
             &typesetter_version.to_string(),
             typeset_key,
+            if flat_bubble_cleanup { "1" } else { "0" },
+            if skip_sfx_inpaint { "1" } else { "0" },
             format.extension(),
         ])
     }
@@ -485,29 +493,46 @@ pub fn compose(
                 return Vec::new();
             };
             let ink = sample_ink(original, r);
-            let item = |text: String, bbox, bubble, outline, room| TextItem {
+            let region_font_px = deduce_raw_font_px(&r.lines, r.vertical);
+            let item = |text: String, bbox, bubble, outline, contour, room, raw_font_px| TextItem {
                 id: r.id,
                 text,
                 bbox,
                 bubble,
                 outline,
+                contour,
                 room,
                 vertical: r.vertical,
                 ink,
                 role: r.role,
                 style: r.style,
+                raw_font_px,
             };
             let items = match region_parts(r, text, split) {
                 Some(pieces) => pieces
                     .into_iter()
-                    .map(|p| item(p.text, p.bbox, Some(p.bbox), Some(p.outline), None))
+                    .map(|p| {
+                        let lobe_px =
+                            lobe_raw_font_px(&r.lines, p.outline, r.vertical).or(region_font_px);
+                        item(
+                            p.text,
+                            p.bbox,
+                            Some(p.bbox),
+                            Some(p.outline),
+                            Vec::new(),
+                            None,
+                            lobe_px,
+                        )
+                    })
                     .collect(),
                 None => vec![item(
                     parts::strip_marker(text),
                     r.bbox,
                     r.bubble,
                     r.outline,
+                    r.contour.clone(),
                     r.room,
+                    region_font_px,
                 )],
             };
             items
@@ -563,6 +588,39 @@ pub fn region_parts(region: &Region, translated: &str, split: bool) -> Option<Ve
             })
             .collect(),
     )
+}
+
+/// Estimates the raw source font size (px) as the median line thickness across `lines`.
+fn deduce_raw_font_px(lines: &[[i32; 4]], vertical: bool) -> Option<f32> {
+    let mut sizes: Vec<f32> = lines
+        .iter()
+        .map(|l| if vertical { l[2] - l[0] } else { l[3] - l[1] } as f32)
+        .filter(|&px| px >= 4.0)
+        .collect();
+    if sizes.is_empty() {
+        return None;
+    }
+    sizes.sort_by(f32::total_cmp);
+    let mid = sizes.len() / 2;
+    Some(if sizes.len() % 2 == 1 {
+        sizes[mid]
+    } else {
+        (sizes[mid - 1] + sizes[mid]) / 2.0
+    })
+}
+
+/// Estimates the raw source font size for a single lobe from the lines whose centres lie inside `outline`.
+fn lobe_raw_font_px(lines: &[[i32; 4]], outline: [i32; 4], vertical: bool) -> Option<f32> {
+    let in_lobe: Vec<[i32; 4]> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            let cx = (l[0] + l[2]) / 2;
+            let cy = (l[1] + l[3]) / 2;
+            cx >= outline[0] && cx <= outline[2] && cy >= outline[1] && cy <= outline[3]
+        })
+        .collect();
+    deduce_raw_font_px(&in_lobe, vertical)
 }
 
 /// A finished page image and where each region's text was drawn.
@@ -724,12 +782,35 @@ mod tests {
         assert_eq!(t1, p2.translation_key(1, "en"));
         assert_ne!(t1, p1.translation_key(1, "de"));
         assert_ne!(t1, p1.translation_key(2, "en"));
-        let r1 = p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "");
-        assert_ne!(r1, p2.render_key(&t1, 4, ImageFormat::Jpeg, 1, ""));
-        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Png, 1, ""));
-        assert_ne!(r1, p1.render_key(&t1, 5, ImageFormat::Jpeg, 1, ""));
-        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Jpeg, 2, ""));
-        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "x"));
+        let r1 = p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "", true, true);
+        assert_ne!(
+            r1,
+            p2.render_key(&t1, 4, ImageFormat::Jpeg, 1, "", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Png, 1, "", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 5, ImageFormat::Jpeg, 1, "", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Jpeg, 2, "", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "x", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "", false, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "", true, false)
+        );
         assert_eq!(r1.len(), 16);
     }
 
@@ -799,6 +880,7 @@ mod tests {
             mask,
             bubble,
             outline: None,
+            contour: Vec::new(),
             room: None,
             lobes: Vec::new(),
             role: None,

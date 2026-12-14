@@ -14,7 +14,7 @@ use crate::jobs::{DEFAULT_RENDER_AHEAD, MAX_RENDER_AHEAD};
 use crate::layout::LayoutTuning;
 use crate::lrr;
 use crate::translate::lang;
-use crate::translate::{BackendKind, Secret};
+use crate::translate::{BackendKind, PromptStyle, Secret};
 
 /// Port the server listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 8790;
@@ -94,6 +94,8 @@ pub struct Config {
     pub classifier_model: Option<PathBuf>,
     /// Skip erasing regions classified as `Sfx` when inpainting.
     pub skip_sfx_inpaint: bool,
+    /// Fill uniform light speech bubbles directly instead of running LaMa inpainting.
+    pub flat_bubble_cleanup: bool,
     /// Check for updates on startup (installed release builds only).
     pub check_updates: bool,
     /// Keep rendered page images on disk.
@@ -105,6 +107,8 @@ pub struct Config {
     /// OpenAI-compatible server of the default translator.
     pub openai_base_url: String,
     pub openai_model: String,
+    /// Prompt style for OpenAI-compatible translation (`None` = auto-detect from model name).
+    pub openai_prompt_style: Option<PromptStyle>,
     /// Stored in plain text in the config file.
     pub openai_api_key: Option<Secret>,
     /// Let clients bring their own translator (and API key).
@@ -135,16 +139,18 @@ impl Default for Config {
             job_idle_minutes: 30,
             threads: None,
             allowed_lrr_servers: Vec::new(),
-            inpaint: false,
+            inpaint: true,
             inpaint_dilate: DEFAULT_EXTRA_DILATE,
             classifier_model: None,
             skip_sfx_inpaint: true,
+            flat_bubble_cleanup: true,
             check_updates: true,
             render_cache: true,
             translate_backend: BackendKind::GoogleWeb,
             translate_target: "en".to_owned(),
             openai_base_url: String::new(),
             openai_model: String::new(),
+            openai_prompt_style: None,
             openai_api_key: None,
             allow_client_translator: true,
             render_ahead: DEFAULT_RENDER_AHEAD,
@@ -171,12 +177,14 @@ pub struct FileConfig {
     pub(crate) inpaint_dilate: Option<usize>,
     pub(crate) classifier_model: Option<PathBuf>,
     pub(crate) skip_sfx_inpaint: Option<bool>,
+    pub(crate) flat_bubble_cleanup: Option<bool>,
     pub(crate) check_updates: Option<bool>,
     pub(crate) render_cache: Option<bool>,
     pub(crate) translate_backend: Option<BackendKind>,
     pub(crate) translate_target: Option<String>,
     pub(crate) openai_base_url: Option<String>,
     pub(crate) openai_model: Option<String>,
+    pub(crate) openai_prompt_style: Option<String>,
     pub(crate) openai_api_key: Option<Secret>,
     pub(crate) allow_client_translator: Option<bool>,
     pub(crate) render_ahead: Option<usize>,
@@ -195,6 +203,8 @@ pub struct FileConfig {
     pub(crate) text_art_grow: Option<f32>,
     pub(crate) text_bubble_grow_limit: Option<f32>,
     pub(crate) text_art_max_factor: Option<f32>,
+    pub(crate) text_font_size_aware: Option<bool>,
+    pub(crate) text_fill_bubble: Option<bool>,
 }
 
 impl FileConfig {
@@ -245,6 +255,7 @@ pub struct Overrides {
     pub allow_public: bool,
     pub threads: Option<usize>,
     pub inpaint: bool,
+    pub no_inpaint: bool,
     pub inpaint_dilate: Option<usize>,
     pub classifier_model: Option<PathBuf>,
 }
@@ -292,6 +303,7 @@ impl Config {
         self.inpaint_dilate = f.inpaint_dilate.unwrap_or(self.inpaint_dilate);
         self.classifier_model = f.classifier_model.or_else(|| self.classifier_model.take());
         self.skip_sfx_inpaint = f.skip_sfx_inpaint.unwrap_or(self.skip_sfx_inpaint);
+        self.flat_bubble_cleanup = f.flat_bubble_cleanup.unwrap_or(self.flat_bubble_cleanup);
         self.check_updates = f.check_updates.unwrap_or(self.check_updates);
         self.render_cache = f.render_cache.unwrap_or(self.render_cache);
         self.translate_backend = f.translate_backend.unwrap_or(self.translate_backend);
@@ -305,6 +317,9 @@ impl Config {
             .openai_base_url
             .unwrap_or_else(|| self.openai_base_url.clone());
         self.openai_model = f.openai_model.unwrap_or_else(|| self.openai_model.clone());
+        if let Some(style) = f.openai_prompt_style {
+            self.openai_prompt_style = PromptStyle::parse_opt(&style)?;
+        }
         self.openai_api_key = f
             .openai_api_key
             .filter(|k| !k.is_empty())
@@ -339,6 +354,8 @@ impl Config {
         s.art_grow = f.text_art_grow.unwrap_or(s.art_grow);
         s.grow_limit = f.text_bubble_grow_limit.unwrap_or(s.grow_limit);
         s.art_max_factor = f.text_art_max_factor.unwrap_or(s.art_max_factor);
+        s.font_size_aware = f.text_font_size_aware.unwrap_or(s.font_size_aware);
+        s.fill_bubble = f.text_fill_bubble.unwrap_or(s.fill_bubble);
         l.validate()
     }
 
@@ -350,7 +367,11 @@ impl Config {
         self.cache_max_mb = o.cache_max_mb.unwrap_or(self.cache_max_mb);
         self.allow_public |= o.allow_public;
         self.threads = o.threads.or(self.threads);
-        self.inpaint |= o.inpaint;
+        if o.no_inpaint {
+            self.inpaint = false;
+        } else if o.inpaint {
+            self.inpaint = true;
+        }
         self.inpaint_dilate = o.inpaint_dilate.unwrap_or(self.inpaint_dilate);
         self.classifier_model = o.classifier_model.or_else(|| self.classifier_model.take());
     }
@@ -384,21 +405,32 @@ mod tests {
         assert_eq!(c.cache_max_mb, 20);
         assert_eq!(c.listen.port(), 9000);
         assert_eq!(c.fetch_concurrency, 3);
-        assert!(!c.inpaint);
+        assert!(c.inpaint);
         assert_eq!(c.inpaint_dilate, DEFAULT_EXTRA_DILATE);
-        std::fs::write(&path, "inpaint = true\ninpaint_dilate = 99\n").unwrap();
+        std::fs::write(&path, "inpaint = false\ninpaint_dilate = 99\n").unwrap();
         let loaded = Config::load(Some(&path), Overrides::default()).unwrap();
-        assert!(loaded.inpaint);
+        assert!(!loaded.inpaint);
         assert_eq!(loaded.inpaint_dilate, MAX_EXTRA_DILATE);
         let overridden = Config::load(
             Some(&path),
             Overrides {
+                inpaint: true,
                 inpaint_dilate: Some(8),
                 ..Overrides::default()
             },
         )
         .unwrap();
+        assert!(overridden.inpaint);
         assert_eq!(overridden.inpaint_dilate, 8);
+        let disabled = Config::load(
+            Some(&path),
+            Overrides {
+                no_inpaint: true,
+                ..Overrides::default()
+            },
+        )
+        .unwrap();
+        assert!(!disabled.inpaint);
     }
 
     #[test]

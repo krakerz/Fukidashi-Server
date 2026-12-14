@@ -35,7 +35,7 @@ use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 11;
+pub const OCR_VERSION: u32 = 12;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;
@@ -63,6 +63,9 @@ pub struct Region {
     /// Bounding box of the traced bubble interior (only with `bubble`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outline: Option<[i32; 4]>,
+    /// Horizontal `[l, r]` interior spans sampled across `outline` height (only with `bubble`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contour: Vec<[i32; 2]>,
     /// Without a bubble: the text box widened over plain light background only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub room: Option<[i32; 4]>,
@@ -333,14 +336,24 @@ impl Pipeline {
                 .map(|b| round_box(&b));
             let mut trace =
                 bubble::trace_bubble_with_lines(img, bbox, mask.as_ref(), &line_boxes, tuning);
-            let bled_outside_ml = trace.rect.zip(ml_bubble).is_some_and(|(tr, ml)| {
-                const TOL: i32 = 6;
-                tr[0] < ml[0] - TOL
-                    || tr[1] < ml[1] - TOL
-                    || tr[2] > ml[2] + TOL
-                    || tr[3] > ml[3] + TOL
+            let ml_covers_bbox = ml_bubble.is_some_and(|ml| {
+                const MARGIN: i32 = 12;
+                bbox[0] >= ml[0] - MARGIN
+                    && bbox[1] >= ml[1] - MARGIN
+                    && bbox[2] <= ml[2] + MARGIN
+                    && bbox[3] <= ml[3] + MARGIN
             });
+            let bled_outside_ml = trace.lobes.len() < 2
+                && ml_covers_bbox
+                && trace.rect.zip(ml_bubble).is_some_and(|(tr, ml)| {
+                    const TOL: i32 = 6;
+                    tr[0] < ml[0] - TOL
+                        || tr[1] < ml[1] - TOL
+                        || tr[2] > ml[2] + TOL
+                        || tr[3] > ml[3] + TOL
+                });
             if (trace.rect.is_none() || bled_outside_ml)
+                && ml_covers_bbox
                 && let Some(clamped) = ml_bubble
             {
                 trace = bubble::trace_bubble_clamped(
@@ -364,6 +377,7 @@ impl Pipeline {
                 mask,
                 bubble: trace.rect,
                 outline: trace.outline,
+                contour: trace.contour,
                 room: trace.room,
                 lobes,
                 role: None,
@@ -769,6 +783,7 @@ mod tests {
             mask: None,
             bubble: None,
             outline: None,
+            contour: Vec::new(),
             room: None,
             lobes: Vec::new(),
             role: None,
@@ -842,6 +857,7 @@ mod tests {
                 mask: None,
                 bubble: None,
                 outline: None,
+                contour: Vec::new(),
                 room: None,
                 lobes: Vec::new(),
                 role: None,
@@ -859,6 +875,7 @@ mod tests {
                 mask: None,
                 bubble: None,
                 outline: None,
+                contour: Vec::new(),
                 room: None,
                 lobes: Vec::new(),
                 role: None,

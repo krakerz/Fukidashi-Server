@@ -59,9 +59,31 @@
     </div>
 
     <form id="form" aria-label="Settings" novalidate>
-      <div class="dashboard">
-        <!-- Left Rail: Live Telemetry & Updates -->
-        <aside class="rail" aria-label="Live status and controls">
+      <div class="tabs-nav" role="tablist" aria-label="Settings sections">
+        <button type="button" class="tab-btn" role="tab" id="tab-status" aria-controls="panel-status" aria-selected="true">
+          <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></svg>
+          <span>Status &amp; Updates</span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-translation" aria-controls="panel-translation" aria-selected="false" tabindex="-1">
+          <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 8 6 6"/><path d="m4 14 6-6 2-3"/><path d="M2 5h12"/><path d="M7 2h1"/><path d="m22 22-5-10-5 10"/><path d="M14 18h6"/></svg>
+          <span>Translation &amp; Cleanup</span>
+          <span class="tab-dirty-dot" hidden aria-hidden="true"></span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-layout" aria-controls="panel-layout" aria-selected="false" tabindex="-1">
+          <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 9a2 2 0 0 1-2 2H6l-4 4V4a2 2 0 0 1 2-2h8a2 2 0 0 1 2 2z"/><path d="M18 9h2a2 2 0 0 1 2 2v11l-4-4h-6a2 2 0 0 1-2-2v-1"/></svg>
+          <span>Layout &amp; Typesetting</span>
+          <span class="tab-dirty-dot" hidden aria-hidden="true"></span>
+        </button>
+        <button type="button" class="tab-btn" role="tab" id="tab-server" aria-controls="panel-server" aria-selected="false" tabindex="-1">
+          <svg class="ico-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect width="20" height="8" x="2" y="2" rx="2" ry="2"/><rect width="20" height="8" x="2" y="14" rx="2" ry="2"/><line x1="6" x2="6.01" y1="6" y2="6"/><line x1="6" x2="6.01" y1="18" y2="18"/></svg>
+          <span>Server &amp; Network</span>
+          <span class="tab-dirty-dot" hidden aria-hidden="true"></span>
+        </button>
+      </div>
+
+      <!-- Tab 1: Status & Updates -->
+      <div class="tab-panel" role="tabpanel" id="panel-status" aria-labelledby="tab-status">
+        <div class="tab-grid-3">
           <!-- OCR Engine -->
           <section class="card card-live ocr-card" aria-labelledby="h-ocr">
             <div class="card-head">
@@ -177,68 +199,12 @@
               <p class="note" id="note-check_updates"></p>
             </div>
           </section>
+        </div>
+      </div>
 
-          <!-- Inpainting -->
-          <section class="card" aria-labelledby="h-inpaint">
-            <div class="card-head">
-              <div class="card-title">
-                <span class="icon-box">
-                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
-                </span>
-                <div>
-                  <h2 id="h-inpaint">Inpainting</h2>
-                  <p class="card-sub">Text erasure over textured artwork and bubbles.</p>
-                </div>
-              </div>
-            </div>
-
-            <div class="field field-toggle" id="field-inpaint">
-              <div class="toggle-row">
-                <div class="toggle-copy">
-                  <div class="field-head">
-                    <label for="inpaint">Erase text over artwork</label>
-                    <span class="badge restart" id="badge-inpaint" hidden></span>
-                  </div>
-                  <p class="hint">Rebuilds background behind text (needs GPU, 109 MB model).</p>
-                </div>
-                <label class="switch" aria-label="Erase text over artwork">
-                  <input type="checkbox" id="inpaint" role="switch">
-                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-                </label>
-              </div>
-              <p class="note" id="note-inpaint"></p>
-            </div>
-
-            <div class="field" id="field-inpaint_dilate">
-              <div class="field-head">
-                <label for="inpaint_dilate">Erase dilation</label>
-              </div>
-              <div class="input-unit">
-                <input type="number" id="inpaint_dilate" min="0" max="16" step="1" inputmode="numeric">
-                <span class="unit-tag" aria-hidden="true">px</span>
-              </div>
-              <p class="hint">Extra pixels around text mask (0–16, default 3).</p>
-              <p class="note" id="note-inpaint_dilate"></p>
-            </div>
-
-            <div class="field" id="field-skip_sfx_inpaint">
-              <div class="toggle-row">
-                <div>
-                  <label for="skip_sfx_inpaint">Skip SFX inpainting</label>
-                  <p class="hint">Keep hand-drawn sound effects untouched when the region classifier is active.</p>
-                </div>
-                <label class="switch" aria-label="Skip SFX inpainting">
-                  <input type="checkbox" id="skip_sfx_inpaint" role="switch">
-                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
-                </label>
-              </div>
-              <p class="note" id="note-skip_sfx_inpaint"></p>
-            </div>
-          </section>
-        </aside>
-
-        <!-- Right Configuration Grid -->
-        <div class="config-grid">
+      <!-- Tab 4: Server & Network -->
+      <div class="tab-panel" role="tabpanel" id="panel-server" aria-labelledby="tab-server" hidden>
+        <div class="tab-grid-2">
           <!-- Server & Compute -->
           <section class="card" aria-labelledby="h-server">
             <div class="card-head">
@@ -413,7 +379,12 @@
               </div>
             </div>
           </section>
+        </div>
+      </div>
 
+      <!-- Tab 2: Translation & Cleanup -->
+      <div class="tab-panel" role="tabpanel" id="panel-translation" aria-labelledby="tab-translation" hidden>
+        <div class="tab-grid-2">
           <!-- Translation & Rendering -->
           <section class="card" aria-labelledby="h-translation">
             <div class="card-head">
@@ -509,6 +480,18 @@
                   <p class="note" id="note-openai_model"></p>
                 </div>
 
+                <div class="field" id="field-openai_prompt_style">
+                  <div class="field-head">
+                    <label for="openai_prompt_style">Prompt style</label>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="openai_prompt_style"></select>
+                    <svg class="ico-sm select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                  </div>
+                  <p class="hint">Auto-detects from model name (PLaMo, Gemma/TranslateGemma, or Generic).</p>
+                  <p class="note" id="note-openai_prompt_style"></p>
+                </div>
+
                 <div class="field field-full" id="field-openai_api_key">
                   <div class="field-head">
                     <label for="openai_api_key">OpenAI API key</label>
@@ -524,6 +507,83 @@
             </div>
           </section>
 
+          <!-- Inpainting -->
+          <section class="card" aria-labelledby="h-inpaint">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-inpaint">Inpainting</h2>
+                  <p class="card-sub">Text erasure over textured artwork and bubbles.</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="field field-toggle" id="field-inpaint">
+              <div class="toggle-row">
+                <div class="toggle-copy">
+                  <div class="field-head">
+                    <label for="inpaint">Erase text over artwork</label>
+                    <span class="badge restart" id="badge-inpaint" hidden></span>
+                  </div>
+                  <p class="hint">Rebuilds background behind text (needs GPU, 109 MB model).</p>
+                </div>
+                <label class="switch" aria-label="Erase text over artwork">
+                  <input type="checkbox" id="inpaint" role="switch">
+                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                </label>
+              </div>
+              <p class="note" id="note-inpaint"></p>
+            </div>
+
+            <div class="field" id="field-inpaint_dilate">
+              <div class="field-head">
+                <label for="inpaint_dilate">Erase dilation</label>
+              </div>
+              <div class="input-unit">
+                <input type="number" id="inpaint_dilate" min="0" max="16" step="1" inputmode="numeric">
+                <span class="unit-tag" aria-hidden="true">px</span>
+              </div>
+              <p class="hint">Extra pixels around text mask (0–16, default 3).</p>
+              <p class="note" id="note-inpaint_dilate"></p>
+            </div>
+
+            <div class="field" id="field-skip_sfx_inpaint">
+              <div class="toggle-row">
+                <div>
+                  <label for="skip_sfx_inpaint">Skip SFX inpainting</label>
+                  <p class="hint">Keep hand-drawn sound effects untouched when the region classifier is active.</p>
+                </div>
+                <label class="switch" aria-label="Skip SFX inpainting">
+                  <input type="checkbox" id="skip_sfx_inpaint" role="switch">
+                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                </label>
+              </div>
+              <p class="note" id="note-skip_sfx_inpaint"></p>
+            </div>
+
+            <div class="field" id="field-flat_bubble_cleanup">
+              <div class="toggle-row">
+                <div>
+                  <label for="flat_bubble_cleanup">Flat bubble cleanup</label>
+                  <p class="hint">Fill uniform light speech bubbles directly instead of neural inpainting to avoid leftover specks.</p>
+                </div>
+                <label class="switch" aria-label="Flat bubble cleanup">
+                  <input type="checkbox" id="flat_bubble_cleanup" role="switch">
+                  <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                </label>
+              </div>
+              <p class="note" id="note-flat_bubble_cleanup"></p>
+            </div>
+          </section>
+        </div>
+      </div>
+
+      <!-- Tab 3: Layout & Typesetting -->
+      <div class="tab-panel" role="tabpanel" id="panel-layout" aria-labelledby="tab-layout" hidden>
+        <div class="tab-grid-1">
           <!-- Layout -->
           <section class="card card-wide" aria-labelledby="h-layout">
             <div class="card-head">
@@ -581,6 +641,38 @@
                 <input type="number" id="text_vertical_min_aspect" min="0.30" max="1.50" step="0.05" inputmode="decimal" placeholder="0.75">
                 <p class="hint">Minimum width-to-height ratio for vertical text inside a bubble (0.30–1.50, default 0.75).</p>
                 <p class="note" id="note-text_vertical_min_aspect"></p>
+              </div>
+
+              <div class="field field-toggle field-full" id="field-text_font_size_aware">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="text_font_size_aware">Font-size aware typesetting</label>
+                    </div>
+                    <p class="hint">Match each bubble's target font size to the raw source text size (shrinking only when needed to fit).</p>
+                  </div>
+                  <label class="switch" aria-label="Font-size aware typesetting">
+                    <input type="checkbox" id="text_font_size_aware" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-text_font_size_aware"></p>
+              </div>
+
+              <div class="field field-toggle field-full" id="field-text_fill_bubble">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="text_fill_bubble">Fill bubbles</label>
+                    </div>
+                    <p class="hint">Grow text to fill each speech bubble as much as possible (overrides page median and raw font-size caps; excludes text outside bubbles like SFX).</p>
+                  </div>
+                  <label class="switch" aria-label="Fill bubbles">
+                    <input type="checkbox" id="text_fill_bubble" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-text_fill_bubble"></p>
               </div>
             </div>
 

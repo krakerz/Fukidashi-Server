@@ -73,6 +73,9 @@ pub struct Options {
     /// Erase text over textured backgrounds (needs a GPU; downloads the LaMa model).
     #[arg(long, global = true)]
     inpaint: bool,
+    /// Disable erasing text over textured backgrounds.
+    #[arg(long, global = true, conflicts_with = "inpaint")]
+    no_inpaint: bool,
     /// Extra dilation around detected text masks when inpainting (0-16 px, default 5).
     #[arg(long, global = true)]
     inpaint_dilate: Option<usize>,
@@ -124,6 +127,7 @@ pub async fn run(o: Options, command: Command) -> Result<()> {
         allow_public: o.allow_public,
         threads: o.threads,
         inpaint: o.inpaint,
+        no_inpaint: o.no_inpaint,
         inpaint_dilate: o.inpaint_dilate,
         classifier_model: o.classifier_model,
     };
@@ -308,6 +312,7 @@ async fn serve(
             idle: Duration::from_secs(config.job_idle_minutes.max(1).saturating_mul(60)),
             inpaint_dilate: settings.inpaint_dilate_shared(),
             skip_sfx_inpaint: settings.skip_sfx_inpaint_shared(),
+            flat_bubble_cleanup: settings.flat_bubble_cleanup_shared(),
             render_cache: settings.render_cache_shared(),
             render_ahead: settings.render_ahead_shared(),
             ..JobsConfig::default()

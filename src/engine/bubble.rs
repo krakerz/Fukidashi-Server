@@ -40,6 +40,9 @@ const PROFILE_SMOOTH: u32 = 2;
 /// Minimum gap (px) kept between a region's `room` and any sibling box or `room`.
 const ROOM_SIBLING_GAP: i32 = 6;
 
+/// Number of vertical bands sampled from a traced bubble's horizontal runs.
+const CONTOUR_BANDS: usize = 16;
+
 /// Layout areas around one text box, in page pixels `[l, t, r, b]`.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct BubbleTrace {
@@ -47,6 +50,8 @@ pub struct BubbleTrace {
     pub rect: Option<[i32; 4]>,
     /// Bounding box of the traced bubble interior (set with `rect`).
     pub outline: Option<[i32; 4]>,
+    /// Horizontal `[l, r]` interior spans across `outline` height (`CONTOUR_BANDS` uniform bands).
+    pub contour: Vec<[i32; 2]>,
     /// Without a bubble: `bbox` grown sideways only over uniform light background.
     pub room: Option<[i32; 4]>,
     /// Lobes of a joined bubble in reading order (at least 2), empty for a single bubble.
@@ -66,6 +71,7 @@ pub struct LobeTrace {
 struct Fill {
     rect: [i32; 4],
     outline: [i32; 4],
+    contour: Vec<[i32; 2]>,
     lobes: Vec<LobeTrace>,
 }
 
@@ -121,6 +127,7 @@ pub fn trace_bubble_with_lines(
         return BubbleTrace {
             rect: Some(rect),
             outline: Some(fill.outline),
+            contour: fill.contour,
             room: None,
             lobes: fill.lobes,
         };
@@ -135,6 +142,7 @@ pub fn trace_bubble_with_lines(
     BubbleTrace {
         rect: None,
         outline: None,
+        contour: Vec::new(),
         room,
         lobes: Vec::new(),
     }
@@ -194,6 +202,7 @@ pub fn trace_bubble_clamped(
         return BubbleTrace {
             rect: Some(rect),
             outline: Some(fill.outline),
+            contour: fill.contour,
             room: None,
             lobes: fill.lobes,
         };
@@ -215,6 +224,7 @@ pub fn trace_bubble_clamped(
     BubbleTrace {
         rect,
         outline: Some(clamp),
+        contour: Vec::new(),
         room: None,
         lobes: Vec::new(),
     }
@@ -483,9 +493,11 @@ fn trace_fill_with_clamp(
     if lobes.len() < 2 && count < (1.0 + tune.outside_min) * box_area {
         return None;
     }
+    let contour = sample_contour(&runs, y0, y1, wl, tune.border_inset, rect);
     Some(Fill {
         rect,
         outline,
+        contour,
         lobes,
     })
 }
@@ -1258,6 +1270,54 @@ fn aspect_score(w: u32, h: u32) -> f32 {
         1.0
     };
     area * bonus
+}
+
+/// Samples `runs` across `[y0, y1)` into [`CONTOUR_BANDS`] uniform vertical bands,
+/// returning page `[l, r]` spans inset by `inset` (minimum span over each band's rows).
+fn sample_contour(
+    runs: &[Option<(u32, u32)>],
+    y0: u32,
+    y1: u32,
+    wl: u32,
+    inset: u32,
+    rect: [i32; 4],
+) -> Vec<[i32; 2]> {
+    let h = y1.saturating_sub(y0);
+    if h == 0 {
+        return Vec::new();
+    }
+    let fallback_mid = (rect[0] + rect[2]) / 2;
+    (0..CONTOUR_BANDS)
+        .map(|k| {
+            let by0 = y0 + (h * k as u32) / CONTOUR_BANDS as u32;
+            let by1 = (y0 + (h * (k as u32 + 1)) / CONTOUR_BANDS as u32)
+                .max(by0 + 1)
+                .min(y1);
+            let mut max_l = 0u32;
+            let mut min_r = u32::MAX;
+            let mut valid = true;
+            for y in by0..by1 {
+                if let Some((rl, rr)) = runs.get(y as usize).copied().flatten() {
+                    max_l = max_l.max(rl);
+                    min_r = min_r.min(rr);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid || min_r <= max_l {
+                return [fallback_mid, fallback_mid];
+            }
+            let l = (wl + max_l + inset) as i32;
+            let r = (wl + min_r.saturating_sub(inset)) as i32;
+            if r > l {
+                [l, r]
+            } else {
+                let mid = (l + r) / 2;
+                [mid, mid]
+            }
+        })
+        .collect()
 }
 
 /// Largest rectangle inside the per-row `runs` that contains `cover`

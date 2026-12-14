@@ -22,7 +22,7 @@ use crate::layout::SharedLayout;
 use crate::logging;
 use crate::render::RenderProfile;
 use crate::render::request::{RenderRequest, TranslateDefaults};
-use crate::translate::{BackendKind, lang};
+use crate::translate::{BackendKind, PromptStyle, lang};
 use crate::update::Updater;
 
 pub use routes::routes;
@@ -46,6 +46,7 @@ pub struct Settings {
     allow_public: AtomicBool,
     inpaint_dilate: Arc<AtomicUsize>,
     skip_sfx_inpaint: Arc<AtomicBool>,
+    flat_bubble_cleanup: Arc<AtomicBool>,
     check_updates: AtomicBool,
     render_cache: Arc<AtomicBool>,
     render_ahead: Arc<AtomicUsize>,
@@ -89,6 +90,7 @@ impl Settings {
             allow_public: AtomicBool::new(config.allow_public),
             inpaint_dilate: Arc::new(AtomicUsize::new(config.inpaint_dilate)),
             skip_sfx_inpaint: Arc::new(AtomicBool::new(config.skip_sfx_inpaint)),
+            flat_bubble_cleanup: Arc::new(AtomicBool::new(config.flat_bubble_cleanup)),
             check_updates: AtomicBool::new(config.check_updates),
             render_cache: Arc::new(AtomicBool::new(config.render_cache)),
             render_ahead: Arc::new(AtomicUsize::new(config.render_ahead)),
@@ -157,7 +159,7 @@ impl Settings {
                 .unwrap_or(&default.cache_dir)
                 != &started.cache_dir,
         ) || pending(
-            o.inpaint,
+            o.inpaint || o.no_inpaint,
             saved.and_then(|f| f.inpaint).unwrap_or(default.inpaint) != started.inpaint,
         ) || pending(
             false,
@@ -193,6 +195,11 @@ impl Settings {
     /// Shared live `skip_sfx_inpaint` setting for the inpainter and render worker.
     pub fn skip_sfx_inpaint_shared(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.skip_sfx_inpaint)
+    }
+
+    /// Shared live `flat_bubble_cleanup` setting for the render worker.
+    pub fn flat_bubble_cleanup_shared(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flat_bubble_cleanup)
     }
 
     /// Shared live `render_cache` setting for the job worker.
@@ -290,7 +297,13 @@ impl Settings {
         let saved_job_idle_minutes = saved.and_then(|f| f.job_idle_minutes);
         let threads_flag = o.threads.map(|_| "--threads");
         let saved_threads = saved.and_then(|f| f.threads);
-        let inpaint_flag = o.inpaint.then_some("--inpaint");
+        let inpaint_flag = if o.no_inpaint {
+            Some("--no-inpaint")
+        } else if o.inpaint {
+            Some("--inpaint")
+        } else {
+            None
+        };
         let saved_inpaint = saved.and_then(|f| f.inpaint);
         let inpaint_dilate_flag = o.inpaint_dilate.map(|_| "--inpaint-dilate");
         let classifier_flag = o.classifier_model.as_ref().map(|_| "--classifier-model");
@@ -389,6 +402,11 @@ impl Settings {
                 self.skip_sfx_inpaint.load(Ordering::Relaxed),
                 saved.and_then(|f| f.skip_sfx_inpaint),
                 default.skip_sfx_inpaint,
+            ),
+            flat_bubble_cleanup: live_field(
+                self.flat_bubble_cleanup.load(Ordering::Relaxed),
+                saved.and_then(|f| f.flat_bubble_cleanup),
+                default.flat_bubble_cleanup,
             ),
             cache_max_mb: FieldView {
                 value: self.cache.max_mb(),
@@ -539,6 +557,16 @@ impl Settings {
                 saved.and_then(|f| f.text_art_max_factor),
                 default_layout.typeset.art_max_factor,
             ),
+            text_font_size_aware: live_field(
+                layout.typeset.font_size_aware,
+                saved.and_then(|f| f.text_font_size_aware),
+                default_layout.typeset.font_size_aware,
+            ),
+            text_fill_bubble: live_field(
+                layout.typeset.fill_bubble,
+                saved.and_then(|f| f.text_fill_bubble),
+                default_layout.typeset.fill_bubble,
+            ),
             translate_backend: live_field(
                 tr.backend.as_str(),
                 saved
@@ -560,6 +588,14 @@ impl Settings {
                 tr.openai_model.clone(),
                 saved.and_then(|f| f.openai_model.clone()),
                 default.openai_model.clone(),
+            ),
+            openai_prompt_style: live_field(
+                tr.openai_prompt_style.map_or("auto", |s| s.as_str()),
+                saved
+                    .and_then(|f| f.openai_prompt_style.as_deref())
+                    .and_then(|s| PromptStyle::parse_opt(s).ok())
+                    .map(|opt| opt.map_or("auto", |s| s.as_str())),
+                default.openai_prompt_style.map_or("auto", |s| s.as_str()),
             ),
             openai_api_key: SecretView {
                 set: tr.openai_api_key.is_some(),
@@ -597,6 +633,13 @@ impl Settings {
                     BackendKind::Openai,
                 ]
                 .map(BackendKind::as_str),
+                openai_prompt_styles: [
+                    "auto",
+                    PromptStyle::Plamo.as_str(),
+                    PromptStyle::Index.as_str(),
+                    PromptStyle::Gemma.as_str(),
+                    PromptStyle::ChatJson.as_str(),
+                ],
                 translate_languages: lang::all()
                     .iter()
                     .map(|l| LangChoice {
@@ -671,6 +714,10 @@ impl Settings {
                 changed.push("skip_sfx_inpaint");
                 self.skip_sfx_inpaint.store(skip, Ordering::Relaxed);
             }
+            if let Some(flat) = update.flat_bubble_cleanup {
+                changed.push("flat_bubble_cleanup");
+                self.flat_bubble_cleanup.store(flat, Ordering::Relaxed);
+            }
             if let Some(v) = update.render_cache {
                 changed.push("render_cache");
                 self.render_cache.store(v, Ordering::Relaxed);
@@ -741,6 +788,14 @@ impl Settings {
                     changed.push("text_art_max_factor");
                     l.typeset.art_max_factor = v;
                 }
+                if let Some(v) = update.text_font_size_aware {
+                    changed.push("text_font_size_aware");
+                    l.typeset.font_size_aware = v;
+                }
+                if let Some(v) = update.text_fill_bubble {
+                    changed.push("text_fill_bubble");
+                    l.typeset.fill_bubble = v;
+                }
             }
             {
                 let mut tr = self.translate.write().expect("lock poisoned");
@@ -759,6 +814,10 @@ impl Settings {
                 if let Some(v) = &update.openai_model {
                     changed.push("openai_model");
                     tr.openai_model.clone_from(v);
+                }
+                if let Some(v) = &update.openai_prompt_style {
+                    changed.push("openai_prompt_style");
+                    tr.openai_prompt_style = PromptStyle::parse_opt(v).unwrap_or(None);
                 }
                 if let Some(key) = update.openai_api_key {
                     changed.push("openai_api_key");
@@ -822,6 +881,7 @@ struct SettingsView {
 #[derive(Debug, Serialize)]
 struct SettingsChoices {
     translate_backends: [&'static str; 4],
+    openai_prompt_styles: [&'static str; 5],
     translate_languages: Vec<LangChoice>,
 }
 
@@ -841,6 +901,7 @@ struct SettingsFields {
     inpaint_dilate: FieldView<usize>,
     classifier_model: FieldView<String>,
     skip_sfx_inpaint: FieldView<bool>,
+    flat_bubble_cleanup: FieldView<bool>,
     cache_max_mb: FieldView<u64>,
     allow_public: FieldView<bool>,
     fetch_concurrency: FieldView<usize>,
@@ -865,10 +926,13 @@ struct SettingsFields {
     text_art_grow: FieldView<f32>,
     text_bubble_grow_limit: FieldView<f32>,
     text_art_max_factor: FieldView<f32>,
+    text_font_size_aware: FieldView<bool>,
+    text_fill_bubble: FieldView<bool>,
     translate_backend: FieldView<&'static str>,
     translate_target: FieldView<String>,
     openai_base_url: FieldView<String>,
     openai_model: FieldView<String>,
+    openai_prompt_style: FieldView<&'static str>,
     /// Write-only: the key itself is never sent.
     openai_api_key: SecretView,
     allow_client_translator: FieldView<bool>,

@@ -254,7 +254,12 @@ impl BackendKind {
 pub enum PromptStyle {
     /// PLaMo translate model on `/v1/completions`.
     Plamo,
+    /// Chat model answering numbered `[id] text` lines on `/v1/chat/completions`.
+    Index,
+    /// Gemma / TranslateGemma model on `/v1/chat/completions`.
+    Gemma,
     /// Generic chat model answering JSON on `/v1/chat/completions`.
+    #[serde(alias = "generic")]
     ChatJson,
 }
 
@@ -262,14 +267,36 @@ impl PromptStyle {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Plamo => "plamo",
+            Self::Index => "index",
+            Self::Gemma => "gemma",
             Self::ChatJson => "chat_json",
         }
     }
 
-    /// PLaMo models need their own prompt; everything else gets chat JSON.
+    /// Parses a config/UI value (`"auto"` or empty -> `None`).
+    ///
+    /// # Errors
+    /// Unrecognised prompt style name.
+    pub fn parse_opt(value: &str) -> anyhow::Result<Option<Self>> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "" | "auto" => Ok(None),
+            "plamo" => Ok(Some(Self::Plamo)),
+            "index" => Ok(Some(Self::Index)),
+            "gemma" | "translategemma" => Ok(Some(Self::Gemma)),
+            "generic" | "chat_json" => Ok(Some(Self::ChatJson)),
+            other => anyhow::bail!(
+                "unknown openai_prompt_style `{other}` (expected auto, plamo, index, gemma, or generic)"
+            ),
+        }
+    }
+
+    /// Picks a prompt style from the model name: PLaMo -> `Plamo`, Gemma -> `Gemma`, else `ChatJson`.
     pub fn suggest(model: &str) -> Self {
-        if model.to_lowercase().contains("plamo") {
+        let lower = model.to_lowercase();
+        if lower.contains("plamo") {
             Self::Plamo
+        } else if lower.contains("gemma") {
+            Self::Gemma
         } else {
             Self::ChatJson
         }
@@ -467,6 +494,20 @@ mod tests {
             PromptStyle::suggest("PLaMo-2-translate"),
             PromptStyle::Plamo
         );
+        assert_eq!(
+            PromptStyle::suggest("google/translategemma-4b-it"),
+            PromptStyle::Gemma
+        );
+        assert_eq!(PromptStyle::suggest("gemma-4-e2b"), PromptStyle::Gemma);
         assert_eq!(PromptStyle::suggest("qwen"), PromptStyle::ChatJson);
+        assert_eq!(PromptStyle::parse_opt("auto").unwrap(), None);
+        assert_eq!(
+            PromptStyle::parse_opt("generic").unwrap(),
+            Some(PromptStyle::ChatJson)
+        );
+        assert_eq!(
+            PromptStyle::parse_opt("index").unwrap(),
+            Some(PromptStyle::Index)
+        );
     }
 }

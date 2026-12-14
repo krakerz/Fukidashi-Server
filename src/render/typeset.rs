@@ -55,6 +55,8 @@ pub struct TextItem {
     pub bubble: Option<[i32; 4]>,
     /// Bounding box of the traced bubble interior.
     pub outline: Option<[i32; 4]>,
+    /// Horizontal `[l, r]` interior spans sampled across `outline` height.
+    pub contour: Vec<[i32; 2]>,
     /// Light-background widening room for text without a bubble.
     pub room: Option<[i32; 4]>,
     /// The source text was vertical (columns).
@@ -65,10 +67,31 @@ pub struct TextItem {
     pub role: Option<RegionRole>,
     /// Visual lettering style predicted by the region classifier, when available.
     pub style: Option<RegionStyle>,
+    /// Deduced source font size (px) from the raw page's text lines, when available.
+    pub raw_font_px: Option<f32>,
 }
 
 fn is_art(item: &TextItem) -> bool {
-    item.bubble.is_none() || item.role == Some(RegionRole::Sfx)
+    item.bubble.is_none()
+}
+
+fn should_fill_bubble(item: &TextItem, tune: &TypesetTuning) -> bool {
+    tune.fill_bubble && !is_art(item) && !has_leaked_sfx_bubble(item)
+}
+
+fn has_leaked_sfx_bubble(item: &TextItem) -> bool {
+    let Some(b) = item.bubble else {
+        return false;
+    };
+    if item.role != Some(RegionRole::Sfx) {
+        return false;
+    }
+    let b_rect = Rect::from_i32(b);
+    let bbox = Rect::from_i32(item.bbox);
+    let both_axes = b_rect.width() > bbox.width() * 2.0 && b_rect.height() > bbox.height() * 2.0;
+    let b_area = b_rect.width().max(0.0) * b_rect.height().max(0.0);
+    let bbox_area = (bbox.width().max(0.0) * bbox.height().max(0.0)).max(1.0);
+    both_axes || b_area > bbox_area * 5.0
 }
 
 /// Where an item was drawn: the tight box of its stroke and fill pixels.
@@ -181,7 +204,7 @@ impl LayoutTypesetter {
 
 impl Typesetter for LayoutTypesetter {
     fn version(&self) -> u32 {
-        9
+        10
     }
 
     fn tuning_key(&self) -> String {
@@ -232,14 +255,19 @@ impl Typesetter for LayoutTypesetter {
             .iter()
             .map(|item| target_box(item, pw, ph, &tune))
             .collect();
+        let initial_inners: Vec<Rect> = geos.iter().map(|g| g.inner).collect();
         deoverlap_floating(&active_items, &mut geos, &tune);
 
         let mut planned = Vec::new();
-        for ((item, text), mut geo) in active.into_iter().zip(geos) {
+        for (idx, (((item, text), mut geo), init_inner)) in
+            active.iter().zip(geos).zip(initial_inners).enumerate()
+        {
             if geo.inner.width() < 1.0 || geo.inner.height() < 1.0 {
                 continue;
             }
-            let (min_px, mut max_px) = size_bounds(ph, input.style, is_art(item));
+            let art = is_art(item);
+            let contour = contour_for(idx, &active_items, &geo, &init_inner, &tune);
+            let (min_px, mut max_px) = size_bounds(ph, input.style, art);
             if item.style == Some(RegionStyle::Shout) {
                 max_px *= SHOUT_MAX_SCALE;
             }
@@ -248,10 +276,29 @@ impl Typesetter for LayoutTypesetter {
             } else {
                 min_px
             };
-            let fit = fit_text(
+            if should_fill_bubble(item, &tune) {
+                if input.style.max_size_px.is_none() {
+                    let h = contour.map_or(geo.inner.height(), |c| {
+                        (c.outline.height() - 2.0 * c.pad).max(geo.inner.height())
+                    });
+                    max_px = max_px.max(h * input.style.font_scale);
+                }
+            } else if tune.font_size_aware
+                && !tune.fill_bubble
+                && let Some(raw_px) = item.raw_font_px
+            {
+                let scale = if art {
+                    input.style.art_font_scale.unwrap_or(input.style.font_scale)
+                } else {
+                    input.style.font_scale
+                };
+                max_px = (raw_px * scale).clamp(fit_min, max_px);
+            }
+            let fit = fit_text_with_contour(
                 &mut measurer,
-                &text,
+                text,
                 &geo.inner,
+                contour,
                 input.style.line_spacing,
                 (fit_min, max_px),
                 hyphenate,
@@ -259,8 +306,9 @@ impl Typesetter for LayoutTypesetter {
             geo.clip = overflow_clip(&mut measurer, item, &geo, &fit, input.style, (pw, ph));
             planned.push(Planned {
                 item,
-                text,
+                text: text.clone(),
                 geo,
+                contour,
                 fit,
                 bounds: (fit_min, max_px),
             });
@@ -268,26 +316,34 @@ impl Typesetter for LayoutTypesetter {
 
         // One dialogue size per page: the median fitted bubble size is the baseline; a bubble
         // may grow up to `grow_limit` times it, art text stays at it unless its box is larger.
+        let default_bubble_max = size_bounds(ph, input.style, false).1;
         let basis: Vec<(bool, f32, f32)> = planned
             .iter()
             .map(|p| {
-                (
-                    is_art(p.item),
-                    p.fit.px,
-                    p.geo.inner.width() * p.geo.inner.height(),
-                )
+                let art = is_art(p.item);
+                let px = if should_fill_bubble(p.item, &tune) {
+                    p.fit.px.min(default_bubble_max)
+                } else {
+                    p.fit.px
+                };
+                (art, px, p.geo.inner.width() * p.geo.inner.height())
             })
             .collect();
         for (p, cap) in planned.iter_mut().zip(size_caps(&basis, &tune)) {
+            let fill = should_fill_bubble(p.item, &tune);
+            if fill || (tune.font_size_aware && !tune.fill_bubble && p.item.raw_font_px.is_some()) {
+                continue;
+            }
             let Some(mut cap) = cap else { continue };
             if p.item.style == Some(RegionStyle::Shout) {
                 cap *= SHOUT_MAX_SCALE;
             }
             if p.fit.px > cap {
-                p.fit = fit_text(
+                p.fit = fit_text_with_contour(
                     &mut measurer,
                     &p.text,
                     &p.geo.inner,
+                    p.contour,
                     input.style.line_spacing,
                     (p.bounds.0, cap.max(p.bounds.0)),
                     hyphenate,
@@ -455,8 +511,86 @@ struct Planned<'a> {
     item: &'a TextItem,
     text: String,
     geo: Geometry,
+    contour: Option<Contour<'a>>,
     fit: Fit,
     bounds: (f32, f32),
+}
+
+#[derive(Clone, Copy)]
+struct Contour<'a> {
+    outline: Rect,
+    spans: &'a [[i32; 2]],
+    pad: f32,
+    cy: f32,
+}
+
+impl Contour<'_> {
+    /// Horizontal `[l, r]` span available across `[y_top, y_bot]` after inset `pad`.
+    fn span_at(&self, y_top: f32, y_bot: f32) -> (f32, f32) {
+        let h = self.outline.height();
+        if h <= 0.0 || self.spans.is_empty() {
+            return (0.0, 0.0);
+        }
+        if y_top < self.outline.t + self.pad || y_bot > self.outline.b - self.pad {
+            return (0.0, 0.0);
+        }
+        let n = self.spans.len();
+        let k0 = (((y_top - self.outline.t) / h) * n as f32).floor().max(0.0) as usize;
+        let k1 = (((y_bot - self.outline.t) / h) * n as f32).floor().max(0.0) as usize;
+        let k0 = k0.min(n - 1);
+        let k1 = k1.min(n - 1);
+        let mut l = f32::NEG_INFINITY;
+        let mut r = f32::INFINITY;
+        for &[sl, sr] in &self.spans[k0..=k1] {
+            l = l.max(sl as f32 + self.pad);
+            r = r.min(sr as f32 - self.pad);
+        }
+        if r > l { (l, r) } else { (0.0, 0.0) }
+    }
+}
+
+fn contour_for<'a>(
+    idx: usize,
+    items: &[&'a TextItem],
+    geo: &Geometry,
+    init_inner: &Rect,
+    tune: &TypesetTuning,
+) -> Option<Contour<'a>> {
+    let item = items[idx];
+    if item.bubble.is_none() || item.contour.is_empty() || has_leaked_sfx_bubble(item) {
+        return None;
+    }
+    // Shared bubbles (split by `deoverlap_floating` or containing multiple regions)
+    // keep their rectangular `inner` box so sibling regions never overlap.
+    if (geo.inner.l - init_inner.l).abs() > 0.5
+        || (geo.inner.r - init_inner.r).abs() > 0.5
+        || (geo.inner.t - init_inner.t).abs() > 0.5
+        || (geo.inner.b - init_inner.b).abs() > 0.5
+    {
+        return None;
+    }
+    let outline_i32 = item.outline?;
+    let shared = items.iter().enumerate().any(|(j, other)| {
+        if j == idx {
+            return false;
+        }
+        let ob = other.outline.unwrap_or(other.bbox);
+        outline_i32[0] < ob[2]
+            && outline_i32[2] > ob[0]
+            && outline_i32[1] < ob[3]
+            && outline_i32[3] > ob[1]
+    });
+    if shared {
+        return None;
+    }
+    let outline = Rect::from_i32(outline_i32);
+    let pad = (geo.outer.width().min(geo.outer.height()) * tune.padding).max(MIN_BUBBLE_PAD);
+    Some(Contour {
+        outline,
+        spans: &item.contour,
+        pad,
+        cy: geo.inner.centre().1,
+    })
 }
 
 /// The size cap of every item, from `(is_art, fitted size, box area)` per item. The
@@ -569,7 +703,28 @@ fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geomet
     let outline = item.outline.map(Rect::from_i32);
     let room = item.room.map(Rect::from_i32);
     let mut outer = match (item.bubble, room) {
-        (Some(b), _) => Rect::from_i32(b),
+        (Some(b), _) => {
+            let b_rect = Rect::from_i32(b);
+            if has_leaked_sfx_bubble(item) {
+                let g = bbox.width().min(bbox.height()) * tune.art_grow;
+                let (cx, cy) = bbox.centre();
+                let grown =
+                    Rect::with_size(cx, cy, bbox.width() + 2.0 * g, bbox.height() + 2.0 * g);
+                let clamped = Rect {
+                    l: grown.l.max(b_rect.l),
+                    t: grown.t.max(b_rect.t),
+                    r: grown.r.min(b_rect.r),
+                    b: grown.b.min(b_rect.b),
+                };
+                if clamped.width() >= 1.0 && clamped.height() >= 1.0 {
+                    clamped
+                } else {
+                    b_rect
+                }
+            } else {
+                b_rect
+            }
+        }
         (None, Some(room)) => room,
         (None, None) => {
             let g = bbox.width().min(bbox.height()) * tune.art_grow;
@@ -640,6 +795,9 @@ fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &Typeset
             if i == j {
                 continue;
             }
+            if i_has_bubble && items[j].bubble.is_some() {
+                continue;
+            }
             let sb = if i_has_bubble {
                 items[j]
                     .bubble
@@ -673,56 +831,36 @@ fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &Typeset
         geos[i].outer = oi;
     }
 
-    let half_gap = SIBLING_GAP / 2.0;
     for i in 0..n {
-        if items[i].bubble.is_some() {
-            continue;
-        }
         for j in (i + 1)..n {
-            if items[j].bubble.is_some() {
-                continue;
-            }
             let (mut oi, mut oj) = (geos[i].outer, geos[j].outer);
-            let overlap = oi.l < oj.r + SIBLING_GAP
-                && oi.r > oj.l - SIBLING_GAP
-                && oi.t < oj.b + SIBLING_GAP
-                && oi.b > oj.t - SIBLING_GAP;
+            let both_bubbled = items[i].bubble.is_some() && items[j].bubble.is_some();
+            let gap = if both_bubbled { 0.0 } else { SIBLING_GAP };
+            let half_gap = gap / 2.0;
+            let overlap =
+                oi.l < oj.r + gap && oi.r > oj.l - gap && oi.t < oj.b + gap && oi.b > oj.t - gap;
             if !overlap {
                 continue;
             }
             let (bi, bj) = (Rect::from_i32(items[i].bbox), Rect::from_i32(items[j].bbox));
             let horiz_sep = (bi.l - bj.r).max(bj.l - bi.r);
             let vert_sep = (bi.t - bj.b).max(bj.t - bi.b);
-            if horiz_sep >= vert_sep {
-                let left_first = bi.l + bi.r <= bj.l + bj.r;
-                let (bl, br) = if left_first { (bi, bj) } else { (bj, bi) };
-                let mid = if bl.r <= br.l {
-                    (bl.r + br.l) / 2.0
-                } else {
-                    (bl.l + bl.r + br.l + br.r) / 4.0
-                };
-                if left_first {
-                    oi.r = oi.r.min((mid - half_gap).max(bi.r));
-                    oj.l = oj.l.max((mid + half_gap).min(bj.l));
-                } else {
-                    oj.r = oj.r.min((mid - half_gap).max(bj.r));
-                    oi.l = oi.l.max((mid + half_gap).min(bi.l));
-                }
+            let (hi, hj) = split_pair_horiz(oi, oj, bi, bj, half_gap);
+            let (vi, vj) = split_pair_vert(oi, oj, bi, bj, half_gap);
+            let use_horiz = if horiz_sep < 0.0 && vert_sep < 0.0 {
+                let area = |r: Rect| r.width().max(0.0) * r.height().max(0.0);
+                let ai = area(oi).max(1.0);
+                let aj = area(oj).max(1.0);
+                (area(hi) / ai).min(area(hj) / aj) >= (area(vi) / ai).min(area(vj) / aj)
             } else {
-                let top_first = bi.t + bi.b <= bj.t + bj.b;
-                let (bt, bb) = if top_first { (bi, bj) } else { (bj, bi) };
-                let mid = if bt.b <= bb.t {
-                    (bt.b + bb.t) / 2.0
-                } else {
-                    (bt.t + bt.b + bb.t + bb.b) / 4.0
-                };
-                if top_first {
-                    oi.b = oi.b.min((mid - half_gap).max(bi.b));
-                    oj.t = oj.t.max((mid + half_gap).min(bj.t));
-                } else {
-                    oj.b = oj.b.min((mid - half_gap).max(bj.b));
-                    oi.t = oi.t.max((mid + half_gap).min(bi.t));
-                }
+                horiz_sep >= vert_sep
+            };
+            if use_horiz {
+                oi = hi;
+                oj = hj;
+            } else {
+                oi = vi;
+                oj = vj;
             }
             geos[i].outer = oi;
             geos[j].outer = oj;
@@ -750,6 +888,50 @@ fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &Typeset
             geos[i].clip = outer;
         }
     }
+}
+
+fn split_pair_horiz(mut oi: Rect, mut oj: Rect, bi: Rect, bj: Rect, half_gap: f32) -> (Rect, Rect) {
+    let left_first = bi.l + bi.r <= bj.l + bj.r;
+    let (bl, br) = if left_first { (bi, bj) } else { (bj, bi) };
+    let (ol, or_) = if left_first { (oi, oj) } else { (oj, oi) };
+    let mut mid = if bl.r <= br.l {
+        (bl.r + br.l) / 2.0
+    } else {
+        (bl.l + bl.r + br.l + br.r) / 4.0
+    };
+    if ol.r > or_.l {
+        mid = mid.clamp(or_.l, ol.r);
+    }
+    if left_first {
+        oi.r = oi.r.min((mid - half_gap).max(oi.l + 1.0));
+        oj.l = oj.l.max((mid + half_gap).min(oj.r - 1.0));
+    } else {
+        oj.r = oj.r.min((mid - half_gap).max(oj.l + 1.0));
+        oi.l = oi.l.max((mid + half_gap).min(oi.r - 1.0));
+    }
+    (oi, oj)
+}
+
+fn split_pair_vert(mut oi: Rect, mut oj: Rect, bi: Rect, bj: Rect, half_gap: f32) -> (Rect, Rect) {
+    let top_first = bi.t + bi.b <= bj.t + bj.b;
+    let (bt, bb) = if top_first { (bi, bj) } else { (bj, bi) };
+    let (ot, ob) = if top_first { (oi, oj) } else { (oj, oi) };
+    let mut mid = if bt.b <= bb.t {
+        (bt.b + bb.t) / 2.0
+    } else {
+        (bt.t + bt.b + bb.t + bb.b) / 4.0
+    };
+    if ot.b > ob.t {
+        mid = mid.clamp(ob.t, ot.b);
+    }
+    if top_first {
+        oi.b = oi.b.min((mid - half_gap).max(oi.t + 1.0));
+        oj.t = oj.t.max((mid + half_gap).min(oj.b - 1.0));
+    } else {
+        oj.b = oj.b.min((mid - half_gap).max(oj.t + 1.0));
+        oi.t = oi.t.max((mid + half_gap).min(oi.b - 1.0));
+    }
+    (oi, oj)
 }
 
 fn size_bounds(page_h: u32, style: &RenderStyle, art: bool) -> (f32, f32) {
@@ -840,24 +1022,58 @@ struct Fit {
     forced: bool,
 }
 
+/// Break `word` at internal `-`, `—`, `–`, or `/` boundaries (keeping the separator on the
+/// left piece) so compound words like `HALF-DEMON—THOUGH` can wrap across lines.
+fn split_compounds(word: &str) -> Vec<(String, bool)> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    for (idx, &c) in chars.iter().enumerate() {
+        cur.push(c);
+        let is_sep = matches!(c, '-' | '—' | '–' | '/');
+        if is_sep
+            && idx > 0
+            && chars.get(idx + 1).is_some_and(|n| n.is_alphanumeric())
+            && !matches!(chars.get(idx - 1), Some('-' | '—' | '–' | '/'))
+        {
+            parts.push((std::mem::take(&mut cur), true));
+        }
+    }
+    if !cur.is_empty() {
+        parts.push((cur, false));
+    }
+    parts
+}
+
 /// Break `text` into the atoms lines are built from. With `hyphenate`, long words are cut at
 /// hyphenation points (at least 2 letters stay on each side).
 fn atoms(m: &mut Measurer<'_>, text: &str, hyphenate: bool) -> Vec<Atom> {
     let mut out: Vec<Atom> = Vec::new();
     for word in text.split_whitespace() {
-        let pieces = if hyphenate {
-            hyphen_pieces(word)
-        } else {
-            vec![word.to_owned()]
-        };
-        let last = pieces.len() - 1;
-        for (i, piece) in pieces.into_iter().enumerate() {
-            let w = m.width(&piece);
-            out.push(Atom {
-                text: piece,
-                sep: if i == last { Sep::Space } else { Sep::Soft },
-                w,
-            });
+        let compounds = split_compounds(word);
+        let last_compound = compounds.len().saturating_sub(1);
+        for (ci, (part, glued)) in compounds.into_iter().enumerate() {
+            let pieces = if hyphenate {
+                hyphen_pieces(&part)
+            } else {
+                vec![part]
+            };
+            let last_piece = pieces.len() - 1;
+            for (pi, piece) in pieces.into_iter().enumerate() {
+                let w = m.width(&piece);
+                let sep = if pi < last_piece {
+                    Sep::Soft
+                } else if ci < last_compound && glued {
+                    Sep::Glue
+                } else {
+                    Sep::Space
+                };
+                out.push(Atom {
+                    text: piece,
+                    sep,
+                    w,
+                });
+            }
         }
     }
     if let Some(a) = out.last_mut() {
@@ -973,28 +1189,76 @@ fn partition(atoms: &[Atom], n: usize, space_w: f32, hyphen_w: f32) -> Option<Ve
 
 /// The best fit over all line counts: the largest size at which the widest line fits the
 /// width and the block fits the height; fewer lines win ties.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "line fitting with optional contour"
+)]
 fn best_partition(
     m: &mut Measurer<'_>,
     atoms: &[Atom],
     space_w: f32,
     hyphen_w: f32,
     inner: &Rect,
+    contour: Option<Contour<'_>>,
     line_spacing: f32,
     max_px: f32,
 ) -> Option<Fit> {
     let mut best: Option<Fit> = None;
-    for n in 1..=atoms.len().min(MAX_LINES) {
+    let is_tall = contour.map_or_else(
+        || inner.height() > inner.width() * 1.3,
+        |c| c.outline.height() > c.outline.width() * 1.3,
+    );
+    let max_lines = if is_tall { MAX_LINES * 2 } else { MAX_LINES };
+    for n in 1..=atoms.len().min(max_lines) {
         let Some(parts) = partition(atoms, n, space_w, hyphen_w) else {
             continue;
         };
         let lines: Vec<String> = parts.iter().map(|&(i, j)| span_text(atoms, i, j)).collect();
-        let widest = lines.iter().map(|l| m.width(l)).fold(0.0_f32, f32::max);
+        let line_ws: Vec<f32> = lines.iter().map(|l| m.width(l)).collect();
+        let widest = line_ws.iter().copied().fold(0.0_f32, f32::max);
         if widest <= 0.0 {
             continue;
         }
-        let px_w = inner.width() * REF_PX / widest;
-        let px_h = inner.height() / (n as f32 * line_spacing);
-        let px = px_w.min(px_h).min(max_px).floor();
+        let px = match contour {
+            Some(c) => {
+                let avail_h = (c.outline.b - c.pad) - (c.outline.t + c.pad);
+                let hi = (avail_h / (n as f32 * line_spacing)).min(max_px).floor() as i32;
+                if hi < 1 {
+                    continue;
+                }
+                let fits = |px_try: i32| -> bool {
+                    let line_h = px_try as f32 * line_spacing;
+                    let top = c.cy - line_h * n as f32 / 2.0;
+                    line_ws.iter().enumerate().all(|(k, &w_ref)| {
+                        if w_ref <= 0.0 {
+                            return true;
+                        }
+                        let yt = top + k as f32 * line_h;
+                        let (sl, sr) = c.span_at(yt, yt + line_h);
+                        w_ref * (px_try as f32) / REF_PX <= (sr - sl).max(0.0)
+                    })
+                };
+                let (mut lo, mut hi_b, mut best_px) = (1, hi, 0);
+                while lo <= hi_b {
+                    let mid = (lo + hi_b) / 2;
+                    if fits(mid) {
+                        best_px = mid;
+                        lo = mid + 1;
+                    } else {
+                        hi_b = mid - 1;
+                    }
+                }
+                if best_px < 1 {
+                    continue;
+                }
+                best_px as f32
+            }
+            None => {
+                let px_w = inner.width() * REF_PX / widest;
+                let px_h = inner.height() / (n as f32 * line_spacing);
+                px_w.min(px_h).min(max_px).floor()
+            }
+        };
         if best.as_ref().is_none_or(|b| px > b.px) {
             best = Some(Fit {
                 lines,
@@ -1020,8 +1284,9 @@ fn hyphen_run(lines: &[String]) -> usize {
     longest
 }
 
-/// Fit `text` into `inner`. Sizes are whole pixels within `bounds` where possible; below the
-/// minimum the text is drawn at the minimum with over-long words split by glyph.
+/// Fit `text` into `inner` (or `contour` when present). Sizes are whole pixels within `bounds`
+/// where possible; below the minimum the text is drawn at the minimum with over-long words split by glyph.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 fn fit_text(
     m: &mut Measurer<'_>,
     text: &str,
@@ -1030,21 +1295,50 @@ fn fit_text(
     bounds: (f32, f32),
     hyphenate: bool,
 ) -> Fit {
+    fit_text_with_contour(m, text, inner, None, line_spacing, bounds, hyphenate)
+}
+
+fn fit_text_with_contour(
+    m: &mut Measurer<'_>,
+    text: &str,
+    inner: &Rect,
+    contour: Option<Contour<'_>>,
+    line_spacing: f32,
+    bounds: (f32, f32),
+    hyphenate: bool,
+) -> Fit {
     let (min_px, max_px) = bounds;
     let space_w = (m.width("x x") - m.width("xx")).max(1.0);
     let hyphen_w = m.width("-");
     let plain = atoms(m, text, false);
-    let mut best = best_partition(m, &plain, space_w, hyphen_w, inner, line_spacing, max_px)
-        .unwrap_or(Fit {
-            lines: vec![text.trim().to_owned()],
-            px: 0.0,
-            forced: false,
-        });
+    let mut best = best_partition(
+        m,
+        &plain,
+        space_w,
+        hyphen_w,
+        inner,
+        contour,
+        line_spacing,
+        max_px,
+    )
+    .unwrap_or(Fit {
+        lines: vec![text.trim().to_owned()],
+        px: 0.0,
+        forced: false,
+    });
     if hyphenate {
         let hyph = atoms(m, text, true);
         if hyph.len() > plain.len()
-            && let Some(h) =
-                best_partition(m, &hyph, space_w, hyphen_w, inner, line_spacing, max_px)
+            && let Some(h) = best_partition(
+                m,
+                &hyph,
+                space_w,
+                hyphen_w,
+                inner,
+                contour,
+                line_spacing,
+                max_px,
+            )
             && h.px >= best.px * HYPHEN_GAIN
             && hyphen_run(&h.lines) <= 2
         {
@@ -1237,7 +1531,12 @@ fn draw_item(
         let Some(run) = buf.layout_runs().next() else {
             continue;
         };
-        let ox = cx - run.line_w / 2.0;
+        let line_cx = p.contour.map_or(cx, |c| {
+            let yt = top + i as f32 * line_h;
+            let (sl, sr) = c.span_at(yt, yt + line_h);
+            if sr > sl { (sl + sr) / 2.0 } else { cx }
+        });
+        let ox = line_cx - run.line_w / 2.0;
         let oy = top + i as f32 * line_h + run.line_y;
         let glyphs: Vec<_> = run
             .glyphs
@@ -1256,20 +1555,48 @@ fn draw_item(
     }
     let (fill, stroke) = colours(p.item, style);
     let outline = dilate_round(&alpha, stroke_r);
+    // Centre the visual ink (cap-height to baseline) on `cy` rather than the line-height box,
+    // which includes empty descender/leading space under uppercase manga lettering.
+    let mut ink_y: Option<(u32, u32)> = None;
+    for y in 0..ah {
+        for x in 0..aw {
+            if alpha.get_pixel(x, y)[0] > 0 {
+                let b = ink_y.get_or_insert((y, y + 1));
+                b.0 = b.0.min(y);
+                b.1 = b.1.max(y + 1);
+            }
+        }
+    }
+    let dy = ink_y.map_or(0i64, |(iy0, iy1)| {
+        let ink_cy = y0 as f32 + (iy0 + iy1) as f32 / 2.0;
+        let min_dy = -(iy0.saturating_sub(stroke_r) as i64);
+        let max_dy = ah.saturating_sub(iy1 + stroke_r) as i64;
+        ((cy - ink_cy).round() as i64).clamp(min_dy, max_dy)
+    });
     let mut bounds: Option<[u32; 4]> = None;
     for y in 0..ah {
+        let dst_y = y as i64 + dy;
+        if dst_y < 0 || dst_y >= i64::from(ah) {
+            continue;
+        }
+        let dst_y = dst_y as u32;
         for x in 0..aw {
             let (sa, fa) = (outline.get_pixel(x, y)[0], alpha.get_pixel(x, y)[0]);
             if sa == 0 && fa == 0 {
                 continue;
             }
-            let dst = out.get_pixel_mut(x0 as u32 + x, y0 as u32 + y);
+            let dst = out.get_pixel_mut(x0 as u32 + x, y0 as u32 + dst_y);
             if stroke_r > 0 {
                 blend(dst, stroke, sa);
             }
             blend(dst, fill, fa);
-            let b = bounds.get_or_insert([x, y, x + 1, y + 1]);
-            *b = [b[0].min(x), b[1].min(y), b[2].max(x + 1), b[3].max(y + 1)];
+            let b = bounds.get_or_insert([x, dst_y, x + 1, dst_y + 1]);
+            *b = [
+                b[0].min(x),
+                b[1].min(dst_y),
+                b[2].max(x + 1),
+                b[3].max(dst_y + 1),
+            ];
         }
     }
     bounds.map(|[l, t, r, b]| {
@@ -1290,11 +1617,13 @@ mod tests {
             bbox: [100, 100, 140, 200],
             bubble: Some([60, 80, 200, 320]),
             outline: None,
+            contour: Vec::new(),
             room: None,
             vertical: false,
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let loose = target_box(&item, 400, 400, &TypesetTuning::default());
         let tight = target_box(
@@ -1555,11 +1884,13 @@ mod tests {
             bbox: [280, 300, 320, 340],
             bubble: Some([260, 280, 340, 360]),
             outline: None,
+            contour: Vec::new(),
             room: None,
             vertical: false,
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let st = RenderStyle {
             min_size_px: Some(24),
@@ -1655,11 +1986,13 @@ mod tests {
             bbox: [100, 100, 130, 300],
             bubble: Some([60, 80, 200, 320]),
             outline: Some([40, 70, 220, 330]),
+            contour: Vec::new(),
             room: None,
             vertical: true,
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let wide = target_box(&item, 400, 400, &TypesetTuning::default());
         let plain = {
@@ -1697,6 +2030,7 @@ mod tests {
         let art = TextItem {
             bubble: None,
             outline: None,
+            contour: Vec::new(),
             room: None,
             vertical: true,
             bbox: [100, 100, 120, 300],
@@ -1721,11 +2055,13 @@ mod tests {
             bbox: [2, 100, 30, 300],
             bubble: Some([0, 80, 40, 320]),
             outline: Some([0, 60, 200, 340]),
+            contour: Vec::new(),
             room: None,
             vertical: true,
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let g = target_box(&item, 400, 400, &TypesetTuning::default());
         assert!(g.clip.l >= 0.0 && g.clip.r <= 400.0);
@@ -1743,11 +2079,13 @@ mod tests {
             bbox: [165, 650, 195, 840],
             bubble: Some([150, 640, 220, 860]),
             outline: Some([100, 620, 300, 880]),
+            contour: Vec::new(),
             room: None,
             vertical: true,
             ink: Some([10, 10, 10]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let geo = target_box(&item, 400, 1400, &TypesetTuning::default());
         let st = style();
@@ -1797,11 +2135,13 @@ mod tests {
             bbox: [98, 803, 178, 935],
             bubble: Some(bubble),
             outline: Some([81, 735, 201, 994]),
+            contour: Vec::new(),
             room: None,
             vertical: true,
             ink: Some([10, 10, 10]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let geo = target_box(&item, 400, 1400, &TypesetTuning::default());
         assert!(geo.outer.l >= bubble[0] as f32 && geo.outer.r <= bubble[2] as f32);
@@ -1833,11 +2173,13 @@ mod tests {
             bbox: [877, 673, 943, 816],
             bubble: Some(bubble),
             outline: Some([844, 647, 960, 856]),
+            contour: Vec::new(),
             room: None,
             vertical: true,
             ink: Some([10, 10, 10]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let geo = target_box(&item, 1000, 1000, &TypesetTuning::default());
         assert!(geo.outer.l >= bubble[0] as f32 && geo.outer.r <= bubble[2] as f32);
@@ -1876,11 +2218,13 @@ mod tests {
             bbox: [220, 260, 380, 440],
             bubble: Some([150, 200, 450, 500]),
             outline: None,
+            contour: Vec::new(),
             room: None,
             vertical: true,
             ink: Some([20, 20, 20]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         (page, item)
     }
@@ -1927,6 +2271,7 @@ mod tests {
             bbox: [590, 790, 700, 900],
             bubble: None,
             outline: None,
+            contour: Vec::new(),
             room: None,
             ..item.clone()
         };
@@ -2004,11 +2349,13 @@ mod tests {
             bbox,
             bubble,
             outline: None,
+            contour: Vec::new(),
             room: None,
             vertical: false,
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let items = [
             mk(1, "NO!", [50, 50, 300, 300], Some([50, 50, 350, 350])),
@@ -2119,11 +2466,13 @@ mod tests {
                 bbox: [120, 100, 280, 220],
                 bubble: Some([95, 82, 305, 238]),
                 outline: None,
+                contour: Vec::new(),
                 room: None,
                 vertical: true,
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
             TextItem {
                 id: 2,
@@ -2131,11 +2480,13 @@ mod tests {
                 bbox: [430, 270, 570, 390],
                 bubble: Some([390, 250, 610, 410]),
                 outline: None,
+                contour: Vec::new(),
                 room: None,
                 vertical: false,
                 ink: None,
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
             TextItem {
                 id: 3,
@@ -2143,11 +2494,13 @@ mod tests {
                 bbox: [30, 380, 160, 460],
                 bubble: None,
                 outline: None,
+                contour: Vec::new(),
                 room: None,
                 vertical: false,
                 ink: Some([250, 250, 250]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
         ];
         let ts = LayoutTypesetter::new();
@@ -2173,11 +2526,13 @@ mod tests {
                 bbox: [80, 60, 150, 220],
                 bubble: None,
                 outline: None,
+                contour: Vec::new(),
                 room: Some([20, 60, 240, 220]),
                 vertical: true,
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
             TextItem {
                 id: 2,
@@ -2185,11 +2540,13 @@ mod tests {
                 bbox: [200, 60, 270, 220],
                 bubble: None,
                 outline: None,
+                contour: Vec::new(),
                 room: Some([100, 60, 340, 220]),
                 vertical: true,
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
         ];
         let st = style();
@@ -2217,11 +2574,13 @@ mod tests {
                 bbox: [80, 60, 320, 120],
                 bubble: None,
                 outline: None,
+                contour: Vec::new(),
                 room: None,
                 vertical: false,
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
             TextItem {
                 id: 2,
@@ -2229,11 +2588,13 @@ mod tests {
                 bbox: [80, 130, 320, 190],
                 bubble: None,
                 outline: None,
+                contour: Vec::new(),
                 room: None,
                 vertical: false,
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
         ];
         let st = style();
@@ -2264,11 +2625,13 @@ mod tests {
             bbox: [110, 210, 158, 410],
             bubble: Some([110, 210, 158, 410]),
             outline: Some(outline),
+            contour: Vec::new(),
             room: None,
             vertical: true,
             ink: Some([10, 10, 10]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let st = style();
         let input = TypesetInput {
@@ -2297,11 +2660,13 @@ mod tests {
                 bbox: [883, 891, 924, 1278],
                 bubble: Some([883, 735, 956, 1361]),
                 outline: Some([787, 731, 960, 1365]),
+                contour: Vec::new(),
                 room: None,
                 vertical: true,
                 ink: Some([10, 10, 10]),
                 role: Some(RegionRole::Narration),
                 style: Some(RegionStyle::Narration),
+                raw_font_px: None,
             },
             TextItem {
                 id: 8,
@@ -2309,11 +2674,13 @@ mod tests {
                 bbox: [707, 998, 799, 1250],
                 bubble: Some([679, 998, 823, 1250]),
                 outline: Some([647, 941, 856, 1332]),
+                contour: Vec::new(),
                 room: None,
                 vertical: true,
                 ink: Some([10, 10, 10]),
                 role: Some(RegionRole::Dialogue),
                 style: Some(RegionStyle::Regular),
+                raw_font_px: None,
             },
         ];
         let st = style();
@@ -2331,6 +2698,571 @@ mod tests {
         assert!(
             r6[0] >= r8[2],
             "margin caption {r6:?} overlapped sibling speech bubble {r8:?}"
+        );
+    }
+
+    #[test]
+    fn two_blocks_in_same_bubble_do_not_overlap() {
+        let page = RgbImage::from_pixel(500, 500, Rgb([255, 255, 255]));
+        let shared_bubble = Some([100, 100, 400, 400]);
+        let items = [
+            TextItem {
+                id: 1,
+                text: "FIRST LINE OF DIALOGUE".into(),
+                bbox: [130, 120, 370, 160],
+                bubble: shared_bubble,
+                outline: shared_bubble,
+                contour: Vec::new(),
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
+                raw_font_px: None,
+            },
+            TextItem {
+                id: 2,
+                text: "SECOND LINE OF DIALOGUE".into(),
+                bbox: [130, 180, 370, 220],
+                bubble: shared_bubble,
+                outline: shared_bubble,
+                contour: Vec::new(),
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
+                raw_font_px: None,
+            },
+        ];
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: &items,
+            style: &st,
+            lang: "en",
+        };
+        let mut out = page.clone();
+        let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
+        assert_eq!(drawn.len(), 2);
+        let r0 = drawn[0].rect;
+        let r1 = drawn[1].rect;
+        assert!(
+            r0[3] <= r1[1],
+            "two blocks in same bubble overlapped: {r0:?} vs {r1:?}"
+        );
+    }
+
+    #[test]
+    fn font_size_aware_caps_size_to_raw_font_px() {
+        let page = RgbImage::from_pixel(800, 1200, Rgb([255, 255, 255]));
+        let item = TextItem {
+            id: 1,
+            text: "NO!".into(),
+            bbox: [150, 200, 350, 400],
+            bubble: Some([100, 150, 400, 450]),
+            outline: None,
+            contour: Vec::new(),
+            room: None,
+            vertical: true,
+            ink: Some([10, 10, 10]),
+            role: None,
+            style: None,
+            raw_font_px: Some(16.0),
+        };
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: std::slice::from_ref(&item),
+            style: &st,
+            lang: "en",
+        };
+
+        let no_fill_tuning = Arc::new(RwLock::new(LayoutTuning {
+            typeset: TypesetTuning {
+                fill_bubble: false,
+                ..TypesetTuning::default()
+            },
+            ..LayoutTuning::default()
+        }));
+        let mut out_default = page.clone();
+        let drawn_default = LayoutTypesetter::new()
+            .with_tuning(no_fill_tuning)
+            .typeset(&input, &mut out_default)
+            .unwrap();
+        let h_default = drawn_default[0].rect[3] - drawn_default[0].rect[1];
+
+        let tuning = Arc::new(RwLock::new(LayoutTuning {
+            typeset: TypesetTuning {
+                font_size_aware: true,
+                fill_bubble: false,
+                ..TypesetTuning::default()
+            },
+            ..LayoutTuning::default()
+        }));
+        let mut out_aware = page.clone();
+        let drawn_aware = LayoutTypesetter::new()
+            .with_tuning(tuning)
+            .typeset(&input, &mut out_aware)
+            .unwrap();
+        let h_aware = drawn_aware[0].rect[3] - drawn_aware[0].rect[1];
+
+        assert!(
+            h_aware < h_default / 2,
+            "expected font_size_aware height ({h_aware}) to be much smaller than default ({h_default})"
+        );
+    }
+
+    #[test]
+    fn fill_bubble_grows_bubble_text_but_keeps_art_text_capped() {
+        let page = RgbImage::from_pixel(800, 1200, Rgb([255, 255, 255]));
+        let items = [
+            TextItem {
+                id: 1,
+                text: "NO!".into(),
+                bbox: [100, 100, 300, 300],
+                bubble: Some([80, 80, 380, 380]),
+                outline: None,
+                contour: Vec::new(),
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
+                raw_font_px: Some(16.0),
+            },
+            TextItem {
+                id: 2,
+                text: "THIS IS A MUCH LONGER LINE OF DIALOGUE THAT KEEPS THE MEDIAN SMALL".into(),
+                bbox: [420, 100, 620, 220],
+                bubble: Some([400, 80, 640, 240]),
+                outline: None,
+                contour: Vec::new(),
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
+                raw_font_px: None,
+            },
+            TextItem {
+                id: 3,
+                text: "SFX".into(),
+                bbox: [100, 700, 400, 1000],
+                bubble: None,
+                outline: None,
+                contour: Vec::new(),
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: Some(RegionRole::Sfx),
+                style: None,
+                raw_font_px: None,
+            },
+        ];
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: &items,
+            style: &st,
+            lang: "en",
+        };
+
+        let no_fill_tuning = Arc::new(RwLock::new(LayoutTuning {
+            typeset: TypesetTuning {
+                fill_bubble: false,
+                ..TypesetTuning::default()
+            },
+            ..LayoutTuning::default()
+        }));
+        let mut out_default = page.clone();
+        let drawn_default = LayoutTypesetter::new()
+            .with_tuning(no_fill_tuning)
+            .typeset(&input, &mut out_default)
+            .unwrap();
+        let bubble_h_default = drawn_default[0].rect[3] - drawn_default[0].rect[1];
+        let sfx_h_default = drawn_default[2].rect[3] - drawn_default[2].rect[1];
+
+        // Even with both font_size_aware and fill_bubble enabled, bubble auto-adjusts to fill,
+        // while outside-bubble SFX keeps its normal capped size.
+        let tuning = Arc::new(RwLock::new(LayoutTuning {
+            typeset: TypesetTuning {
+                font_size_aware: true,
+                fill_bubble: true,
+                ..TypesetTuning::default()
+            },
+            ..LayoutTuning::default()
+        }));
+        let mut out_fill = page.clone();
+        let drawn_fill = LayoutTypesetter::new()
+            .with_tuning(tuning)
+            .typeset(&input, &mut out_fill)
+            .unwrap();
+        let bubble_h_fill = drawn_fill[0].rect[3] - drawn_fill[0].rect[1];
+        let sfx_h_fill = drawn_fill[2].rect[3] - drawn_fill[2].rect[1];
+
+        assert!(
+            bubble_h_fill > bubble_h_default * 2,
+            "expected fill_bubble height ({bubble_h_fill}) to be much larger than default ({bubble_h_default})"
+        );
+        assert_eq!(
+            sfx_h_fill, sfx_h_default,
+            "outside-bubble SFX should remain untouched"
+        );
+    }
+
+    #[test]
+    fn em_dash_and_hyphen_compounds_wrap_in_tall_box() {
+        with_measurer(|m| {
+            let text = "THE SAINT AND THE HALF-HUMAN, HALF-DEMON—THOUGH OUR POSITIONS DIFFERED, WE WERE BOTH SHUNNED BEINGS";
+            let tall = rect(110.0, 240.0);
+            let fit = fit_text(m, text, &tall, 1.1, (8.0, 40.0), true);
+            assert!(
+                fit.px >= 12.0,
+                "compound token should wrap instead of shrinking text to {}px: {:?}",
+                fit.px,
+                fit.lines
+            );
+            assert!(
+                fit.lines.len() > 6,
+                "expected tall wrapping: {:?}",
+                fit.lines
+            );
+        });
+    }
+
+    #[test]
+    fn deoverlap_separates_overlapping_boxes_in_shared_bubble() {
+        let bubble = [20, 20, 220, 260];
+        let items = vec![
+            TextItem {
+                id: 1,
+                text: "THIS WOMAN IS TRULY A WITCH.".into(),
+                bbox: [115, 25, 210, 170],
+                bubble: Some(bubble),
+                outline: Some(bubble),
+                contour: Vec::new(),
+                room: None,
+                vertical: true,
+                ink: None,
+                role: Some(RegionRole::Narration),
+                style: None,
+                raw_font_px: None,
+            },
+            TextItem {
+                id: 2,
+                text: "A WITCH READS HER OPPONENT'S DESIRES AND SEDUCES THEM WITH SWEET WORDS."
+                    .into(),
+                bbox: [25, 60, 125, 250],
+                bubble: Some(bubble),
+                outline: Some(bubble),
+                contour: Vec::new(),
+                room: None,
+                vertical: true,
+                ink: None,
+                role: Some(RegionRole::Narration),
+                style: None,
+                raw_font_px: None,
+            },
+        ];
+        let original = RgbImage::from_pixel(300, 300, Rgb([255, 255, 255]));
+        let mut out = original.clone();
+        let style = RenderStyle::default();
+        let drawn = LayoutTypesetter::new()
+            .typeset(
+                &TypesetInput {
+                    original: &original,
+                    items: &items,
+                    style: &style,
+                    lang: "en",
+                },
+                &mut out,
+            )
+            .unwrap();
+        assert_eq!(drawn.len(), 2);
+        let r1 = drawn[0].rect;
+        let r2 = drawn[1].rect;
+        let horiz_overlap = r1[0] < r2[2] && r1[2] > r2[0];
+        let vert_overlap = r1[1] < r2[3] && r1[3] > r2[1];
+        assert!(
+            !(horiz_overlap && vert_overlap),
+            "drawn rects overlapped: r1={r1:?}, r2={r2:?}"
+        );
+    }
+
+    #[test]
+    fn oval_contour_allows_larger_text_than_inscribed_rect() {
+        with_measurer(|m| {
+            // 200x280 oval: inscribed rect is ~141x198, while center bands are ~200px wide.
+            let outline = Rect::from_i32([100, 100, 300, 380]);
+            let inner = Rect::from_i32([130, 140, 270, 340]);
+            let spans: Vec<[i32; 2]> = (0..16)
+                .map(|k| {
+                    let t = ((k as f32 + 0.5) / 16.0) * 2.0 - 1.0;
+                    let half_w = (100.0 * (1.0 - t * t).max(0.0).sqrt()).round() as i32;
+                    [200 - half_w, 200 + half_w]
+                })
+                .collect();
+            let contour = Contour {
+                outline,
+                spans: &spans,
+                pad: 6.0,
+                cy: inner.centre().1,
+            };
+            let text = "WE NEED TO MOVE RIGHT NOW BEFORE IT IS TOO LATE";
+            let rect_fit = fit_text(m, text, &inner, 1.15, (8.0, 60.0), true);
+            let oval_fit =
+                fit_text_with_contour(m, text, &inner, Some(contour), 1.15, (8.0, 60.0), true);
+            assert!(
+                oval_fit.px > rect_fit.px,
+                "expected oval contour px ({}) > inscribed rect px ({})",
+                oval_fit.px,
+                rect_fit.px
+            );
+        });
+    }
+
+    #[test]
+    fn fill_bubble_skips_leaked_sfx_bubble_but_fills_real_bubble() {
+        let page = RgbImage::from_pixel(800, 1200, Rgb([255, 255, 255]));
+        let items = vec![
+            TextItem {
+                id: 1,
+                text: "Hello there, how are you doing today?".into(),
+                bbox: [100, 100, 260, 280],
+                bubble: Some([80, 80, 280, 300]),
+                outline: Some([70, 70, 290, 310]),
+                contour: Vec::new(),
+                room: None,
+                vertical: true,
+                ink: Some([10, 10, 10]),
+                role: Some(RegionRole::Dialogue),
+                style: None,
+                raw_font_px: None,
+            },
+            // Leaked white-background trace (> 2x bbox): should stay capped, not fill.
+            TextItem {
+                id: 2,
+                text: "IT".into(),
+                bbox: [600, 120, 660, 200],
+                bubble: Some([350, 100, 670, 220]),
+                outline: Some([340, 90, 680, 230]),
+                contour: Vec::new(),
+                room: None,
+                vertical: true,
+                ink: Some([10, 10, 10]),
+                role: Some(RegionRole::Sfx),
+                style: Some(RegionStyle::BrushSfx),
+                raw_font_px: None,
+            },
+            // Real speech bubble misclassified as Sfx: should still fill its bubble.
+            TextItem {
+                id: 3,
+                text: "MY PART.".into(),
+                bbox: [120, 520, 200, 660],
+                bubble: Some([100, 500, 240, 680]),
+                outline: Some([90, 490, 250, 690]),
+                contour: Vec::new(),
+                room: None,
+                vertical: true,
+                ink: Some([10, 10, 10]),
+                role: Some(RegionRole::Sfx),
+                style: Some(RegionStyle::BrushSfx),
+                raw_font_px: None,
+            },
+        ];
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: &items,
+            style: &st,
+            lang: "en",
+        };
+        let no_fill_tuning = Arc::new(RwLock::new(LayoutTuning {
+            typeset: TypesetTuning {
+                fill_bubble: false,
+                ..TypesetTuning::default()
+            },
+            ..LayoutTuning::default()
+        }));
+        let mut out_default = page.clone();
+        let drawn_default = LayoutTypesetter::new()
+            .with_tuning(no_fill_tuning)
+            .typeset(&input, &mut out_default)
+            .unwrap();
+        let leaked_h_default = drawn_default[1].rect[3] - drawn_default[1].rect[1];
+        let real_h_default = drawn_default[2].rect[3] - drawn_default[2].rect[1];
+
+        let tuning = Arc::new(RwLock::new(LayoutTuning {
+            typeset: TypesetTuning {
+                fill_bubble: true,
+                ..TypesetTuning::default()
+            },
+            ..LayoutTuning::default()
+        }));
+        let mut out_fill = page.clone();
+        let drawn_fill = LayoutTypesetter::new()
+            .with_tuning(tuning)
+            .typeset(&input, &mut out_fill)
+            .unwrap();
+        let leaked_h_fill = drawn_fill[1].rect[3] - drawn_fill[1].rect[1];
+        let real_h_fill = drawn_fill[2].rect[3] - drawn_fill[2].rect[1];
+        assert_eq!(
+            leaked_h_fill, leaked_h_default,
+            "fill_bubble should not blow up leaked RegionRole::Sfx bubble"
+        );
+        assert!(
+            real_h_fill > real_h_default,
+            "real bubble misclassified as Sfx should still grow with fill_bubble ({real_h_fill} vs {real_h_default})"
+        );
+    }
+
+    #[test]
+    fn sfx_with_leaked_bubble_anchors_to_bbox() {
+        let item = TextItem {
+            id: 1,
+            text: "IT".into(),
+            bbox: [500, 120, 580, 220],
+            bubble: Some([100, 100, 590, 240]),
+            outline: Some([90, 90, 600, 400]),
+            contour: Vec::new(),
+            room: None,
+            vertical: true,
+            ink: Some([10, 10, 10]),
+            role: Some(RegionRole::Sfx),
+            style: Some(RegionStyle::BrushSfx),
+            raw_font_px: None,
+        };
+        let tune = TypesetTuning::default();
+        let geo = target_box(&item, 800, 1200, &tune);
+        let cx = geo.inner.centre().0;
+        assert!(
+            (490.0..=590.0).contains(&cx),
+            "leaked SFX bubble should anchor near bbox [500..580], got centre x={cx}"
+        );
+    }
+
+    #[test]
+    fn adjacent_bubbles_within_sibling_gap_are_not_shifted() {
+        let items = [
+            TextItem {
+                id: 1,
+                text: "AH".into(),
+                bbox: [310, 110, 350, 150],
+                bubble: Some([300, 100, 360, 160]),
+                outline: Some([295, 95, 365, 165]),
+                contour: Vec::new(),
+                room: None,
+                vertical: true,
+                ink: None,
+                role: Some(RegionRole::Sfx),
+                style: None,
+                raw_font_px: None,
+            },
+            TextItem {
+                id: 2,
+                text: "WHAT?!".into(),
+                bbox: [250, 175, 295, 225],
+                bubble: Some([240, 163, 310, 235]),
+                outline: Some([235, 158, 315, 240]),
+                contour: Vec::new(),
+                room: None,
+                vertical: true,
+                ink: None,
+                role: Some(RegionRole::Dialogue),
+                style: None,
+                raw_font_px: None,
+            },
+        ];
+        let item_refs: Vec<&TextItem> = items.iter().collect();
+        let tune = TypesetTuning::default();
+        let mut geos: Vec<Geometry> = item_refs
+            .iter()
+            .map(|it| target_box(it, 800, 1200, &tune))
+            .collect();
+        let before = geos[0].outer;
+        deoverlap_floating(&item_refs, &mut geos, &tune);
+        assert_eq!(
+            geos[0].outer, before,
+            "non-overlapping adjacent bubbles should not be clamped or shifted"
+        );
+    }
+
+    #[test]
+    fn single_column_dialogue_misclassified_as_sfx_keeps_oval_bubble() {
+        let item = TextItem {
+            id: 1,
+            text: "JUST RELAX.".into(),
+            bbox: [150, 200, 185, 380],
+            bubble: Some([115, 185, 220, 395]),
+            outline: Some([110, 180, 225, 400]),
+            contour: Vec::new(),
+            room: None,
+            vertical: true,
+            ink: Some([10, 10, 10]),
+            role: Some(RegionRole::Sfx),
+            style: Some(RegionStyle::BrushSfx),
+            raw_font_px: None,
+        };
+        assert!(
+            !has_leaked_sfx_bubble(&item),
+            "1-column vertical line inside normal oval bubble should not be flagged as leaked"
+        );
+        let tune = TypesetTuning {
+            fill_bubble: true,
+            ..TypesetTuning::default()
+        };
+        assert!(should_fill_bubble(&item, &tune));
+    }
+
+    #[test]
+    fn corner_overlapping_bubble_splits_on_less_destructive_axis() {
+        let items = [
+            TextItem {
+                id: 1,
+                text: "NARRATION".into(),
+                bbox: [60, 1120, 200, 1480],
+                bubble: Some([20, 1100, 220, 1500]),
+                outline: Some([18, 1098, 222, 1502]),
+                contour: Vec::new(),
+                room: None,
+                vertical: true,
+                ink: None,
+                role: Some(RegionRole::Narration),
+                style: None,
+                raw_font_px: None,
+            },
+            TextItem {
+                id: 2,
+                text: "AH".into(),
+                bbox: [15, 1430, 75, 1510],
+                bubble: Some([10, 1420, 80, 1520]),
+                outline: Some([8, 1418, 82, 1522]),
+                contour: Vec::new(),
+                room: None,
+                vertical: true,
+                ink: None,
+                role: Some(RegionRole::Dialogue),
+                style: None,
+                raw_font_px: None,
+            },
+        ];
+        let item_refs: Vec<&TextItem> = items.iter().collect();
+        let tune = TypesetTuning::default();
+        let mut geos: Vec<Geometry> = item_refs
+            .iter()
+            .map(|it| target_box(it, 800, 1600, &tune))
+            .collect();
+        deoverlap_floating(&item_refs, &mut geos, &tune);
+        assert!(
+            (geos[0].outer.width() - 200.0).abs() < 1.0,
+            "narration box should keep full width via vertical split, got {:?}",
+            geos[0].outer
+        );
+        assert!(
+            (geos[0].outer.b - 1420.0).abs() < 1.0,
+            "vertical split should clamp to overlap edge (1420), not leave a gap above #2, got {:?}",
+            geos[0].outer
         );
     }
 }

@@ -23,6 +23,7 @@ pub struct TranslateDefaults {
     pub target: String,
     pub openai_base_url: String,
     pub openai_model: String,
+    pub openai_prompt_style: Option<PromptStyle>,
     pub openai_api_key: Option<Secret>,
     /// Whether a client may bring its own translator (and key).
     pub allow_client_translator: bool,
@@ -35,6 +36,7 @@ impl TranslateDefaults {
             target: config.translate_target.clone(),
             openai_base_url: config.openai_base_url.clone(),
             openai_model: config.openai_model.clone(),
+            openai_prompt_style: config.openai_prompt_style,
             openai_api_key: config.openai_api_key.clone(),
             allow_client_translator: config.allow_client_translator,
         }
@@ -199,12 +201,20 @@ impl RenderRequest {
 
 fn server_spec(d: &TranslateDefaults) -> Result<TranslatorSpec, String> {
     match d.backend {
-        BackendKind::Openai => openai_spec(
-            &d.openai_base_url,
-            d.openai_model.clone(),
-            d.openai_api_key.clone(),
-        )
-        .map_err(|_| "the server has no openai translator configured (openai_base_url)".to_owned()),
+        BackendKind::Openai => {
+            let mut spec = openai_spec(
+                &d.openai_base_url,
+                d.openai_model.clone(),
+                d.openai_api_key.clone(),
+            )
+            .map_err(|_| {
+                "the server has no openai translator configured (openai_base_url)".to_owned()
+            })?;
+            if let Some(style) = d.openai_prompt_style {
+                spec.prompt_style = style;
+            }
+            Ok(spec)
+        }
         kind => Ok(TranslatorSpec::new(kind)),
     }
 }
@@ -215,11 +225,17 @@ fn client_spec(t: TranslatorRequest, d: &TranslateDefaults) -> Result<Translator
         match t.base_url {
             // The client's own endpoint: only the client's key may go there.
             Some(url) => openai_spec(&url, t.model.unwrap_or_default(), t.api_key)?,
-            None => openai_spec(
-                &d.openai_base_url,
-                t.model.unwrap_or_else(|| d.openai_model.clone()),
-                t.api_key.or_else(|| d.openai_api_key.clone()),
-            )?,
+            None => {
+                let mut spec = openai_spec(
+                    &d.openai_base_url,
+                    t.model.unwrap_or_else(|| d.openai_model.clone()),
+                    t.api_key.or_else(|| d.openai_api_key.clone()),
+                )?;
+                if let Some(style) = d.openai_prompt_style {
+                    spec.prompt_style = style;
+                }
+                spec
+            }
         }
     } else {
         TranslatorSpec::new(kind)
