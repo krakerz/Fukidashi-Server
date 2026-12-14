@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.11.1] — 2026-12-14
+
+### Changed
+- Retrained bundled `region-classifier.onnx` on 10,590 labeled manga region crops across all 4 heads (`role`, `style`, `split`, `placement`).
+
 ## [0.11.0] — 2026-12-14
 
 ### Added

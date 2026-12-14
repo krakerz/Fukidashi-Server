@@ -74,7 +74,7 @@ def call_vlm(
     api_key: str,
     crop_path: Path,
     meta: dict[str, Any],
-    timeout: float = 60.0,
+    timeout: float = 120.0,
     max_tokens: int = 2048,
 ) -> dict[str, Any]:
     b64_png = base64.b64encode(crop_path.read_bytes()).decode("ascii")
@@ -203,7 +203,8 @@ def main() -> int:
     )
     parser.add_argument("--concurrency", type=int, default=4, help="Worker threads (default: 4)")
     parser.add_argument("--limit", type=int, default=0, help="Max new samples to label (0 = all)")
-    parser.add_argument("--timeout", type=float, default=60.0, help="HTTP timeout in seconds")
+    parser.add_argument("--timeout", type=float, default=120.0, help="HTTP timeout in seconds (default: 120)")
+    parser.add_argument("--retries", type=int, default=2, help="Retries on timeout or transient HTTP errors (default: 2)")
     parser.add_argument(
         "--max-tokens",
         type=int,
@@ -286,28 +287,38 @@ def main() -> int:
         crop_path = (manifest_dir / crop_rel).resolve()
         if not crop_path.is_file():
             return (str(row.get("id")), None, f"missing crop file: {crop_path}")
-        try:
-            label = call_vlm(
-                base_url=args.base_url,
-                model=args.model,
-                api_key=api_key,
-                crop_path=crop_path,
-                meta=row,
-                timeout=args.timeout,
-                max_tokens=args.max_tokens,
-            )
-            merged = {**row, **label}
-            return (str(row["id"]), merged, None)
-        except urllib.error.HTTPError as exc:
-            err_body = ""
+        max_attempts = max(1, args.retries + 1)
+        last_err = "unknown error"
+        for attempt in range(max_attempts):
             try:
-                err_body = exc.read().decode("utf-8", errors="replace").strip().replace("\n", " ")[:300]
-            except Exception:
-                pass
-            detail = f"{exc}: {err_body}" if err_body else str(exc)
-            return (str(row.get("id")), None, detail)
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError, json.JSONDecodeError) as exc:
-            return (str(row.get("id")), None, str(exc))
+                label = call_vlm(
+                    base_url=args.base_url,
+                    model=args.model,
+                    api_key=api_key,
+                    crop_path=crop_path,
+                    meta=row,
+                    timeout=args.timeout,
+                    max_tokens=args.max_tokens,
+                )
+                merged = {**row, **label}
+                return (str(row["id"]), merged, None)
+            except urllib.error.HTTPError as exc:
+                err_body = ""
+                try:
+                    err_body = exc.read().decode("utf-8", errors="replace").strip().replace("\n", " ")[:300]
+                except Exception:
+                    pass
+                last_err = f"{exc}: {err_body}" if err_body else str(exc)
+                if exc.code not in (408, 429, 500, 502, 503, 504) or attempt + 1 >= max_attempts:
+                    return (str(row.get("id")), None, last_err)
+            except (urllib.error.URLError, TimeoutError) as exc:
+                last_err = str(exc)
+                if attempt + 1 >= max_attempts:
+                    return (str(row.get("id")), None, last_err)
+            except (ValueError, KeyError, json.JSONDecodeError) as exc:
+                return (str(row.get("id")), None, str(exc))
+            time.sleep(min(2.0 ** attempt, 5.0))
+        return (str(row.get("id")), None, last_err)
 
     def fmt_eta(sec: float) -> str:
         if sec <= 0 or sec > 86400 * 7:
