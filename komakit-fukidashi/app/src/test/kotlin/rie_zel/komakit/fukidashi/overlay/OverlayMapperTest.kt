@@ -192,7 +192,7 @@ class OverlayMapperTest {
     @Test
     fun `a crop is ignored in the host look`() {
         val crop = ImageCrop(1, listOf(90, 190, 310, 410), png)
-        val box = map(result(region(1), rendered = listOf(crop))).boxes.single()
+        val box = map(result(region(1), rendered = listOf(crop)), FukidashiConfig(look = Look.HOST)).boxes.single()
         box.patch shouldBe null
         box.style.drawText shouldBe true
     }

@@ -17,7 +17,7 @@ enum class Look(val wireName: String) {
     ;
 
     companion object {
-        fun fromWire(name: String?): Look = entries.firstOrNull { it.wireName == name } ?: HOST
+        fun fromWire(name: String?): Look = entries.firstOrNull { it.wireName == name } ?: SERVER
     }
 }
 
@@ -30,7 +30,7 @@ data class FukidashiConfig(
     val openaiBaseUrl: String = "",
     val openaiModel: String = "",
     val openaiApiKey: String = "",
-    val look: Look = Look.HOST,
+    val look: Look = Look.SERVER,
     val cleanPatches: Boolean = true,
     val eraseText: Boolean = true,
 ) {
@@ -182,7 +182,7 @@ class FukidashiSettings(
                     SettingOption(Look.HOST.wireName, "KomaKit text"),
                     SettingOption(Look.SERVER.wireName, "Server typeset"),
                 ),
-                default = Look.HOST.wireName,
+                default = Look.SERVER.wireName,
             ),
             SettingItem.Toggle(
                 key = KEY_CLEAN_PATCHES,

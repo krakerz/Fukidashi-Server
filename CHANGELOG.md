@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-14
+
+### Added
+- Live server log viewer tab in the Web Settings UI backed by `GET /v1/settings/logs`.
+- Daily-rotated file logging (max 7 log files) in `serve` mode as well as tray mode.
+- `tools/region-classifier/dump_crops.sh` wrapper to convert a manga directory into classifier dataset crops.
+
+### Changed
+- KomaKit plugin defaults to `Server typeset` look instead of `KomaKit text`.
+
 ## [0.12.0] — 2026-12-14
 
 ### Added
