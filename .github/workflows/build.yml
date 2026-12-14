@@ -268,11 +268,11 @@ jobs:
             dist/fukidashi-komakit-plugin-v${{ steps.version.outputs.version }}-release.apk.sig
 
   # PRs only restore main's cache. When main reused a PR build it compiled
-  # nothing, so refresh the cache here, but only if its key is missing
-  # (Cargo.lock / toolchain changed). Not needed by release.
+  # nothing, so refresh the cache here after release, and only if its key is
+  # missing (Cargo.lock / toolchain changed).
   warm-cache:
-    needs: find-build
-    if: needs.find-build.outputs.run-id != ''
+    needs: [find-build, release]
+    if: ${{ !cancelled() && needs.find-build.outputs.run-id != '' && needs.release.result == 'success' }}
     permissions:
       contents: read
     uses: ./.github/workflows/ci-build.yml
