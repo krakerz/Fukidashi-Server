@@ -2,6 +2,7 @@ package rie_zel.komakit.fukidashi.overlay
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import rie_zel.komakit.fukidashi.ChapterSessionTracker
 import rie_zel.komakit.fukidashi.FukidashiConfig
 import rie_zel.komakit.fukidashi.Look
 import rie_zel.komakit.fukidashi.api.FukidashiApi
@@ -25,6 +26,7 @@ class FukidashiOverlay(
     private val cache: ResultCache,
     private val sourceTexts: SourceTextMemory,
     private val masks: MaskEncoder,
+    private val sessionTracker: ChapterSessionTracker? = null,
     private val clock: () -> Long = System::currentTimeMillis,
 ) : ReaderOverlayPlugin {
 
@@ -40,6 +42,15 @@ class FukidashiOverlay(
 
     override suspend fun processPage(page: PageContext, image: PageImage): OverlayResult {
         if (paused.get()) return OverlayResult()
+        val tracker = sessionTracker
+        return if (tracker != null) {
+            tracker.withChapter(page.chapterId) { processPageInner(page, image) }
+        } else {
+            processPageInner(page, image)
+        }
+    }
+
+    private suspend fun processPageInner(page: PageContext, image: PageImage): OverlayResult {
         val cfg = configRef.get()
         if (cfg.serverUrl.isBlank()) {
             throw FukidashiException("Set the Fukidashi Server address in the plugin settings")
