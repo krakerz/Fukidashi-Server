@@ -1,7 +1,7 @@
 name: PR check
 on:
   pull_request:
-    paths-ignore: [README.md, CHANGELOG.md, LICENSE, .gitignore]
+    paths-ignore: [README.md, CHANGELOG.md, LICENSE, .gitignore, 'tools/**']
 concurrency:
   group: pr-check-${{ github.event.pull_request.number }}
   cancel-in-progress: true

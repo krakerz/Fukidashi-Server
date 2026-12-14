@@ -3,7 +3,7 @@ name: Build
 on:
   push:
     branches: [main]
-    paths-ignore: [README.md, CHANGELOG.md, LICENSE, .gitignore]
+    paths-ignore: [README.md, CHANGELOG.md, LICENSE, .gitignore, 'tools/**']
   workflow_dispatch:
 
 permissions:
