@@ -20,8 +20,8 @@ from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision import models, transforms
 from torchvision.transforms import InterpolationMode
 
-ROLES = ("dialogue", "narration", "sfx", "sign")
-STYLES = ("regular", "shout", "thought", "narration", "brush_sfx")
+ROLES = ("dialogue", "narration", "sfx", "sign", "system_ui", "credit")
+STYLES = ("regular", "shout", "thought", "narration", "brush_sfx", "whisper", "handwritten")
 SPLITS = ("single", "split_v", "split_h")
 PLACEMENTS = ("inside_bubble", "leaked_or_clipped", "borderless")
 ROLE_TO_IDX = {name: idx for idx, name in enumerate(ROLES)}

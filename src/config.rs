@@ -1,5 +1,6 @@
 //! Server settings: defaults, then `config.toml`, then command-line flags.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -9,10 +10,12 @@ use anyhow::{Context, Result, anyhow, bail};
 use directories::ProjectDirs;
 use serde::Deserialize;
 
+use crate::engine::classify::{RegionRole, RegionStyle};
 use crate::engine::inpaint::{DEFAULT_EXTRA_DILATE, MAX_EXTRA_DILATE};
 use crate::jobs::{DEFAULT_RENDER_AHEAD, MAX_RENDER_AHEAD};
 use crate::layout::LayoutTuning;
 use crate::lrr;
+use crate::render::behavior::{RegionBehavior, RolePolicyOverride, StyleOverride};
 use crate::translate::lang;
 use crate::translate::{BackendKind, PromptStyle, Secret};
 
@@ -117,6 +120,8 @@ pub struct Config {
     pub render_ahead: usize,
     /// Bubble tracing, joined-bubble split and text-fitting knobs.
     pub layout: LayoutTuning,
+    /// Per-role pipeline toggles and per-style typesetting overrides.
+    pub region_behavior: RegionBehavior,
 }
 
 impl Default for Config {
@@ -155,6 +160,7 @@ impl Default for Config {
             allow_client_translator: true,
             render_ahead: DEFAULT_RENDER_AHEAD,
             layout: LayoutTuning::default(),
+            region_behavior: RegionBehavior::default(),
         }
     }
 }
@@ -205,6 +211,9 @@ pub struct FileConfig {
     pub(crate) text_art_max_factor: Option<f32>,
     pub(crate) text_font_size_aware: Option<bool>,
     pub(crate) text_fill_bubble: Option<bool>,
+    pub(crate) region_roles: Option<BTreeMap<RegionRole, RolePolicyOverride>>,
+    pub(crate) region_styles: Option<BTreeMap<RegionStyle, StyleOverride>>,
+    pub(crate) role_styles: Option<BTreeMap<RegionRole, StyleOverride>>,
 }
 
 impl FileConfig {
@@ -290,6 +299,11 @@ impl Config {
     /// An `allowed_lrr_servers` entry is not an http(s) URL.
     pub(crate) fn apply_file(&mut self, f: FileConfig) -> Result<()> {
         self.apply_layout(&f)?;
+        self.region_behavior.apply_overrides(
+            f.region_roles.as_ref(),
+            f.region_styles.as_ref(),
+            f.role_styles.as_ref(),
+        );
         self.listen = f.listen.unwrap_or(self.listen);
         self.device = f.device.unwrap_or(self.device);
         self.models_dir = f.models_dir.unwrap_or_else(|| self.models_dir.clone());

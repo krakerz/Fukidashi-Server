@@ -16,6 +16,7 @@ use image::{GrayImage, Luma, Rgb, RgbImage};
 use tracing::debug;
 
 use super::RenderStyle;
+use super::behavior::RegionBehavior;
 use super::fonts::{self, FontInfo, FontStatus, FontStore};
 use crate::engine::{RegionRole, RegionStyle};
 use crate::layout::{LayoutTuning, SharedLayout, TypesetTuning};
@@ -138,6 +139,7 @@ pub struct LayoutTypesetter {
     store: Option<Arc<FontStore>>,
     loaded: Mutex<HashSet<&'static str>>,
     tuning: SharedLayout,
+    behavior: Arc<RwLock<RegionBehavior>>,
 }
 
 impl std::fmt::Debug for LayoutTypesetter {
@@ -161,6 +163,7 @@ impl LayoutTypesetter {
             store: None,
             loaded: Mutex::new(HashSet::new()),
             tuning: Arc::new(RwLock::new(LayoutTuning::default())),
+            behavior: Arc::new(RwLock::new(RegionBehavior::default())),
         }
     }
 
@@ -168,6 +171,13 @@ impl LayoutTypesetter {
     #[must_use]
     pub fn with_tuning(mut self, tuning: SharedLayout) -> Self {
         self.tuning = tuning;
+        self
+    }
+
+    /// Read per-class role/style overrides from the live settings.
+    #[must_use]
+    pub fn with_behavior(mut self, behavior: Arc<RwLock<RegionBehavior>>) -> Self {
+        self.behavior = behavior;
         self
     }
 
@@ -227,13 +237,20 @@ impl Typesetter for LayoutTypesetter {
         let hyphenate = input.lang == "en" || input.lang.starts_with("en-");
         let (pw, ph) = out.dimensions();
         let fold = fonts::script_font_for(input.lang).is_none();
+        let behavior = self.behavior.read().expect("lock poisoned").clone();
         let mut coverage = Coverage::new(&mut fs);
+        let item_styles: Vec<RenderStyle> = input
+            .items
+            .iter()
+            .map(|item| behavior.resolve_style(input.style, item.role, item.style))
+            .collect();
         let texts: Vec<String> = input
             .items
             .iter()
-            .map(|item| {
+            .zip(&item_styles)
+            .map(|(item, st)| {
                 let text = normalize_text(&item.text, fold);
-                let text = if input.style.uppercase {
+                let text = if st.uppercase {
                     text.to_uppercase()
                 } else {
                     text
@@ -241,16 +258,17 @@ impl Typesetter for LayoutTypesetter {
                 coverage.retain_covered(&text)
             })
             .collect();
-        let mut measurer = Measurer::new(&mut fs, font);
 
         let tune = self.tuning.read().expect("lock poisoned").typeset;
-        let active: Vec<(&TextItem, String)> = input
+        let active: Vec<(&TextItem, String, RenderStyle)> = input
             .items
             .iter()
             .zip(texts)
-            .filter(|(_, text)| has_text(text))
+            .zip(item_styles)
+            .filter(|((_, text), _)| has_text(text))
+            .map(|((item, text), st)| (item, text, st))
             .collect();
-        let active_items: Vec<&TextItem> = active.iter().map(|(item, _)| *item).collect();
+        let active_items: Vec<&TextItem> = active.iter().map(|(item, _, _)| *item).collect();
         let mut geos: Vec<Geometry> = active_items
             .iter()
             .map(|item| target_box(item, pw, ph, &tune))
@@ -259,15 +277,15 @@ impl Typesetter for LayoutTypesetter {
         deoverlap_floating(&active_items, &mut geos, &tune);
 
         let mut planned = Vec::new();
-        for (idx, (((item, text), mut geo), init_inner)) in
-            active.iter().zip(geos).zip(initial_inners).enumerate()
+        for (idx, (((item, text, eff_style), mut geo), init_inner)) in
+            active.into_iter().zip(geos).zip(initial_inners).enumerate()
         {
             if geo.inner.width() < 1.0 || geo.inner.height() < 1.0 {
                 continue;
             }
             let art = is_art(item);
             let contour = contour_for(idx, &active_items, &geo, &init_inner, &tune);
-            let (min_px, mut max_px) = size_bounds(ph, input.style, art);
+            let (min_px, mut max_px) = size_bounds(ph, &eff_style, art);
             if item.style == Some(RegionStyle::Shout) {
                 max_px *= SHOUT_MAX_SCALE;
             }
@@ -277,40 +295,44 @@ impl Typesetter for LayoutTypesetter {
                 min_px
             };
             if should_fill_bubble(item, &tune) {
-                if input.style.max_size_px.is_none() {
+                if eff_style.max_size_px.is_none() {
                     let h = contour.map_or(geo.inner.height(), |c| {
                         (c.outline.height() - 2.0 * c.pad).max(geo.inner.height())
                     });
-                    max_px = max_px.max(h * input.style.font_scale);
+                    max_px = max_px.max(h * eff_style.font_scale);
                 }
             } else if tune.font_size_aware
                 && !tune.fill_bubble
                 && let Some(raw_px) = item.raw_font_px
             {
                 let scale = if art {
-                    input.style.art_font_scale.unwrap_or(input.style.font_scale)
+                    eff_style.art_font_scale.unwrap_or(eff_style.font_scale)
                 } else {
-                    input.style.font_scale
+                    eff_style.font_scale
                 };
                 max_px = (raw_px * scale).clamp(fit_min, max_px);
             }
+            let item_font = fonts::info(&eff_style.font).unwrap_or(font);
+            let mut measurer = Measurer::new(&mut fs, item_font);
             let fit = fit_text_with_contour(
                 &mut measurer,
-                text,
+                &text,
                 &geo.inner,
                 contour,
-                input.style.line_spacing,
+                eff_style.line_spacing,
                 (fit_min, max_px),
                 hyphenate,
             );
-            geo.clip = overflow_clip(&mut measurer, item, &geo, &fit, input.style, (pw, ph));
+            geo.clip = overflow_clip(&mut measurer, item, &geo, &fit, &eff_style, (pw, ph));
             planned.push(Planned {
                 item,
-                text: text.clone(),
+                text,
                 geo,
                 contour,
                 fit,
                 bounds: (fit_min, max_px),
+                style: eff_style,
+                font: item_font,
             });
         }
 
@@ -339,25 +361,25 @@ impl Typesetter for LayoutTypesetter {
                 cap *= SHOUT_MAX_SCALE;
             }
             if p.fit.px > cap {
+                let mut measurer = Measurer::new(&mut fs, p.font);
                 p.fit = fit_text_with_contour(
                     &mut measurer,
                     &p.text,
                     &p.geo.inner,
                     p.contour,
-                    input.style.line_spacing,
+                    p.style.line_spacing,
                     (p.bounds.0, cap.max(p.bounds.0)),
                     hyphenate,
                 );
                 p.geo.clip =
-                    overflow_clip(&mut measurer, p.item, &p.geo, &p.fit, input.style, (pw, ph));
+                    overflow_clip(&mut measurer, p.item, &p.geo, &p.fit, &p.style, (pw, ph));
             }
         }
-        drop(measurer);
 
         let drawn = planned
             .iter()
             .filter_map(|p| {
-                draw_item(&mut fs, &mut swash, font, p, input.style, out).map(|rect| Drawn {
+                draw_item(&mut fs, &mut swash, p.font, p, &p.style, out).map(|rect| Drawn {
                     id: p.item.id,
                     rect,
                 })
@@ -514,6 +536,8 @@ struct Planned<'a> {
     contour: Option<Contour<'a>>,
     fit: Fit,
     bounds: (f32, f32),
+    style: RenderStyle,
+    font: &'static FontInfo,
 }
 
 #[derive(Clone, Copy)]

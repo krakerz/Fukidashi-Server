@@ -61,12 +61,16 @@ const OCR_LAYOUT_KEYS = [
 ];
 const OCR_LAYOUT_NOTE =
   'Applies to pages read after saving; open books keep their current layout until reopened.';
+const BEHAVIOR_KEYS = ['region_roles', 'region_styles', 'role_styles'];
+const REGION_ROLES = ['dialogue', 'narration', 'sfx', 'sign', 'system_ui', 'credit'];
+const REGION_STYLES = ['regular', 'shout', 'thought', 'narration', 'brush_sfx', 'whisper', 'handwritten'];
 /** Layout keys are only bound when the page has their markup, so an older page never breaks. */
 const KEYS = [
   ...BASE_KEYS,
   ...['split_bubbles', 'text_font_size_aware', 'text_fill_bubble', ...Object.keys(LAYOUT_RANGES)].filter(
     (key) => document.getElementById(key) && document.getElementById(`field-${key}`),
   ),
+  ...BEHAVIOR_KEYS.filter((key) => document.getElementById(`field-${key}`)),
 ];
 const BACKEND_LABELS = {
   google_web: 'Google (web)',
@@ -89,6 +93,7 @@ let updateAction = 'check';
 const RESTART_WAIT_MS = 120000;
 let updatePollTimer = null;
 let clearApiKey = false;
+let fontChoices = [];
 
 async function api(method, url, body) {
   const options = { method, headers: {} };
@@ -138,6 +143,12 @@ function readInput(key) {
       return el.value.trim() === '' ? null : Number(el.value);
     case 'openai_api_key':
       return clearApiKey ? null : el.value.trim();
+    case 'region_roles':
+      return readRegionRoles();
+    case 'region_styles':
+      return readStyleMap('table-region_styles', REGION_STYLES);
+    case 'role_styles':
+      return readStyleMap('table-role_styles', REGION_ROLES);
     case 'allowed_lrr_servers':
       return el.value.split('\n').map((line) => line.trim()).filter(Boolean);
     default:
@@ -179,6 +190,15 @@ function writeInput(key, value) {
       break;
     case 'openai_api_key':
       el.value = '';
+      break;
+    case 'region_roles':
+      writeRegionRoles(value || {});
+      break;
+    case 'region_styles':
+      writeStyleMap('table-region_styles', REGION_STYLES, value || {});
+      break;
+    case 'role_styles':
+      writeStyleMap('table-role_styles', REGION_ROLES, value || {});
       break;
     default:
       el.value = value ?? '';
@@ -390,6 +410,238 @@ function renderChoices(choices) {
       ...choices.translate_languages.map((lang) => new Option(lang.label, lang.code)),
     );
   }
+  if (Array.isArray(choices.fonts)) {
+    fontChoices = choices.fonts;
+  }
+}
+
+function rgbToHex(rgb) {
+  if (!Array.isArray(rgb) || rgb.length !== 3) {
+    return '#000000';
+  }
+  return (
+    '#' +
+    rgb
+      .map((n) => Math.max(0, Math.min(255, Number(n) || 0)).toString(16).padStart(2, '0'))
+      .join('')
+  );
+}
+
+function hexToRgb(hex) {
+  if (typeof hex !== 'string' || !/^#[0-9a-fA-F]{6}$/.test(hex)) {
+    return null;
+  }
+  return [
+    parseInt(hex.slice(1, 3), 16),
+    parseInt(hex.slice(3, 5), 16),
+    parseInt(hex.slice(5, 7), 16),
+  ];
+}
+
+function writeRegionRoles(roles) {
+  const tbody = $('table-region_roles')?.querySelector('tbody');
+  if (!tbody) {
+    return;
+  }
+  tbody.replaceChildren();
+  for (const role of REGION_ROLES) {
+    const policy = roles[role] || { translate: true, clean: true, typeset: true };
+    const tr = document.createElement('tr');
+    tr.dataset.key = role;
+
+    const nameTd = document.createElement('td');
+    nameTd.textContent = role;
+    tr.append(nameTd);
+
+    for (const flag of ['translate', 'clean', 'typeset']) {
+      const td = document.createElement('td');
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.dataset.field = flag;
+      cb.checked = Boolean(policy[flag]);
+      cb.setAttribute('aria-label', `${role} ${flag}`);
+      cb.addEventListener('change', updateDirty);
+      td.append(cb);
+      tr.append(td);
+    }
+    tbody.append(tr);
+  }
+}
+
+function readRegionRoles() {
+  const tbody = $('table-region_roles')?.querySelector('tbody');
+  const out = {};
+  if (!tbody) {
+    return out;
+  }
+  for (const tr of tbody.querySelectorAll('tr')) {
+    const role = tr.dataset.key;
+    if (!role) {
+      continue;
+    }
+    const row = {};
+    for (const flag of ['translate', 'clean', 'typeset']) {
+      const cb = tr.querySelector(`input[data-field="${flag}"]`);
+      row[flag] = cb ? cb.checked : true;
+    }
+    out[role] = row;
+  }
+  return out;
+}
+
+function makeColorCell(key, field, rgb) {
+  const wrap = document.createElement('span');
+  wrap.className = 'behavior-color-cell';
+  const picker = document.createElement('input');
+  picker.type = 'color';
+  picker.dataset.field = field;
+  picker.setAttribute('aria-label', `${key} ${field}`);
+  const has = Array.isArray(rgb) && rgb.length === 3;
+  picker.dataset.set = has ? '1' : '0';
+  picker.classList.toggle('is-unset', !has);
+  picker.value = has ? rgbToHex(rgb) : '#000000';
+
+  const clearBtn = document.createElement('button');
+  clearBtn.type = 'button';
+  clearBtn.className = 'btn btn-sm ghost behavior-color-clear';
+  clearBtn.textContent = '×';
+  clearBtn.title = 'Clear colour override';
+  clearBtn.hidden = !has;
+
+  picker.addEventListener('input', () => {
+    picker.dataset.set = '1';
+    picker.classList.remove('is-unset');
+    clearBtn.hidden = false;
+    updateDirty();
+  });
+  clearBtn.addEventListener('click', () => {
+    picker.dataset.set = '0';
+    picker.classList.add('is-unset');
+    picker.value = '#000000';
+    clearBtn.hidden = true;
+    updateDirty();
+  });
+
+  wrap.append(picker, clearBtn);
+  return wrap;
+}
+
+function writeStyleMap(tableId, keys, map) {
+  const tbody = $(tableId)?.querySelector('tbody');
+  if (!tbody) {
+    return;
+  }
+  tbody.replaceChildren();
+  for (const key of keys) {
+    const ov = map[key] || {};
+    const tr = document.createElement('tr');
+    tr.dataset.key = key;
+
+    const nameTd = document.createElement('td');
+    nameTd.textContent = key;
+    tr.append(nameTd);
+
+    const fontTd = document.createElement('td');
+    const fontSel = document.createElement('select');
+    fontSel.dataset.field = 'font';
+    fontSel.setAttribute('aria-label', `${key} font`);
+    fontSel.add(new Option('(default)', ''));
+    for (const f of fontChoices) {
+      fontSel.add(new Option(f.name, f.name));
+    }
+    if (ov.font && ![...fontSel.options].some((o) => o.value === ov.font)) {
+      fontSel.add(new Option(ov.font, ov.font));
+    }
+    fontSel.value = ov.font ?? '';
+    fontSel.addEventListener('change', updateDirty);
+    fontTd.append(fontSel);
+    tr.append(fontTd);
+
+    const scaleTd = document.createElement('td');
+    const scaleIn = document.createElement('input');
+    scaleIn.type = 'number';
+    scaleIn.min = '0.5';
+    scaleIn.max = '2.0';
+    scaleIn.step = '0.05';
+    scaleIn.placeholder = '1.0';
+    scaleIn.dataset.field = 'font_scale';
+    scaleIn.setAttribute('aria-label', `${key} font scale`);
+    scaleIn.value = ov.font_scale != null ? String(ov.font_scale) : '';
+    scaleIn.addEventListener('input', updateDirty);
+    scaleTd.append(scaleIn);
+    tr.append(scaleTd);
+
+    const caseTd = document.createElement('td');
+    const caseSel = document.createElement('select');
+    caseSel.dataset.field = 'uppercase';
+    caseSel.setAttribute('aria-label', `${key} uppercase`);
+    caseSel.add(new Option('(default)', ''));
+    caseSel.add(new Option('Uppercase', 'true'));
+    caseSel.add(new Option('Preserve', 'false'));
+    caseSel.value = ov.uppercase === true ? 'true' : ov.uppercase === false ? 'false' : '';
+    caseSel.addEventListener('change', updateDirty);
+    caseTd.append(caseSel);
+    tr.append(caseTd);
+
+    const strokeTd = document.createElement('td');
+    const strokeIn = document.createElement('input');
+    strokeIn.type = 'number';
+    strokeIn.min = '0.0';
+    strokeIn.max = '0.3';
+    strokeIn.step = '0.01';
+    strokeIn.placeholder = '0.07';
+    strokeIn.dataset.field = 'stroke_width';
+    strokeIn.setAttribute('aria-label', `${key} stroke width`);
+    strokeIn.value = ov.stroke_width != null ? String(ov.stroke_width) : '';
+    strokeIn.addEventListener('input', updateDirty);
+    strokeTd.append(strokeIn);
+    tr.append(strokeTd);
+
+    const textTd = document.createElement('td');
+    textTd.append(makeColorCell(key, 'text_color', ov.text_color));
+    tr.append(textTd);
+
+    const outlineTd = document.createElement('td');
+    outlineTd.append(makeColorCell(key, 'stroke_color', ov.stroke_color));
+    tr.append(outlineTd);
+
+    tbody.append(tr);
+  }
+}
+
+function readStyleMap(tableId, keys) {
+  const tbody = $(tableId)?.querySelector('tbody');
+  const out = {};
+  if (!tbody) {
+    return out;
+  }
+  for (const key of keys) {
+    const tr = tbody.querySelector(`tr[data-key="${key}"]`);
+    if (!tr) {
+      continue;
+    }
+    const font = tr.querySelector('select[data-field="font"]')?.value || null;
+    const scaleRaw = tr.querySelector('input[data-field="font_scale"]')?.value.trim() ?? '';
+    const font_scale = scaleRaw === '' ? null : parseFloat(scaleRaw);
+    const caseRaw = tr.querySelector('select[data-field="uppercase"]')?.value ?? '';
+    const uppercase = caseRaw === 'true' ? true : caseRaw === 'false' ? false : null;
+    const strokeRaw = tr.querySelector('input[data-field="stroke_width"]')?.value.trim() ?? '';
+    const stroke_width = strokeRaw === '' ? null : parseFloat(strokeRaw);
+    const textPicker = tr.querySelector('input[data-field="text_color"]');
+    const text_color = textPicker?.dataset.set === '1' ? hexToRgb(textPicker.value) : null;
+    const strokePicker = tr.querySelector('input[data-field="stroke_color"]');
+    const stroke_color = strokePicker?.dataset.set === '1' ? hexToRgb(strokePicker.value) : null;
+
+    out[key] = {
+      font,
+      font_scale,
+      uppercase,
+      text_color,
+      stroke_color,
+      stroke_width,
+    };
+  }
+  return out;
 }
 
 function renderFields(view, force) {
@@ -691,6 +943,19 @@ function validateChanges(changes) {
       return [key, `${label} must be ${shape} from ${fmt(min)} to ${fmt(max)}.`];
     }
   }
+  for (const key of ['region_styles', 'role_styles']) {
+    if (!(key in changes)) {
+      continue;
+    }
+    for (const [name, ov] of Object.entries(changes[key] || {})) {
+      if (ov.font_scale != null && (!Number.isFinite(ov.font_scale) || ov.font_scale < 0.5 || ov.font_scale > 2.0)) {
+        return [key, `${name} font_scale must be between 0.5 and 2.0.`];
+      }
+      if (ov.stroke_width != null && (!Number.isFinite(ov.stroke_width) || ov.stroke_width < 0.0 || ov.stroke_width > 0.3)) {
+        return [key, `${name} stroke_width must be between 0.0 and 0.3.`];
+      }
+    }
+  }
   return null;
 }
 
@@ -773,8 +1038,11 @@ for (const key of KEYS) {
     }
     updateDirty();
   };
-  $(key).addEventListener('input', onEdit);
-  $(key).addEventListener('change', onEdit);
+  const target = $(key) || $(`table-${key}`);
+  if (target) {
+    target.addEventListener('input', onEdit);
+    target.addEventListener('change', onEdit);
+  }
 }
 
 $('btn-clear-api-key').addEventListener('click', () => {

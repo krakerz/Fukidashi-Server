@@ -26,21 +26,44 @@ const IMAGENET_MEAN: [f32; 3] = [0.485, 0.456, 0.406];
 const IMAGENET_STD: [f32; 3] = [0.229, 0.224, 0.225];
 
 /// Semantic role of a detected text region.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegionRole {
     Dialogue,
     Narration,
     Sfx,
     Sign,
+    SystemUi,
+    Credit,
 }
 
 impl RegionRole {
-    const ALL: [Self; 4] = [Self::Dialogue, Self::Narration, Self::Sfx, Self::Sign];
+    /// All roles in ONNX logit column order (v1 models emit the first 4; v2 models emit all 6).
+    pub const ALL: [Self; 6] = [
+        Self::Dialogue,
+        Self::Narration,
+        Self::Sfx,
+        Self::Sign,
+        Self::SystemUi,
+        Self::Credit,
+    ];
+
+    /// Snake-case identifier matching config and JSON serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dialogue => "dialogue",
+            Self::Narration => "narration",
+            Self::Sfx => "sfx",
+            Self::Sign => "sign",
+            Self::SystemUi => "system_ui",
+            Self::Credit => "credit",
+        }
+    }
 }
 
 /// Visual lettering style of a detected text region.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RegionStyle {
     Regular,
@@ -48,16 +71,35 @@ pub enum RegionStyle {
     Thought,
     Narration,
     BrushSfx,
+    Whisper,
+    Handwritten,
 }
 
 impl RegionStyle {
-    const ALL: [Self; 5] = [
+    /// All styles in ONNX logit column order (v1 models emit the first 5; v2 models emit all 7).
+    pub const ALL: [Self; 7] = [
         Self::Regular,
         Self::Shout,
         Self::Thought,
         Self::Narration,
         Self::BrushSfx,
+        Self::Whisper,
+        Self::Handwritten,
     ];
+
+    /// Snake-case identifier matching config and JSON serialization.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Shout => "shout",
+            Self::Thought => "thought",
+            Self::Narration => "narration",
+            Self::BrushSfx => "brush_sfx",
+            Self::Whisper => "whisper",
+            Self::Handwritten => "handwritten",
+        }
+    }
 }
 
 /// Crop-level split prediction for merged multi-bubble regions.
@@ -150,22 +192,31 @@ impl OnnxRegionClassifier {
 
         let (role_shape, role_logits) = outputs["role_logits"].try_extract_tensor::<f32>()?;
         let role_cols = usize::try_from(*role_shape.last().unwrap_or(&0)).unwrap_or(0);
-        if role_cols != RegionRole::ALL.len() || role_logits.len() < n * role_cols {
+        if (role_cols != 4 && role_cols != RegionRole::ALL.len())
+            || role_logits.len() < n * role_cols
+        {
             anyhow::bail!(
                 "unexpected role_logits shape {role_shape:?} (len {})",
                 role_logits.len()
             );
         }
+        let role_classes = &RegionRole::ALL[..role_cols];
 
-        let style_slice = extract_head_logits(&outputs, "style_logits", n, RegionStyle::ALL.len());
-        let split_slice = extract_head_logits(&outputs, "split_logits", n, RegionSplit::ALL.len());
-        let placement_slice =
-            extract_head_logits(&outputs, "placement_logits", n, RegionPlacement::ALL.len());
+        let style_slice =
+            extract_head_logits_any(&outputs, "style_logits", n, &[5, RegionStyle::ALL.len()]);
+        let split_slice =
+            extract_head_logits_any(&outputs, "split_logits", n, &[RegionSplit::ALL.len()]);
+        let placement_slice = extract_head_logits_any(
+            &outputs,
+            "placement_logits",
+            n,
+            &[RegionPlacement::ALL.len()],
+        );
 
         let mut results = Vec::with_capacity(n);
         for i in 0..n {
             let r_logits = &role_logits[i * role_cols..(i + 1) * role_cols];
-            let (role, role_conf) = pick_class(&RegionRole::ALL, r_logits, self.min_conf);
+            let (role, role_conf) = pick_class(role_classes, r_logits, self.min_conf);
             let (style, style_conf) =
                 pick_optional_head(&RegionStyle::ALL, style_slice, i, self.min_conf);
             let (split, split_conf) =
@@ -188,32 +239,33 @@ impl OnnxRegionClassifier {
     }
 }
 
-fn extract_head_logits<'a>(
+fn extract_head_logits_any<'a>(
     outputs: &'a ort::session::SessionOutputs<'_>,
     name: &str,
     n: usize,
-    cols_expected: usize,
-) -> Option<&'a [f32]> {
+    allowed_cols: &[usize],
+) -> Option<(usize, &'a [f32])> {
     outputs
         .get(name)
         .and_then(|v| v.try_extract_tensor::<f32>().ok())
         .and_then(|(shape, logits)| {
             let cols = usize::try_from(*shape.last().unwrap_or(&0)).unwrap_or(0);
-            (cols == cols_expected && logits.len() >= n * cols).then_some(logits)
+            (allowed_cols.contains(&cols) && logits.len() >= n * cols).then_some((cols, logits))
         })
 }
 
 fn pick_optional_head<T: Copy>(
     classes: &[T],
-    slice: Option<&[f32]>,
+    slice: Option<(usize, &[f32])>,
     row: usize,
     min_conf: f32,
 ) -> (Option<T>, f32) {
     match slice {
-        Some(logits) => {
-            let cols = classes.len();
-            pick_class(classes, &logits[row * cols..(row + 1) * cols], min_conf)
-        }
+        Some((cols, logits)) => pick_class(
+            &classes[..cols],
+            &logits[row * cols..(row + 1) * cols],
+            min_conf,
+        ),
         None => (None, 0.0),
     }
 }
@@ -360,13 +412,17 @@ mod tests {
         assert!((sum - 1.0).abs() < 1e-5);
         assert!(probs[0] > probs[1] && probs[1] > probs[2]);
 
-        // Above threshold -> Some
-        let (role, conf) = pick_class(&RegionRole::ALL, &[5.0, 0.0, 0.0, 0.0], 0.55);
+        // Above threshold -> Some (6-class v2 and 4-class v1)
+        let (role, conf) = pick_class(&RegionRole::ALL, &[5.0, 0.0, 0.0, 0.0, 0.0, 0.0], 0.55);
         assert_eq!(role, Some(RegionRole::Dialogue));
-        assert!(conf > 0.95);
+        assert!(conf > 0.90);
+
+        let (role_v1, conf_v1) = pick_class(&RegionRole::ALL[..4], &[5.0, 0.0, 0.0, 0.0], 0.55);
+        assert_eq!(role_v1, Some(RegionRole::Dialogue));
+        assert!(conf_v1 > 0.95);
 
         // Uniform logits -> 0.25 < 0.55 -> None
-        let (role, conf) = pick_class(&RegionRole::ALL, &[1.0, 1.0, 1.0, 1.0], 0.55);
+        let (role, conf) = pick_class(&RegionRole::ALL[..4], &[1.0, 1.0, 1.0, 1.0], 0.55);
         assert_eq!(role, None);
         assert!((conf - 0.25).abs() < 1e-5);
     }

@@ -303,6 +303,7 @@ async fn serve(
     }
     let translate_client = crate::translate::http_client()?;
     let fonts = FontStore::new(&config.models_dir, translate_client.clone());
+    let region_behavior = settings.region_behavior_shared();
     let jobs = Arc::new(Jobs::with_render(
         engine,
         inpainter,
@@ -315,6 +316,7 @@ async fn serve(
             flat_bubble_cleanup: settings.flat_bubble_cleanup_shared(),
             render_cache: settings.render_cache_shared(),
             render_ahead: settings.render_ahead_shared(),
+            region_behavior: Arc::clone(&region_behavior),
             ..JobsConfig::default()
         },
         lrr::http_client()?,
@@ -322,7 +324,8 @@ async fn serve(
             typesetter: Arc::new(
                 LayoutTypesetter::new()
                     .with_font_store(Arc::clone(&fonts))
-                    .with_tuning(Arc::clone(&layout)),
+                    .with_tuning(Arc::clone(&layout))
+                    .with_behavior(region_behavior),
             ),
             fonts: Some(fonts),
             client: translate_client,

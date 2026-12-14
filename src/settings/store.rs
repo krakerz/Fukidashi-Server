@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -5,15 +6,18 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Deserializer};
-use toml_edit::{Array, DocumentMut};
+use toml_edit::{Array, DocumentMut, Item, Table};
 
 use crate::api::ApiError;
 use crate::config::{Config, Device, FileConfig, normalize_lrr_list};
+use crate::engine::classify::{RegionRole, RegionStyle};
 use crate::engine::inpaint::MAX_EXTRA_DILATE;
 use crate::fs_util;
 use crate::jobs::MAX_RENDER_AHEAD;
 use crate::layout::{self, check_f32, check_int};
 use crate::lrr;
+use crate::render::behavior::{RolePolicyOverride, StyleOverride};
+use crate::render::fonts;
 use crate::translate::{BackendKind, PromptStyle, Secret, lang};
 
 /// Largest accepted `cache_max_mb` (1 PiB).
@@ -85,6 +89,9 @@ pub(super) struct SettingsUpdate {
     pub(super) text_art_max_factor: Option<f32>,
     pub(super) text_font_size_aware: Option<bool>,
     pub(super) text_fill_bubble: Option<bool>,
+    pub(super) region_roles: Option<BTreeMap<RegionRole, RolePolicyOverride>>,
+    pub(super) region_styles: Option<BTreeMap<RegionStyle, StyleOverride>>,
+    pub(super) role_styles: Option<BTreeMap<RegionRole, StyleOverride>>,
 }
 
 impl SettingsUpdate {
@@ -193,6 +200,16 @@ impl SettingsUpdate {
             bail!("render_ahead must be between 0 (off) and {MAX_RENDER_AHEAD}");
         }
         self.check_layout()?;
+        if let Some(styles) = &mut self.region_styles {
+            for (style, ov) in styles.iter_mut() {
+                validate_style_override(style.as_str(), ov)?;
+            }
+        }
+        if let Some(role_styles) = &mut self.role_styles {
+            for (role, ov) in role_styles.iter_mut() {
+                validate_style_override(role.as_str(), ov)?;
+            }
+        }
         for (name, value) in [
             ("openai_base_url", &mut self.openai_base_url),
             ("openai_model", &mut self.openai_model),
@@ -251,6 +268,118 @@ pub(super) fn write_file(file: &Path, update: &SettingsUpdate) -> Result<(), Api
 /// A float for the file, rounded to 3 decimals so 0.65 is not written as 0.6499999761581421.
 fn float_value(v: f32) -> f64 {
     (f64::from(v) * 1000.0).round() / 1000.0
+}
+
+fn validate_style_override(name: &str, ov: &mut StyleOverride) -> Result<()> {
+    if let Some(font) = &mut ov.font {
+        let trimmed = font.trim();
+        if trimmed.is_empty() {
+            ov.font = None;
+        } else {
+            if fonts::info(trimmed).is_none() {
+                bail!("{name}.font `{trimmed}` is not a known font");
+            }
+            *font = trimmed.to_owned();
+        }
+    }
+    if let Some(scale) = ov.font_scale
+        && (!scale.is_finite() || !(0.5..=2.0).contains(&scale))
+    {
+        bail!("{name}.font_scale must be between 0.5 and 2.0");
+    }
+    if let Some(width) = ov.stroke_width
+        && (!width.is_finite() || !(0.0..=0.3).contains(&width))
+    {
+        bail!("{name}.stroke_width must be between 0.0 and 0.3");
+    }
+    Ok(())
+}
+
+fn rgb_array(rgb: [u8; 3]) -> Array {
+    rgb.into_iter().map(i64::from).collect()
+}
+
+fn write_role_policies(
+    doc: &mut DocumentMut,
+    section: &str,
+    roles: &BTreeMap<RegionRole, RolePolicyOverride>,
+) {
+    doc.remove(section);
+    let mut parent = Table::new();
+    parent.set_implicit(true);
+    for (role, ov) in roles {
+        let mut entry = Table::new();
+        if let Some(v) = ov.translate {
+            entry["translate"] = toml_edit::value(v);
+        }
+        if let Some(v) = ov.clean {
+            entry["clean"] = toml_edit::value(v);
+        }
+        if let Some(v) = ov.typeset {
+            entry["typeset"] = toml_edit::value(v);
+        }
+        if !entry.is_empty() {
+            parent[role.as_str()] = Item::Table(entry);
+        }
+    }
+    if !parent.is_empty() {
+        doc[section] = Item::Table(parent);
+    }
+}
+
+fn write_style_overrides<K>(
+    doc: &mut DocumentMut,
+    section: &str,
+    styles: &BTreeMap<K, StyleOverride>,
+) where
+    K: Ord + Copy + AsStrKey,
+{
+    doc.remove(section);
+    let mut parent = Table::new();
+    parent.set_implicit(true);
+    for (key, ov) in styles {
+        let mut entry = Table::new();
+        if let Some(ref f) = ov.font {
+            entry["font"] = toml_edit::value(f.as_str());
+        }
+        if let Some(s) = ov.font_scale {
+            entry["font_scale"] = toml_edit::value(float_value(s));
+        }
+        if let Some(u) = ov.uppercase {
+            entry["uppercase"] = toml_edit::value(u);
+        }
+        if let Some(c) = ov.text_color {
+            entry["text_color"] = toml_edit::value(rgb_array(c));
+        }
+        if let Some(c) = ov.stroke_color {
+            entry["stroke_color"] = toml_edit::value(rgb_array(c));
+        }
+        if let Some(w) = ov.stroke_width {
+            entry["stroke_width"] = toml_edit::value(float_value(w));
+        }
+        if !entry.is_empty() {
+            parent[key.as_str_key()] = Item::Table(entry);
+        }
+    }
+    if !parent.is_empty() {
+        doc[section] = Item::Table(parent);
+    }
+}
+
+trait AsStrKey {
+    fn as_str_key(&self) -> &'static str;
+}
+
+impl AsStrKey for RegionRole {
+    fn as_str_key(&self) -> &'static str {
+        self.as_str()
+    }
+}
+
+impl AsStrKey for RegionStyle {
+    fn as_str_key(&self) -> &'static str {
+        self.as_str()
+    }
 }
 
 /// Sets the keys of `update` in the `config.toml` text, keeping comments and other keys.
@@ -412,6 +541,15 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(list) = &update.allowed_lrr_servers {
         let array: Array = list.iter().map(String::as_str).collect();
         doc["allowed_lrr_servers"] = toml_edit::value(array);
+    }
+    if let Some(roles) = &update.region_roles {
+        write_role_policies(&mut doc, "region_roles", roles);
+    }
+    if let Some(styles) = &update.region_styles {
+        write_style_overrides(&mut doc, "region_styles", styles);
+    }
+    if let Some(role_styles) = &update.role_styles {
+        write_style_overrides(&mut doc, "role_styles", role_styles);
     }
     let out = doc.to_string();
     Config::default()

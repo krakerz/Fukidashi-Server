@@ -802,6 +802,87 @@
               </div>
             </details>
           </section>
+
+          <!-- Region Classifier Behavior -->
+          <section class="card card-wide" aria-labelledby="h-region-behavior">
+            <div class="card-head">
+              <div class="card-title">
+                <span class="icon-box">
+                  <svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/></svg>
+                </span>
+                <div>
+                  <h2 id="h-region-behavior">Region Behavior</h2>
+                  <p class="card-sub">Per-role pipeline toggles and per-style typesetting overrides (applied live when the region classifier is active).</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="field" id="field-region_roles">
+              <div class="field-head">
+                <label>Role pipeline policies</label>
+              </div>
+              <p class="hint">Choose which stages run for each classified region role.</p>
+              <div class="behavior-table-wrap">
+                <table class="behavior-table" id="table-region_roles">
+                  <thead>
+                    <tr>
+                      <th>Role</th>
+                      <th>Translate</th>
+                      <th>Clean</th>
+                      <th>Typeset</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+
+            <div class="field" id="field-region_styles">
+              <div class="field-head">
+                <label>Style typesetting overrides</label>
+              </div>
+              <p class="hint">Override font, scale (0.5–2.0), casing, stroke width (0.0–0.3), or colours per visual style.</p>
+              <div class="behavior-table-wrap">
+                <table class="behavior-table behavior-style-table" id="table-region_styles">
+                  <thead>
+                    <tr>
+                      <th>Style</th>
+                      <th>Font</th>
+                      <th>Scale</th>
+                      <th>Case</th>
+                      <th>Stroke</th>
+                      <th>Text</th>
+                      <th>Outline</th>
+                    </tr>
+                  </thead>
+                  <tbody></tbody>
+                </table>
+              </div>
+            </div>
+
+            <details class="advanced">
+              <summary>Per-role style overrides</summary>
+              <div class="field" id="field-role_styles">
+                <p class="hint">Optional style overrides applied by role before visual style overrides.</p>
+                <div class="behavior-table-wrap">
+                  <table class="behavior-table behavior-style-table" id="table-role_styles">
+                    <thead>
+                      <tr>
+                        <th>Role</th>
+                        <th>Font</th>
+                        <th>Scale</th>
+                        <th>Case</th>
+                        <th>Stroke</th>
+                        <th>Text</th>
+                        <th>Outline</th>
+                      </tr>
+                    </thead>
+                    <tbody></tbody>
+                  </table>
+                </div>
+              </div>
+            </details>
+          </section>
         </div>
       </div>
 

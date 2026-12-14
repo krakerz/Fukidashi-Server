@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
-use super::render::{FocusGuard, client_texts, compose_page, target_lang};
+use super::render::{FocusGuard, client_texts, compose_page_with_behavior, target_lang};
 use super::types::{
     CleanError, ImageOutput, ImageParts, ImageRenderWait, ImageRequest, ImageWait, RenderError,
     Rendered,
@@ -493,11 +493,17 @@ impl Inner {
         let split = profile.split_parts;
         let skip_sfx = self.cfg.skip_sfx_inpaint.load(Ordering::Relaxed);
         let flat_bubble_cleanup = self.cfg.flat_bubble_cleanup.load(Ordering::Relaxed);
+        let behavior = self
+            .cfg
+            .region_behavior
+            .read()
+            .expect("region_behavior lock poisoned")
+            .clone();
         let (work_page, work_texts) = (Arc::clone(page), texts.clone());
         let start = Instant::now();
         let out = Self::with_image_bytes(bytes, move |original| {
             Ok::<_, CleanError>(
-                compose_page(
+                compose_page_with_behavior(
                     inpainter.as_ref(),
                     typesetter.as_ref(),
                     &original,
@@ -509,6 +515,7 @@ impl Inner {
                     skip_sfx,
                     flat_bubble_cleanup,
                     split,
+                    &behavior,
                 )
                 .and_then(|composed| {
                     let crops = region_crops(&composed.page.0, &composed.cleaned, &composed.page.1)

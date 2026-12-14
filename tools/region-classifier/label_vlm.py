@@ -18,24 +18,28 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
-ROLES = ("dialogue", "narration", "sfx", "sign")
-STYLES = ("regular", "shout", "thought", "narration", "brush_sfx")
+ROLES = ("dialogue", "narration", "sfx", "sign", "system_ui", "credit")
+STYLES = ("regular", "shout", "thought", "narration", "brush_sfx", "whisper", "handwritten")
 SPLITS = ("single", "split_v", "split_h")
 PLACEMENTS = ("inside_bubble", "leaked_or_clipped", "borderless")
 
-SYSTEM_PROMPT = """You classify manga text region crops (shown with 1.5x surrounding context).
+SYSTEM_PROMPT = """You classify manga/manhwa text region crops (shown with 1.5x surrounding context).
 Return ONLY a single strict JSON object with keys:
-- "role": one of "dialogue", "narration", "sfx", "sign"
-  * dialogue: character speech or thought inside/near a speech or thought bubble
+- "role": one of "dialogue", "narration", "sfx", "sign", "system_ui", "credit"
+  * dialogue: character speech, thought, or whisper inside/near a speech or thought bubble
   * narration: narrator/caption box (usually rectangular box or borderless narrator text)
   * sfx: sound effect / onomatopoeia drawn on the artwork
-  * sign: environmental text (shop signs, posters, labels, UI, book titles)
-- "style": one of "regular", "shout", "thought", "narration", "brush_sfx"
+  * sign: environmental text (shop signs, posters, labels, clocks, plaques, chapter titles)
+  * system_ui: ornate RPG/isekai status window, skill popup, quest/stat/location UI box
+  * credit: scanlation credit/recruitment banner, site watermark/URL (e.g. ASURASCANS.COM), page number
+- "style": one of "regular", "shout", "thought", "narration", "brush_sfx", "whisper", "handwritten"
   * regular: normal speech bubble / standard dialogue lettering
   * shout: spiky/jagged bubble, bold/large emphatic lettering, screaming
-  * thought: cloudy/dashed/trailing thought bubble or internal monologue
-  * narration: caption box / narrator style
+  * thought: cloudy/dashed/spiky-halo thought bubble or internal monologue
+  * narration: caption box / narrator / system UI style
   * brush_sfx: stylized, hand-drawn, or brush-stroke SFX / expressive lettering
+  * whisper: wavy/dashed bubble, tiny quiet/muttered text inside an oversized bubble
+  * handwritten: casual/handwritten small floating aside, chuckles/murmurs outside a bubble
 - "split": one of "single", "split_v", "split_h"
   * single: one cohesive text block / single bubble
   * split_v: 2+ side-by-side (left/right) distinct bubbles or vertical columns merged together
@@ -136,6 +140,20 @@ def call_vlm(
     split = parsed.get("split", "single")
     placement = parsed.get("placement", "inside_bubble")
     conf_raw = parsed.get("confidence", 0.0)
+
+    # Normalize common VLM slips where a style/placement value is put in "role".
+    if role in ("shout", "thought", "whisper", "handwritten"):
+        if style not in STYLES or style == "regular":
+            style = role
+        role = "dialogue"
+    elif role == "brush_sfx":
+        if style not in STYLES or style == "regular":
+            style = "brush_sfx"
+        role = "sfx"
+    elif role == "borderless":
+        if placement not in PLACEMENTS or placement == "inside_bubble":
+            placement = "borderless"
+        role = "sfx" if style == "brush_sfx" else ("narration" if style == "narration" else "dialogue")
 
     if role not in ROLES:
         raise ValueError(f"Invalid role {role!r} (expected one of {ROLES})")

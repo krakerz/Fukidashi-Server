@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.14.0] — 2026-12-14
+
+### Added
+- `system_ui` and `credit` region roles plus `whisper` and `handwritten` styles in the region classifier (with v1 ONNX model compatibility).
+- Configurable `[region_roles.*]`, `[region_styles.*]`, and `[role_styles.*]` overrides in `config.toml` to control per-class translation, cleaning, and typesetting style.
+- Progress bar, page count, pre-OCR hash resume, and `--workers` concurrency in `tools/region-classifier/dump_crops.py`.
+
 ## [0.13.0] — 2026-12-14
 
 ### Added

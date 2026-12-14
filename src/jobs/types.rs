@@ -1,8 +1,8 @@
 //! Public types for the job scheduler.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize};
+use std::sync::{Arc, RwLock};
 
 use serde::Serialize;
 
@@ -10,7 +10,9 @@ use crate::engine::PageResult;
 use crate::engine::inpaint::{DEFAULT_EXTRA_DILATE, Patch};
 use crate::lrr::LrrError;
 use crate::render::fonts::FontStore;
-use crate::render::{LayoutTypesetter, Part, RenderProfile, TranslatorSource, Typesetter};
+use crate::render::{
+    LayoutTypesetter, Part, RegionBehavior, RenderProfile, TranslatorSource, Typesetter,
+};
 use crate::translate::{BackendKind, TranslateError};
 
 /// Default for [`JobsConfig::render_ahead`].
@@ -37,6 +39,8 @@ pub struct JobsConfig {
     pub render_cache: Arc<AtomicBool>,
     /// Pages rendered ahead of the one being read, 0 = off (live setting).
     pub render_ahead: Arc<AtomicUsize>,
+    /// Per-role pipeline toggles and per-style typesetting overrides.
+    pub region_behavior: Arc<RwLock<RegionBehavior>>,
 }
 
 impl Default for JobsConfig {
@@ -50,6 +54,7 @@ impl Default for JobsConfig {
             flat_bubble_cleanup: Arc::new(AtomicBool::new(true)),
             render_cache: Arc::new(AtomicBool::new(true)),
             render_ahead: Arc::new(AtomicUsize::new(DEFAULT_RENDER_AHEAD)),
+            region_behavior: Arc::new(RwLock::new(RegionBehavior::default())),
         }
     }
 }
