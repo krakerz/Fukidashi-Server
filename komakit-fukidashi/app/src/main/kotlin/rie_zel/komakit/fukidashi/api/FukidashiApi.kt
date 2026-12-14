@@ -77,6 +77,7 @@ interface FukidashiApi {
         rendered: Boolean,
         context: String?,
         deadline: Long,
+        force: Boolean = false,
     ): ImageTranslateResult
 }
 
@@ -134,8 +135,9 @@ class FukidashiClient(
         rendered: Boolean,
         context: String?,
         deadline: Long,
+        force: Boolean,
     ): ImageTranslateResult {
-        var reply = postTranslate(baseUrl, bytes, mime, profile, clean, rendered, context, deadline)
+        var reply = postTranslate(baseUrl, bytes, mime, profile, clean, rendered, context, deadline, force)
         var imageId: String? = null
         var position: Int? = null
         var reposted = false
@@ -156,7 +158,7 @@ class FukidashiClient(
                 reply.code == 404 && imageId != null && !reposted && errorCode(reply) == "image_not_found" -> {
                     // Evicted or the server restarted: upload once more.
                     reposted = true
-                    reply = postTranslate(baseUrl, bytes, mime, profile, clean, rendered, context, deadline)
+                    reply = postTranslate(baseUrl, bytes, mime, profile, clean, rendered, context, deadline, force)
                 }
 
                 else -> throw apiError(reply)
@@ -179,6 +181,7 @@ class FukidashiClient(
         rendered: Boolean,
         context: String?,
         deadline: Long,
+        force: Boolean,
     ): Reply {
         val base = url(baseUrl, "v1/images/translate")
         val body = MultipartBody.Builder()
@@ -193,7 +196,10 @@ class FukidashiClient(
             val url = base.build().newBuilder()
                 .addQueryParameter("wait", maxOf(waitSeconds(deadline), 0).toString())
                 .addQueryParameter("clean", if (clean) "1" else "0")
-                .apply { if (rendered) addQueryParameter("rendered", "1") }
+                .apply {
+                    if (rendered) addQueryParameter("rendered", "1")
+                    if (force) addQueryParameter("force", "1")
+                }
                 .build()
             Request.Builder().url(url).post(body).build()
         }

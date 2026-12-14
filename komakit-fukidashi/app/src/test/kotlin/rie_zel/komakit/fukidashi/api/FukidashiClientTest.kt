@@ -67,6 +67,7 @@ class FukidashiClientTest {
         request.url.queryParameter("wait") shouldBe "25"
         request.url.queryParameter("clean") shouldBe "1"
         request.url.queryParameter("rendered") shouldBe "1"
+        request.url.queryParameter("force") shouldBe null
         val body = request.body!!.utf8()
         body shouldContain "name=\"image\""
         body shouldContain "name=\"render\""
@@ -74,6 +75,14 @@ class FukidashiClientTest {
         body shouldNotContain "name=\"clean\""
         body shouldNotContain "name=\"rendered\""
         body shouldNotContain "name=\"context\""
+    }
+
+    @Test
+    fun `force true sends force=1 on upload`() = runBlocking<Unit> {
+        reply(200, page())
+        client.translateImage(base, byteArrayOf(1), "image/png", null, clean = true, rendered = false, context = null, deadline = now + 60_000, force = true)
+        val request = server.takeRequest()
+        request.url.queryParameter("force") shouldBe "1"
     }
 
     @Test

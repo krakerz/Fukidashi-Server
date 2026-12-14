@@ -82,15 +82,22 @@ class FukidashiOverlay(
         val base = "$CACHE_FORMAT|${ResultCache.sha256Hex(bytes)}|${cfg.cacheKey()}"
         val keyBase = if (versionSegment != null) "$base|$versionSegment" else base
         val rebuild = { result: ImageTranslateResult -> pageOf(page, result, cfg) }
-        cache.get("$keyBase|$MODE_TRANSLATE", rebuild)?.let { return remember(page, it) }
+        if (page.forceRefresh) {
+            cache.evict("$keyBase|$MODE_TRANSLATE")
+            cache.evict("$keyBase|$MODE_OCR")
+        } else {
+            cache.get("$keyBase|$MODE_TRANSLATE", rebuild)?.let { return remember(page, it) }
+        }
 
         if (health == null) {
-            cache.get("$keyBase|$MODE_OCR", rebuild)?.let { return remember(page, it) }
+            if (!page.forceRefresh) {
+                cache.get("$keyBase|$MODE_OCR", rebuild)?.let { return remember(page, it) }
+            }
             throw healthError!!
         }
 
         val translate = health.imageTranslate
-        if (!translate) {
+        if (!translate && !page.forceRefresh) {
             cache.get("$keyBase|$MODE_OCR", rebuild)?.let { return remember(page, it) }
         }
 
@@ -135,6 +142,7 @@ class FukidashiOverlay(
             rendered = rendered,
             context = context,
             deadline = clock() + DEADLINE_MS,
+            force = page.forceRefresh,
         )
     }
 

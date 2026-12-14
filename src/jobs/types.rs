@@ -276,6 +276,8 @@ pub struct ImageRequest {
     pub profile: Arc<RenderProfile>,
     /// Source text of the previous page, for the translator.
     pub context: Option<String>,
+    /// Bypass memoised and disk-cached translation and render results.
+    pub force: bool,
 }
 
 /// The answer for one uploaded image.

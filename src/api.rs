@@ -828,6 +828,7 @@ async fn translate_image(
                 bytes: image.to_vec(),
                 profile,
                 context,
+                force: q.force(),
             },
             q.image_parts(),
             q.wait(),

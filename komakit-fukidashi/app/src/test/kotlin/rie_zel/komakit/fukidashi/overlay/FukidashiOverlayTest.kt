@@ -37,6 +37,7 @@ class FukidashiOverlayTest {
         var ocrCalls = 0
         val contexts = mutableListOf<String?>()
         val renderedFlags = mutableListOf<Boolean>()
+        val forceFlags = mutableListOf<Boolean>()
         var failRenderedWith: FukidashiException? = null
 
         override suspend fun health(baseUrl: String): Health {
@@ -59,10 +60,12 @@ class FukidashiOverlayTest {
             rendered: Boolean,
             context: String?,
             deadline: Long,
+            force: Boolean,
         ): ImageTranslateResult {
             translateCalls++
             contexts += context
             renderedFlags += rendered
+            forceFlags += force
             if (rendered) failRenderedWith?.let { throw it }
             return ImageTranslateResult(
                 w = 100,
@@ -208,5 +211,20 @@ class FukidashiOverlayTest {
         api.translateCalls shouldBe 1
 
         shouldThrow<FukidashiException> { overlay.run(2, marker = 8) }
+    }
+
+    @Test
+    fun `forceRefresh bypasses local cache and passes force to the server`() = runTest {
+        val overlay = overlay()
+        overlay.run(1, marker = 4)
+        api.translateCalls shouldBe 1
+        api.forceFlags shouldBe listOf(false)
+
+        overlay.processPage(ctx(1).copy(forceRefresh = true), Bytes(byteArrayOf(4)))
+        api.translateCalls shouldBe 2
+        api.forceFlags shouldBe listOf(false, true)
+
+        overlay.run(1, marker = 4)
+        api.translateCalls shouldBe 2
     }
 }

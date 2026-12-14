@@ -73,4 +73,16 @@ class ResultCacheTest {
 
         ResultCache(File(dir, "missing")).clear()
     }
+
+    @Test
+    fun `evict drops one key from memory and disk without touching others`() {
+        val cache = ResultCache(dir)
+        cache.put("a", response("a"), CachedPage(OverlayResult(), "a"))
+        cache.put("b", response("b"), CachedPage(OverlayResult(), "b"))
+
+        cache.evict("a")
+        cache.get("a", rebuild) shouldBe null
+        ResultCache(dir).get("a", rebuild) shouldBe null
+        cache.get("b", rebuild)?.sourceText shouldBe "b"
+    }
 }

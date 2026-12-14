@@ -1729,3 +1729,23 @@ async fn image_translate_holds_while_paused_unless_cached() {
     let (status, _) = upload(&t, "?wait=10", &image, &render).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn image_translate_force_bypasses_cached_translation() {
+    let (llm_url, llm) = start_llm().await;
+    let t = render_app(Some(Arc::new(WhiteInpainter::default())));
+    let image = page_png(200, 120);
+    let render = profile(&llm_url);
+
+    let (status, _) = upload(&t, "?wait=10", &image, &render).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+    let (status, _) = upload(&t, "?wait=10", &image, &render).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 1);
+
+    let (status, _) = upload(&t, "?wait=10&force=1", &image, &render).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(llm.calls.load(Ordering::SeqCst), 2);
+}
