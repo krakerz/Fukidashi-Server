@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.15.0] — 2026-12-14
+
+### Added
+- `prefetch_chapter` setting and `ReadingSessionHook` chapter-scoped request cancellation in the KomaKit Fukidashi plugin.
+
 ## [0.14.1] — 2026-12-14
 
 ### Fixed

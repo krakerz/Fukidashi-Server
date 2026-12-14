@@ -33,6 +33,7 @@ data class FukidashiConfig(
     val look: Look = Look.SERVER,
     val cleanPatches: Boolean = true,
     val eraseText: Boolean = true,
+    val prefetchChapter: Boolean = false,
 ) {
     /**
      * The part of the cache key that depends on settings. Not the server address (the same page
@@ -98,6 +99,7 @@ data class FukidashiConfig(
                 look = Look.fromWire(str(FukidashiSettings.KEY_LOOK)),
                 cleanPatches = bool(FukidashiSettings.KEY_CLEAN_PATCHES, true),
                 eraseText = bool(FukidashiSettings.KEY_ERASE_TEXT, true),
+                prefetchChapter = bool(FukidashiSettings.KEY_PREFETCH_CHAPTER, false),
             )
         }
     }
@@ -196,6 +198,12 @@ class FukidashiSettings(
                 summary = "Cover the original text with a flat colour when there is no cleaned background",
                 default = true,
             ),
+            SettingItem.Toggle(
+                key = KEY_PREFETCH_CHAPTER,
+                title = "Prefetch whole chapter",
+                summary = "Pre-translate all pages of the current chapter; cancels when switching chapters",
+                default = false,
+            ),
         ),
     )
 
@@ -216,5 +224,6 @@ class FukidashiSettings(
         const val KEY_LOOK = "look"
         const val KEY_CLEAN_PATCHES = "clean_patches"
         const val KEY_ERASE_TEXT = "erase_text"
+        const val KEY_PREFETCH_CHAPTER = "prefetch_chapter"
     }
 }

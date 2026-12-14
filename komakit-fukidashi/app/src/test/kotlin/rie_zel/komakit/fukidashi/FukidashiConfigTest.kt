@@ -72,12 +72,15 @@ class FukidashiConfigTest {
                 "look" to SettingValue.Str("server"),
                 "clean_patches" to SettingValue.Bool(false),
                 "erase_text" to SettingValue.Str("not a bool"),
+                "prefetch_chapter" to SettingValue.Bool(true),
             ),
         )
         config.serverUrl shouldBe "http://192.168.1.10:8790"
         config.targetLang shouldBe "en"
         config.sourceLang shouldBe "ja"
         config.translator shouldBe "server"
+        config.prefetchChapter shouldBe true
+        config.cacheKey() shouldBe config.copy(prefetchChapter = false).cacheKey()
         config.look shouldBe Look.SERVER
         config.cleanPatches shouldBe false
         config.eraseText shouldBe true

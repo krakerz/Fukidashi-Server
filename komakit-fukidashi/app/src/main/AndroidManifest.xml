@@ -23,7 +23,7 @@
                 android:value="1" />
             <meta-data
                 android:name="rie_zel.komakit.plugin.CAPABILITIES"
-                android:value="reader_overlay,reader_action,settings" />
+                android:value="reader_overlay,reader_action,reading_session,settings" />
             <meta-data
                 android:name="rie_zel.komakit.plugin.CONTENT_TYPES"
                 android:value="manga,webtoon" />

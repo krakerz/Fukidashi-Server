@@ -38,13 +38,23 @@ class FukidashiPlugin(context: Context) : KomaKitPlugin {
     private val client = FukidashiClient(http, AndroidRenderedCropper())
     private val cache = ResultCache(File(context.cacheDir, "fukidashi"))
     private val sourceTexts = SourceTextMemory(SOURCE_TEXT_ENTRIES)
+    private val sessionTracker = ChapterSessionTracker()
 
-    private val overlay = FukidashiOverlay(config, paused, client, cache, sourceTexts, AndroidMaskEncoder())
+    private val overlay = FukidashiOverlay(
+        config,
+        paused,
+        client,
+        cache,
+        sourceTexts,
+        AndroidMaskEncoder(),
+        sessionTracker,
+    )
 
     @OptIn(ProvisionalPluginApi::class)
     override val capabilities = PluginCapabilities(
         readerOverlay = overlay,
         readerAction = TranslateAction(paused),
+        readingSession = sessionTracker,
         settings = FukidashiSettings(config, overlay::invalidateHealth),
     )
 
