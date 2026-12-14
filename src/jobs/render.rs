@@ -116,12 +116,30 @@ pub(super) fn target_lang(
 
 /// The regions to translate: those with text not already in `tgt`, and in bubbles only when
 /// the profile says so.
+#[cfg(test)]
 fn segments(profile: &RenderProfile, page: &PageResult, tgt: &str) -> Vec<Segment> {
+    segments_with_behavior(
+        profile,
+        page,
+        tgt,
+        &crate::render::RegionBehavior::default(),
+        true,
+    )
+}
+
+fn segments_with_behavior(
+    profile: &RenderProfile,
+    page: &PageResult,
+    tgt: &str,
+    behavior: &crate::render::RegionBehavior,
+    skip_sfx: bool,
+) -> Vec<Segment> {
     if page.error.is_some() {
         return Vec::new();
     }
     page.regions
         .iter()
+        .filter(|r| behavior.policy_for(r.role, skip_sfx).translate)
         .filter(|r| !profile.skip_outside_bubbles || r.bubble.is_some())
         .filter(|r| !lang::is_already_target_lang(&r.text, tgt))
         .filter_map(|r| {
@@ -262,7 +280,14 @@ impl Inner {
         context: impl FnOnce() -> Option<String>,
         cached: BTreeMap<usize, String>,
     ) -> Result<Fetched, TranslateError> {
-        let wanted = segments(profile, page, tgt);
+        let behavior = self
+            .cfg
+            .region_behavior
+            .read()
+            .expect("region_behavior lock poisoned")
+            .clone();
+        let skip_sfx = self.cfg.skip_sfx_inpaint.load(Ordering::Relaxed);
+        let wanted = segments_with_behavior(profile, page, tgt, &behavior, skip_sfx);
         let missing: Vec<Segment> = wanted
             .iter()
             .filter(|s| !cached.contains_key(&s.id))
@@ -443,9 +468,15 @@ impl Inner {
         let split = profile.split_parts;
         let work_page = Arc::clone(&page);
         let work_lang = tgt.clone();
+        let behavior = self
+            .cfg
+            .region_behavior
+            .read()
+            .expect("region_behavior lock poisoned")
+            .clone();
         let bytes = self
             .with_page_image(snap.source, &snap.url, move |original| {
-                Ok(render_image(
+                Ok(render_image_with_behavior(
                     inpainter.as_ref(),
                     typesetter.as_ref(),
                     &original,
@@ -458,6 +489,7 @@ impl Inner {
                     flat_bubble_cleanup,
                     split,
                     format,
+                    &behavior,
                 ))
             })
             .await??;
@@ -648,6 +680,7 @@ pub(super) struct Composed {
 }
 
 /// Clean (every region with a mask, forced), leftover pass, typeset, encode.
+#[cfg_attr(not(test), expect(dead_code, reason = "used by unit tests"))]
 #[expect(clippy::too_many_arguments, reason = "one pure pipeline step")]
 fn render_image(
     inpainter: &dyn Inpainter,
@@ -663,7 +696,7 @@ fn render_image(
     split: bool,
     format: ImageFormat,
 ) -> Result<Vec<u8>, RenderError> {
-    let composed = compose_page(
+    render_image_with_behavior(
         inpainter,
         typesetter,
         original,
@@ -675,6 +708,40 @@ fn render_image(
         skip_sfx,
         flat_bubble_cleanup,
         split,
+        format,
+        &crate::render::RegionBehavior::default(),
+    )
+}
+
+#[expect(clippy::too_many_arguments, reason = "one pure pipeline step")]
+fn render_image_with_behavior(
+    inpainter: &dyn Inpainter,
+    typesetter: &dyn Typesetter,
+    original: &RgbImage,
+    page: &PageResult,
+    texts: &BTreeMap<usize, String>,
+    style: &crate::render::RenderStyle,
+    lang: &str,
+    dilate: usize,
+    skip_sfx: bool,
+    flat_bubble_cleanup: bool,
+    split: bool,
+    format: ImageFormat,
+    behavior: &crate::render::RegionBehavior,
+) -> Result<Vec<u8>, RenderError> {
+    let composed = compose_page_with_behavior(
+        inpainter,
+        typesetter,
+        original,
+        page,
+        texts,
+        style,
+        lang,
+        dilate,
+        skip_sfx,
+        flat_bubble_cleanup,
+        split,
+        behavior,
     )?;
     composed.page.encode(format).map_err(|e| {
         warn!(error = %format!("{e:#}"), "encoding failed");
@@ -695,6 +762,7 @@ fn padded_patch_box(bbox: [i32; 4], dilate: usize, w: u32, h: u32) -> [i32; 4] {
 }
 
 /// The clean and typeset steps of [`render_image`], before encoding.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments, reason = "one pure pipeline step")]
 pub(super) fn compose_page(
     inpainter: &dyn Inpainter,
@@ -709,14 +777,53 @@ pub(super) fn compose_page(
     flat_bubble_cleanup: bool,
     split: bool,
 ) -> Result<Composed, RenderError> {
+    compose_page_with_behavior(
+        inpainter,
+        typesetter,
+        original,
+        page,
+        texts,
+        style,
+        lang,
+        dilate,
+        skip_sfx,
+        flat_bubble_cleanup,
+        split,
+        &crate::render::RegionBehavior::default(),
+    )
+}
+
+/// The clean and typeset steps of [`render_image_with_behavior`], before encoding.
+#[expect(clippy::too_many_arguments, reason = "one pure pipeline step")]
+pub(super) fn compose_page_with_behavior(
+    inpainter: &dyn Inpainter,
+    typesetter: &dyn Typesetter,
+    original: &RgbImage,
+    page: &PageResult,
+    texts: &BTreeMap<usize, String>,
+    style: &crate::render::RenderStyle,
+    lang: &str,
+    dilate: usize,
+    skip_sfx: bool,
+    flat_bubble_cleanup: bool,
+    split: bool,
+    behavior: &crate::render::RegionBehavior,
+) -> Result<Composed, RenderError> {
+    let should_clean_region = |r: &Region| {
+        let policy = behavior.policy_for(r.role, skip_sfx);
+        if !policy.clean {
+            // Preserve oval-bubble dialogue misclassified as Sfx when skip_sfx is true.
+            return skip_sfx && r.role == Some(RegionRole::Sfx) && r.bubble.is_some();
+        }
+        true
+    };
     // A region with nothing to typeset (no translation, only symbols, already in target
     // language, or identical to source) keeps its original pixels.
     let regions: Vec<Region> = page
         .regions
         .iter()
         .filter(|r| {
-            texts.get(&r.id).is_some_and(|t| should_render(r, t, lang))
-                && !(skip_sfx && r.role == Some(RegionRole::Sfx) && r.bubble.is_none())
+            texts.get(&r.id).is_some_and(|t| should_render(r, t, lang)) && should_clean_region(r)
         })
         .cloned()
         .collect();
@@ -760,28 +867,26 @@ pub(super) fn compose_page(
             })
             .or_insert(b);
     }
-    // When `skip_sfx` kept an `Sfx` region's original pixels untouched, omit it from
-    // `compose` as well so English text is never drawn over un-erased Japanese SFX.
-    let compose_texts: std::borrow::Cow<'_, BTreeMap<usize, String>> = if skip_sfx {
-        let sfx_ids: std::collections::HashSet<usize> = page
-            .regions
-            .iter()
-            .filter(|r| r.role == Some(RegionRole::Sfx) && r.bubble.is_none())
-            .map(|r| r.id)
-            .collect();
-        if sfx_ids.is_empty() {
-            std::borrow::Cow::Borrowed(texts)
-        } else {
-            std::borrow::Cow::Owned(
-                texts
-                    .iter()
-                    .filter(|(id, _)| !sfx_ids.contains(id))
-                    .map(|(&id, t)| (id, t.clone()))
-                    .collect(),
-            )
-        }
-    } else {
+    // Omit regions whose role disables typesetting or whose pixels were kept un-erased.
+    let omit_ids: std::collections::HashSet<usize> = page
+        .regions
+        .iter()
+        .filter(|r| {
+            let policy = behavior.policy_for(r.role, skip_sfx);
+            !policy.typeset || !should_clean_region(r)
+        })
+        .map(|r| r.id)
+        .collect();
+    let compose_texts: std::borrow::Cow<'_, BTreeMap<usize, String>> = if omit_ids.is_empty() {
         std::borrow::Cow::Borrowed(texts)
+    } else {
+        std::borrow::Cow::Owned(
+            texts
+                .iter()
+                .filter(|(id, _)| !omit_ids.contains(id))
+                .map(|(&id, t)| (id, t.clone()))
+                .collect(),
+        )
     };
     // A typesetter panic fails this page only (the locks it holds recover from poisoning).
     let composed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

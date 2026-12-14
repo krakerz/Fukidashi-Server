@@ -38,10 +38,35 @@ struct LogRing {
     lines: VecDeque<LogEntry>,
 }
 
+/// Strips ANSI CSI escape sequences (e.g. `\x1b[3m`, `\x1b[0m`) from a log line.
+///
+/// `tracing_subscriber` caches span field formatting on the first layer (`stderr`), so
+/// downstream layers with `with_ansi(false)` can still receive ANSI sequences in span fields.
+fn strip_ansi(s: &str) -> String {
+    if !s.contains('\x1b') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 impl LogRing {
     fn push_chunk(&mut self, text: &str) {
         for raw in text.lines() {
-            let line = raw.trim_end_matches('\r');
+            let line = strip_ansi(raw.trim_end_matches('\r'));
             if line.is_empty() {
                 continue;
             }
@@ -51,7 +76,7 @@ impl LogRing {
             }
             self.lines.push_back(LogEntry {
                 seq: self.next_seq,
-                line: line.to_owned(),
+                line,
             });
         }
     }
@@ -224,4 +249,26 @@ pub fn init(to_file: bool) -> Option<WorkerGuard> {
         previous(info);
     }));
     guard
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LogRing, strip_ansi};
+
+    #[test]
+    fn strip_ansi_removes_csi_sequences_from_span_logs() {
+        let raw = "2026-12-14T11:10:15Z INFO http{\x1b[3mmethod\x1b[0m\x1b[2m=\x1b[0mGET \x1b[3mpath\x1b[0m\x1b[2m=\x1b[0m/v1/settings}: done";
+        assert_eq!(
+            strip_ansi(raw),
+            "2026-12-14T11:10:15Z INFO http{method=GET path=/v1/settings}: done"
+        );
+    }
+
+    #[test]
+    fn log_ring_stores_plain_text_lines() {
+        let mut ring = LogRing::default();
+        ring.push_chunk("\x1b[32mINFO\x1b[0m ok\r\n");
+        assert_eq!(ring.lines.len(), 1);
+        assert_eq!(ring.lines[0].line, "INFO ok");
+    }
 }

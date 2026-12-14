@@ -4,6 +4,7 @@ mod guard;
 mod routes;
 mod store;
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -17,10 +18,13 @@ use tracing::{info, warn};
 use crate::api::ApiError;
 use crate::cache::Cache;
 use crate::config::{Config, FileConfig, Overrides};
+use crate::engine::classify::{RegionRole, RegionStyle};
 use crate::jobs::Jobs;
 use crate::layout::SharedLayout;
 use crate::logging;
 use crate::render::RenderProfile;
+use crate::render::behavior::{RegionBehavior, RolePolicy, StyleOverride};
+use crate::render::fonts;
 use crate::render::request::{RenderRequest, TranslateDefaults};
 use crate::translate::{BackendKind, PromptStyle, lang};
 use crate::update::Updater;
@@ -52,6 +56,8 @@ pub struct Settings {
     render_ahead: Arc<AtomicUsize>,
     /// Layout knobs shared with the engine and the typesetter.
     layout: SharedLayout,
+    /// Per-role pipeline and per-style typesetting overrides shared with jobs and the typesetter.
+    region_behavior: Arc<RwLock<RegionBehavior>>,
     /// Defaults of the render profile of a book, read when it is opened.
     translate: RwLock<TranslateDefaults>,
     /// Normalised base URLs; empty = any server.
@@ -95,6 +101,7 @@ impl Settings {
             render_cache: Arc::new(AtomicBool::new(config.render_cache)),
             render_ahead: Arc::new(AtomicUsize::new(config.render_ahead)),
             layout: Arc::new(RwLock::new(config.layout)),
+            region_behavior: Arc::new(RwLock::new(config.region_behavior.clone())),
             translate: RwLock::new(TranslateDefaults::from_config(config)),
             allowed_lrr: RwLock::new(config.allowed_lrr_servers.clone()),
             apply_lock: Mutex::new(()),
@@ -217,6 +224,11 @@ impl Settings {
         Arc::clone(&self.layout)
     }
 
+    /// Shared live region behavior (per-role policies and style overrides).
+    pub fn region_behavior_shared(&self) -> Arc<RwLock<RegionBehavior>> {
+        Arc::clone(&self.region_behavior)
+    }
+
     /// Builds the render profile of a book from the `render` object of its open request and
     /// the current translation defaults.
     ///
@@ -312,6 +324,23 @@ impl Settings {
         let tr = self.translate.read().expect("lock poisoned").clone();
         let layout = *self.layout.read().expect("lock poisoned");
         let default_layout = default.layout;
+        let behavior = self.region_behavior.read().expect("lock poisoned").clone();
+        let default_behavior = RegionBehavior::default();
+        let saved_roles = saved.and_then(|f| f.region_roles.as_ref()).map(|ov| {
+            let mut b = RegionBehavior::default();
+            b.apply_overrides(Some(ov), None, None);
+            b.roles
+        });
+        let saved_styles = saved.and_then(|f| f.region_styles.as_ref()).map(|ov| {
+            let mut b = RegionBehavior::default();
+            b.apply_overrides(None, Some(ov), None);
+            b.styles
+        });
+        let saved_role_styles = saved.and_then(|f| f.role_styles.as_ref()).map(|ov| {
+            let mut b = RegionBehavior::default();
+            b.apply_overrides(None, None, Some(ov));
+            b.role_styles
+        });
 
         let fields = SettingsFields {
             listen: FieldView {
@@ -607,6 +636,13 @@ impl Settings {
                 saved.and_then(|f| f.allow_client_translator),
                 default.allow_client_translator,
             ),
+            region_roles: live_field(behavior.roles, saved_roles, default_behavior.roles),
+            region_styles: live_field(behavior.styles, saved_styles, default_behavior.styles),
+            role_styles: live_field(
+                behavior.role_styles,
+                saved_role_styles,
+                default_behavior.role_styles,
+            ),
         };
 
         let any_pending = fields.listen.restart_pending
@@ -645,6 +681,14 @@ impl Settings {
                     .map(|l| LangChoice {
                         code: l.code,
                         label: l.label,
+                    })
+                    .collect(),
+                fonts: fonts::FONTS
+                    .iter()
+                    .map(|f| FontChoice {
+                        name: f.name,
+                        family: f.family,
+                        weight: f.weight,
                     })
                     .collect(),
             },
@@ -836,6 +880,30 @@ impl Settings {
                 changed.push("check_updates");
                 self.check_updates.store(check_updates, Ordering::Relaxed);
             }
+            if update.region_roles.is_some()
+                || update.region_styles.is_some()
+                || update.role_styles.is_some()
+            {
+                let mut b = self.region_behavior.write().expect("lock poisoned");
+                let defaults = RegionBehavior::default();
+                if update.region_roles.is_some() {
+                    changed.push("region_roles");
+                    b.roles = defaults.roles;
+                }
+                if update.region_styles.is_some() {
+                    changed.push("region_styles");
+                    b.styles = defaults.styles;
+                }
+                if update.role_styles.is_some() {
+                    changed.push("role_styles");
+                    b.role_styles = defaults.role_styles;
+                }
+                b.apply_overrides(
+                    update.region_roles.as_ref(),
+                    update.region_styles.as_ref(),
+                    update.role_styles.as_ref(),
+                );
+            }
             for (set, key) in [
                 (update.listen.is_some(), "listen"),
                 (update.device.is_some(), "device"),
@@ -883,6 +951,14 @@ struct SettingsChoices {
     translate_backends: [&'static str; 4],
     openai_prompt_styles: [&'static str; 5],
     translate_languages: Vec<LangChoice>,
+    fonts: Vec<FontChoice>,
+}
+
+#[derive(Debug, Serialize)]
+struct FontChoice {
+    name: &'static str,
+    family: &'static str,
+    weight: u16,
 }
 
 #[derive(Debug, Serialize)]
@@ -936,6 +1012,9 @@ struct SettingsFields {
     /// Write-only: the key itself is never sent.
     openai_api_key: SecretView,
     allow_client_translator: FieldView<bool>,
+    region_roles: FieldView<BTreeMap<RegionRole, RolePolicy>>,
+    region_styles: FieldView<BTreeMap<RegionStyle, StyleOverride>>,
+    role_styles: FieldView<BTreeMap<RegionRole, StyleOverride>>,
 }
 
 /// A secret setting: only whether it is set.
@@ -1201,5 +1280,83 @@ mod tests {
         let cleared = s.view(&jobs, saved.as_ref(), err, 0);
         assert!(!cleared.fields.classifier_model.restart_pending);
         assert_eq!(cleared.fields.classifier_model.saved, None);
+    }
+
+    #[tokio::test]
+    async fn region_behavior_applies_live_and_persists_to_config_toml() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path(), 1, 1));
+        let jobs = Jobs::new(
+            Arc::new(DummyRecognizer),
+            Arc::clone(&cache),
+            crate::jobs::JobsConfig::default(),
+            reqwest::Client::new(),
+        );
+        let config_path = dir.path().join("config.toml");
+        let s = Arc::new(Settings::new(
+            &Config::default(),
+            Some(config_path.clone()),
+            Overrides::default(),
+            cache,
+        ));
+        let shared = s.region_behavior_shared();
+
+        let update: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "region_roles": {
+                "sfx": { "translate": false, "clean": false, "typeset": false }
+            },
+            "region_styles": {
+                "whisper": { "font": "noto-sans", "font_scale": 0.75, "uppercase": false }
+            },
+            "role_styles": {
+                "sign": { "font_scale": 1.2, "text_color": [255, 240, 200], "stroke_width": 0.15 }
+            }
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(update).await.unwrap();
+        assert!(!s.has_restart_pending());
+
+        {
+            let b = shared.read().unwrap();
+            assert!(!b.roles[&RegionRole::Sfx].translate);
+            assert_eq!(
+                b.styles[&RegionStyle::Whisper].font.as_deref(),
+                Some("noto-sans")
+            );
+            assert_eq!(b.styles[&RegionStyle::Whisper].font_scale, Some(0.75));
+            assert_eq!(
+                b.role_styles[&RegionRole::Sign].text_color,
+                Some([255, 240, 200])
+            );
+        }
+
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        let parsed = FileConfig::parse(&raw).unwrap();
+        let mut reloaded = Config::default();
+        reloaded.apply_file(parsed).unwrap();
+        assert!(!reloaded.region_behavior.roles[&RegionRole::Sfx].translate);
+        assert_eq!(
+            reloaded.region_behavior.styles[&RegionStyle::Whisper]
+                .font
+                .as_deref(),
+            Some("noto-sans")
+        );
+
+        let (saved, err) = s.read_saved();
+        assert!(err.is_none());
+        let view = s.view(&jobs, saved.as_ref(), err, 0);
+        assert!(!view.choices.fonts.is_empty());
+        assert_eq!(
+            view.fields.region_styles.value[&RegionStyle::Whisper]
+                .font
+                .as_deref(),
+            Some("noto-sans")
+        );
+
+        let bad: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "region_styles": { "regular": { "font": "nonexistent-font" } }
+        }))
+        .unwrap();
+        assert!(Arc::clone(&s).apply(bad).await.is_err());
     }
 }

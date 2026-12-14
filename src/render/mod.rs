@@ -4,6 +4,7 @@
 //! synthetic pages. The pipeline that downloads pages, calls the translator and the
 //! inpainter and caches results lives in `jobs`.
 
+pub mod behavior;
 pub mod fonts;
 pub mod request;
 pub mod typeset;
@@ -22,6 +23,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use tracing::warn;
 
+pub use self::behavior::RegionBehavior;
 pub use self::typeset::{
     Drawn, LayoutTypesetter, TextItem, TypesetInput, Typesetter, has_text, normalize_text,
 };

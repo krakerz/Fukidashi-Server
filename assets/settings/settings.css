@@ -1485,3 +1485,90 @@ body.paused #btn-pause:hover:not(:disabled) {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* ---------- Region Behavior Tables ---------- */
+.behavior-table-wrap {
+  overflow-x: auto;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--inset);
+}
+
+.behavior-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.8rem;
+}
+
+.behavior-table th,
+.behavior-table td {
+  padding: 0.45rem 0.55rem;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.behavior-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.behavior-table th {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  background: var(--surface);
+  white-space: nowrap;
+}
+
+.behavior-table td:first-child {
+  font-family: var(--mono);
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  white-space: nowrap;
+}
+
+.behavior-table select,
+.behavior-table input[type="number"] {
+  width: 100%;
+  min-width: 4.5rem;
+  padding: 0.28rem 0.42rem;
+  font-size: 0.78rem;
+}
+
+.behavior-table select {
+  min-width: 8.5rem;
+}
+
+.behavior-table input[type="checkbox"] {
+  width: 1rem;
+  height: 1rem;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.behavior-color-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.28rem;
+}
+
+.behavior-color-cell input[type="color"] {
+  width: 1.9rem;
+  height: 1.55rem;
+  padding: 0.1rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.behavior-color-cell input[type="color"].is-unset {
+  opacity: 0.35;
+}
+
+.behavior-color-clear {
+  padding: 0.12rem 0.32rem;
+  font-size: 0.7rem;
+  line-height: 1;
+}
