@@ -14,7 +14,7 @@ use crate::fs_util;
 use crate::jobs::MAX_RENDER_AHEAD;
 use crate::layout::{self, check_f32, check_int};
 use crate::lrr;
-use crate::translate::{BackendKind, Secret, lang};
+use crate::translate::{BackendKind, PromptStyle, Secret, lang};
 
 /// Largest accepted `cache_max_mb` (1 PiB).
 const MAX_CACHE_MB: u64 = 1_048_576;
@@ -61,6 +61,7 @@ pub(super) struct SettingsUpdate {
     pub(super) translate_target: Option<String>,
     pub(super) openai_base_url: Option<String>,
     pub(super) openai_model: Option<String>,
+    pub(super) openai_prompt_style: Option<String>,
     /// Absent or `""`: keep the stored key; `null`: remove it; a string: replace it.
     #[serde(default, deserialize_with = "present")]
     pub(super) openai_api_key: Option<Option<Secret>>,
@@ -81,6 +82,8 @@ pub(super) struct SettingsUpdate {
     pub(super) text_art_grow: Option<f32>,
     pub(super) text_bubble_grow_limit: Option<f32>,
     pub(super) text_art_max_factor: Option<f32>,
+    pub(super) text_font_size_aware: Option<bool>,
+    pub(super) text_fill_bubble: Option<bool>,
 }
 
 impl SettingsUpdate {
@@ -137,6 +140,9 @@ impl SettingsUpdate {
 
     /// Checks the values and normalises the server list.
     pub(super) fn validate(&mut self) -> Result<()> {
+        if let Some(style) = &self.openai_prompt_style {
+            PromptStyle::parse_opt(style)?;
+        }
         if let Some(mb) = self.cache_max_mb
             && !(1..=MAX_CACHE_MB).contains(&mb)
         {
@@ -327,6 +333,14 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(v) = &update.openai_model {
         doc["openai_model"] = toml_edit::value(v.as_str());
     }
+    if let Some(v) = &update.openai_prompt_style {
+        match PromptStyle::parse_opt(v)? {
+            Some(s) => doc["openai_prompt_style"] = toml_edit::value(s.as_str()),
+            None => {
+                doc.remove("openai_prompt_style");
+            }
+        }
+    }
     match &update.openai_api_key {
         Some(Some(key)) => doc["openai_api_key"] = toml_edit::value(key.expose()),
         Some(None) => {
@@ -384,6 +398,12 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     }
     if let Some(v) = update.text_art_max_factor {
         doc["text_art_max_factor"] = toml_edit::value(float_value(v));
+    }
+    if let Some(v) = update.text_font_size_aware {
+        doc["text_font_size_aware"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.text_fill_bubble {
+        doc["text_fill_bubble"] = toml_edit::value(v);
     }
     if let Some(list) = &update.allowed_lrr_servers {
         let array: Array = list.iter().map(String::as_str).collect();

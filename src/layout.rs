@@ -97,6 +97,10 @@ pub struct TypesetTuning {
     pub grow_limit: f32,
     /// Largest multiple of the dialogue size art text may reach.
     pub art_max_factor: f32,
+    /// Cap each item's font size at the raw source text size deduced from its lines.
+    pub font_size_aware: bool,
+    /// Grow each bubble's text to fill its bubble as much as possible (ignores page-median cap; excludes art/SFX).
+    pub fill_bubble: bool,
 }
 
 impl Default for TypesetTuning {
@@ -107,6 +111,8 @@ impl Default for TypesetTuning {
             art_grow: 0.10,
             grow_limit: 1.3,
             art_max_factor: 1.6,
+            font_size_aware: false,
+            fill_bubble: false,
         }
     }
 }
@@ -235,8 +241,14 @@ impl LayoutTuning {
         }
         let s = &self.typeset;
         hash16(&format!(
-            "{:.4}|{:.4}|{:.4}|{:.4}|{:.4}",
-            s.padding, s.vertical_min_aspect, s.art_grow, s.grow_limit, s.art_max_factor
+            "{:.4}|{:.4}|{:.4}|{:.4}|{:.4}|{}|{}",
+            s.padding,
+            s.vertical_min_aspect,
+            s.art_grow,
+            s.grow_limit,
+            s.art_max_factor,
+            s.font_size_aware,
+            s.fill_bubble
         ))
     }
 }

@@ -2,10 +2,18 @@
 
 ## [Unreleased]
 
-## [0.11.1] — 2026-12-14
+## [0.12.0] — 2026-12-14
+
+### Added
+- `text_font_size_aware` layout setting to cap each bubble's typeset font size at the raw source text size deduced from its detected lines (shrinking only when needed to fit).
+- `text_fill_bubble` layout setting to grow text to fill each speech bubble as much as possible while leaving text outside bubbles (such as SFX) at its normal capped size.
+- `openai_prompt_style` setting (`auto`, `plamo`, `index`, `gemma`, `generic`) with model-name auto-detection and dedicated `index` (numbered lines) and `gemma` (Gemma / TranslateGemma) prompt strategies.
 
 ### Changed
 - Retrained bundled `region-classifier.onnx` on 10,590 labeled manga region crops across all 4 heads (`role`, `style`, `split`, `placement`).
+
+### Fixed
+- Multiple text blocks sharing a bubble or overlapping bubbles are split at their midpoint instead of rendering on top of each other.
 
 ## [0.11.0] — 2026-12-14
 

@@ -485,7 +485,8 @@ pub fn compose(
                 return Vec::new();
             };
             let ink = sample_ink(original, r);
-            let item = |text: String, bbox, bubble, outline, room| TextItem {
+            let region_font_px = deduce_raw_font_px(&r.lines, r.vertical);
+            let item = |text: String, bbox, bubble, outline, room, raw_font_px| TextItem {
                 id: r.id,
                 text,
                 bbox,
@@ -496,11 +497,16 @@ pub fn compose(
                 ink,
                 role: r.role,
                 style: r.style,
+                raw_font_px,
             };
             let items = match region_parts(r, text, split) {
                 Some(pieces) => pieces
                     .into_iter()
-                    .map(|p| item(p.text, p.bbox, Some(p.bbox), Some(p.outline), None))
+                    .map(|p| {
+                        let lobe_px =
+                            lobe_raw_font_px(&r.lines, p.outline, r.vertical).or(region_font_px);
+                        item(p.text, p.bbox, Some(p.bbox), Some(p.outline), None, lobe_px)
+                    })
                     .collect(),
                 None => vec![item(
                     parts::strip_marker(text),
@@ -508,6 +514,7 @@ pub fn compose(
                     r.bubble,
                     r.outline,
                     r.room,
+                    region_font_px,
                 )],
             };
             items
@@ -563,6 +570,39 @@ pub fn region_parts(region: &Region, translated: &str, split: bool) -> Option<Ve
             })
             .collect(),
     )
+}
+
+/// Estimates the raw source font size (px) as the median line thickness across `lines`.
+fn deduce_raw_font_px(lines: &[[i32; 4]], vertical: bool) -> Option<f32> {
+    let mut sizes: Vec<f32> = lines
+        .iter()
+        .map(|l| if vertical { l[2] - l[0] } else { l[3] - l[1] } as f32)
+        .filter(|&px| px >= 4.0)
+        .collect();
+    if sizes.is_empty() {
+        return None;
+    }
+    sizes.sort_by(f32::total_cmp);
+    let mid = sizes.len() / 2;
+    Some(if sizes.len() % 2 == 1 {
+        sizes[mid]
+    } else {
+        (sizes[mid - 1] + sizes[mid]) / 2.0
+    })
+}
+
+/// Estimates the raw source font size for a single lobe from the lines whose centres lie inside `outline`.
+fn lobe_raw_font_px(lines: &[[i32; 4]], outline: [i32; 4], vertical: bool) -> Option<f32> {
+    let in_lobe: Vec<[i32; 4]> = lines
+        .iter()
+        .copied()
+        .filter(|l| {
+            let cx = (l[0] + l[2]) / 2;
+            let cy = (l[1] + l[3]) / 2;
+            cx >= outline[0] && cx <= outline[2] && cy >= outline[1] && cy <= outline[3]
+        })
+        .collect();
+    deduce_raw_font_px(&in_lobe, vertical)
 }
 
 /// A finished page image and where each region's text was drawn.

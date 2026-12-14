@@ -14,7 +14,7 @@ use crate::jobs::{DEFAULT_RENDER_AHEAD, MAX_RENDER_AHEAD};
 use crate::layout::LayoutTuning;
 use crate::lrr;
 use crate::translate::lang;
-use crate::translate::{BackendKind, Secret};
+use crate::translate::{BackendKind, PromptStyle, Secret};
 
 /// Port the server listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 8790;
@@ -105,6 +105,8 @@ pub struct Config {
     /// OpenAI-compatible server of the default translator.
     pub openai_base_url: String,
     pub openai_model: String,
+    /// Prompt style for OpenAI-compatible translation (`None` = auto-detect from model name).
+    pub openai_prompt_style: Option<PromptStyle>,
     /// Stored in plain text in the config file.
     pub openai_api_key: Option<Secret>,
     /// Let clients bring their own translator (and API key).
@@ -145,6 +147,7 @@ impl Default for Config {
             translate_target: "en".to_owned(),
             openai_base_url: String::new(),
             openai_model: String::new(),
+            openai_prompt_style: None,
             openai_api_key: None,
             allow_client_translator: true,
             render_ahead: DEFAULT_RENDER_AHEAD,
@@ -177,6 +180,7 @@ pub struct FileConfig {
     pub(crate) translate_target: Option<String>,
     pub(crate) openai_base_url: Option<String>,
     pub(crate) openai_model: Option<String>,
+    pub(crate) openai_prompt_style: Option<String>,
     pub(crate) openai_api_key: Option<Secret>,
     pub(crate) allow_client_translator: Option<bool>,
     pub(crate) render_ahead: Option<usize>,
@@ -195,6 +199,8 @@ pub struct FileConfig {
     pub(crate) text_art_grow: Option<f32>,
     pub(crate) text_bubble_grow_limit: Option<f32>,
     pub(crate) text_art_max_factor: Option<f32>,
+    pub(crate) text_font_size_aware: Option<bool>,
+    pub(crate) text_fill_bubble: Option<bool>,
 }
 
 impl FileConfig {
@@ -305,6 +311,9 @@ impl Config {
             .openai_base_url
             .unwrap_or_else(|| self.openai_base_url.clone());
         self.openai_model = f.openai_model.unwrap_or_else(|| self.openai_model.clone());
+        if let Some(style) = f.openai_prompt_style {
+            self.openai_prompt_style = PromptStyle::parse_opt(&style)?;
+        }
         self.openai_api_key = f
             .openai_api_key
             .filter(|k| !k.is_empty())
@@ -339,6 +348,8 @@ impl Config {
         s.art_grow = f.text_art_grow.unwrap_or(s.art_grow);
         s.grow_limit = f.text_bubble_grow_limit.unwrap_or(s.grow_limit);
         s.art_max_factor = f.text_art_max_factor.unwrap_or(s.art_max_factor);
+        s.font_size_aware = f.text_font_size_aware.unwrap_or(s.font_size_aware);
+        s.fill_bubble = f.text_fill_bubble.unwrap_or(s.fill_bubble);
         l.validate()
     }
 

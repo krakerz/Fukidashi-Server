@@ -22,7 +22,7 @@ use crate::layout::SharedLayout;
 use crate::logging;
 use crate::render::RenderProfile;
 use crate::render::request::{RenderRequest, TranslateDefaults};
-use crate::translate::{BackendKind, lang};
+use crate::translate::{BackendKind, PromptStyle, lang};
 use crate::update::Updater;
 
 pub use routes::routes;
@@ -539,6 +539,16 @@ impl Settings {
                 saved.and_then(|f| f.text_art_max_factor),
                 default_layout.typeset.art_max_factor,
             ),
+            text_font_size_aware: live_field(
+                layout.typeset.font_size_aware,
+                saved.and_then(|f| f.text_font_size_aware),
+                default_layout.typeset.font_size_aware,
+            ),
+            text_fill_bubble: live_field(
+                layout.typeset.fill_bubble,
+                saved.and_then(|f| f.text_fill_bubble),
+                default_layout.typeset.fill_bubble,
+            ),
             translate_backend: live_field(
                 tr.backend.as_str(),
                 saved
@@ -560,6 +570,14 @@ impl Settings {
                 tr.openai_model.clone(),
                 saved.and_then(|f| f.openai_model.clone()),
                 default.openai_model.clone(),
+            ),
+            openai_prompt_style: live_field(
+                tr.openai_prompt_style.map_or("auto", |s| s.as_str()),
+                saved
+                    .and_then(|f| f.openai_prompt_style.as_deref())
+                    .and_then(|s| PromptStyle::parse_opt(s).ok())
+                    .map(|opt| opt.map_or("auto", |s| s.as_str())),
+                default.openai_prompt_style.map_or("auto", |s| s.as_str()),
             ),
             openai_api_key: SecretView {
                 set: tr.openai_api_key.is_some(),
@@ -597,6 +615,13 @@ impl Settings {
                     BackendKind::Openai,
                 ]
                 .map(BackendKind::as_str),
+                openai_prompt_styles: [
+                    "auto",
+                    PromptStyle::Plamo.as_str(),
+                    PromptStyle::Index.as_str(),
+                    PromptStyle::Gemma.as_str(),
+                    PromptStyle::ChatJson.as_str(),
+                ],
                 translate_languages: lang::all()
                     .iter()
                     .map(|l| LangChoice {
@@ -741,6 +766,14 @@ impl Settings {
                     changed.push("text_art_max_factor");
                     l.typeset.art_max_factor = v;
                 }
+                if let Some(v) = update.text_font_size_aware {
+                    changed.push("text_font_size_aware");
+                    l.typeset.font_size_aware = v;
+                }
+                if let Some(v) = update.text_fill_bubble {
+                    changed.push("text_fill_bubble");
+                    l.typeset.fill_bubble = v;
+                }
             }
             {
                 let mut tr = self.translate.write().expect("lock poisoned");
@@ -759,6 +792,10 @@ impl Settings {
                 if let Some(v) = &update.openai_model {
                     changed.push("openai_model");
                     tr.openai_model.clone_from(v);
+                }
+                if let Some(v) = &update.openai_prompt_style {
+                    changed.push("openai_prompt_style");
+                    tr.openai_prompt_style = PromptStyle::parse_opt(v).unwrap_or(None);
                 }
                 if let Some(key) = update.openai_api_key {
                     changed.push("openai_api_key");
@@ -822,6 +859,7 @@ struct SettingsView {
 #[derive(Debug, Serialize)]
 struct SettingsChoices {
     translate_backends: [&'static str; 4],
+    openai_prompt_styles: [&'static str; 5],
     translate_languages: Vec<LangChoice>,
 }
 
@@ -865,10 +903,13 @@ struct SettingsFields {
     text_art_grow: FieldView<f32>,
     text_bubble_grow_limit: FieldView<f32>,
     text_art_max_factor: FieldView<f32>,
+    text_font_size_aware: FieldView<bool>,
+    text_fill_bubble: FieldView<bool>,
     translate_backend: FieldView<&'static str>,
     translate_target: FieldView<String>,
     openai_base_url: FieldView<String>,
     openai_model: FieldView<String>,
+    openai_prompt_style: FieldView<&'static str>,
     /// Write-only: the key itself is never sent.
     openai_api_key: SecretView,
     allow_client_translator: FieldView<bool>,

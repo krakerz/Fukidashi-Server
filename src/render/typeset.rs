@@ -65,6 +65,8 @@ pub struct TextItem {
     pub role: Option<RegionRole>,
     /// Visual lettering style predicted by the region classifier, when available.
     pub style: Option<RegionStyle>,
+    /// Deduced source font size (px) from the raw page's text lines, when available.
+    pub raw_font_px: Option<f32>,
 }
 
 fn is_art(item: &TextItem) -> bool {
@@ -239,7 +241,8 @@ impl Typesetter for LayoutTypesetter {
             if geo.inner.width() < 1.0 || geo.inner.height() < 1.0 {
                 continue;
             }
-            let (min_px, mut max_px) = size_bounds(ph, input.style, is_art(item));
+            let art = is_art(item);
+            let (min_px, mut max_px) = size_bounds(ph, input.style, art);
             if item.style == Some(RegionStyle::Shout) {
                 max_px *= SHOUT_MAX_SCALE;
             }
@@ -248,6 +251,21 @@ impl Typesetter for LayoutTypesetter {
             } else {
                 min_px
             };
+            if tune.fill_bubble && !art {
+                if input.style.max_size_px.is_none() {
+                    max_px = max_px.max(geo.inner.height() * input.style.font_scale);
+                }
+            } else if tune.font_size_aware
+                && !tune.fill_bubble
+                && let Some(raw_px) = item.raw_font_px
+            {
+                let scale = if art {
+                    input.style.art_font_scale.unwrap_or(input.style.font_scale)
+                } else {
+                    input.style.font_scale
+                };
+                max_px = (raw_px * scale).clamp(fit_min, max_px);
+            }
             let fit = fit_text(
                 &mut measurer,
                 &text,
@@ -268,17 +286,26 @@ impl Typesetter for LayoutTypesetter {
 
         // One dialogue size per page: the median fitted bubble size is the baseline; a bubble
         // may grow up to `grow_limit` times it, art text stays at it unless its box is larger.
+        let default_bubble_max = size_bounds(ph, input.style, false).1;
         let basis: Vec<(bool, f32, f32)> = planned
             .iter()
             .map(|p| {
-                (
-                    is_art(p.item),
-                    p.fit.px,
-                    p.geo.inner.width() * p.geo.inner.height(),
-                )
+                let art = is_art(p.item);
+                let px = if tune.fill_bubble && !art {
+                    p.fit.px.min(default_bubble_max)
+                } else {
+                    p.fit.px
+                };
+                (art, px, p.geo.inner.width() * p.geo.inner.height())
             })
             .collect();
         for (p, cap) in planned.iter_mut().zip(size_caps(&basis, &tune)) {
+            let art = is_art(p.item);
+            if (tune.fill_bubble && !art)
+                || (tune.font_size_aware && !tune.fill_bubble && p.item.raw_font_px.is_some())
+            {
+                continue;
+            }
             let Some(mut cap) = cap else { continue };
             if p.item.style == Some(RegionStyle::Shout) {
                 cap *= SHOUT_MAX_SCALE;
@@ -656,6 +683,13 @@ fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &Typeset
             if !overlap {
                 continue;
             }
+            // When two bubbled items share or overlap around `bi` (e.g. two blocks in the same
+            // bubble), skip clamping against `sb`'s centre and let the midpoint split below
+            // separate them cleanly between `bi` and `bj`.
+            let bi_overlaps_sb = bi.l < sb.r && bi.r > sb.l && bi.t < sb.b && bi.b > sb.t;
+            if i_has_bubble && items[j].bubble.is_some() && bi_overlaps_sb {
+                continue;
+            }
             let horiz_sep = (bi.l - sb.r).max(sb.l - bi.r);
             let vert_sep = (bi.t - sb.b).max(sb.t - bi.b);
             if horiz_sep >= vert_sep {
@@ -675,13 +709,7 @@ fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &Typeset
 
     let half_gap = SIBLING_GAP / 2.0;
     for i in 0..n {
-        if items[i].bubble.is_some() {
-            continue;
-        }
         for j in (i + 1)..n {
-            if items[j].bubble.is_some() {
-                continue;
-            }
             let (mut oi, mut oj) = (geos[i].outer, geos[j].outer);
             let overlap = oi.l < oj.r + SIBLING_GAP
                 && oi.r > oj.l - SIBLING_GAP
@@ -1295,6 +1323,7 @@ mod tests {
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let loose = target_box(&item, 400, 400, &TypesetTuning::default());
         let tight = target_box(
@@ -1560,6 +1589,7 @@ mod tests {
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let st = RenderStyle {
             min_size_px: Some(24),
@@ -1660,6 +1690,7 @@ mod tests {
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let wide = target_box(&item, 400, 400, &TypesetTuning::default());
         let plain = {
@@ -1726,6 +1757,7 @@ mod tests {
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let g = target_box(&item, 400, 400, &TypesetTuning::default());
         assert!(g.clip.l >= 0.0 && g.clip.r <= 400.0);
@@ -1748,6 +1780,7 @@ mod tests {
             ink: Some([10, 10, 10]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let geo = target_box(&item, 400, 1400, &TypesetTuning::default());
         let st = style();
@@ -1802,6 +1835,7 @@ mod tests {
             ink: Some([10, 10, 10]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let geo = target_box(&item, 400, 1400, &TypesetTuning::default());
         assert!(geo.outer.l >= bubble[0] as f32 && geo.outer.r <= bubble[2] as f32);
@@ -1838,6 +1872,7 @@ mod tests {
             ink: Some([10, 10, 10]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let geo = target_box(&item, 1000, 1000, &TypesetTuning::default());
         assert!(geo.outer.l >= bubble[0] as f32 && geo.outer.r <= bubble[2] as f32);
@@ -1881,6 +1916,7 @@ mod tests {
             ink: Some([20, 20, 20]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         (page, item)
     }
@@ -2009,6 +2045,7 @@ mod tests {
             ink: None,
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let items = [
             mk(1, "NO!", [50, 50, 300, 300], Some([50, 50, 350, 350])),
@@ -2124,6 +2161,7 @@ mod tests {
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
             TextItem {
                 id: 2,
@@ -2136,6 +2174,7 @@ mod tests {
                 ink: None,
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
             TextItem {
                 id: 3,
@@ -2148,6 +2187,7 @@ mod tests {
                 ink: Some([250, 250, 250]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
         ];
         let ts = LayoutTypesetter::new();
@@ -2178,6 +2218,7 @@ mod tests {
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
             TextItem {
                 id: 2,
@@ -2190,6 +2231,7 @@ mod tests {
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
         ];
         let st = style();
@@ -2222,6 +2264,7 @@ mod tests {
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
             TextItem {
                 id: 2,
@@ -2234,6 +2277,7 @@ mod tests {
                 ink: Some([10, 10, 10]),
                 role: None,
                 style: None,
+                raw_font_px: None,
             },
         ];
         let st = style();
@@ -2269,6 +2313,7 @@ mod tests {
             ink: Some([10, 10, 10]),
             role: None,
             style: None,
+            raw_font_px: None,
         };
         let st = style();
         let input = TypesetInput {
@@ -2302,6 +2347,7 @@ mod tests {
                 ink: Some([10, 10, 10]),
                 role: Some(RegionRole::Narration),
                 style: Some(RegionStyle::Narration),
+                raw_font_px: None,
             },
             TextItem {
                 id: 8,
@@ -2314,6 +2360,7 @@ mod tests {
                 ink: Some([10, 10, 10]),
                 role: Some(RegionRole::Dialogue),
                 style: Some(RegionStyle::Regular),
+                raw_font_px: None,
             },
         ];
         let st = style();
@@ -2331,6 +2378,193 @@ mod tests {
         assert!(
             r6[0] >= r8[2],
             "margin caption {r6:?} overlapped sibling speech bubble {r8:?}"
+        );
+    }
+
+    #[test]
+    fn two_blocks_in_same_bubble_do_not_overlap() {
+        let page = RgbImage::from_pixel(500, 500, Rgb([255, 255, 255]));
+        let shared_bubble = Some([100, 100, 400, 400]);
+        let items = [
+            TextItem {
+                id: 1,
+                text: "FIRST LINE OF DIALOGUE".into(),
+                bbox: [130, 120, 370, 160],
+                bubble: shared_bubble,
+                outline: shared_bubble,
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
+                raw_font_px: None,
+            },
+            TextItem {
+                id: 2,
+                text: "SECOND LINE OF DIALOGUE".into(),
+                bbox: [130, 180, 370, 220],
+                bubble: shared_bubble,
+                outline: shared_bubble,
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
+                raw_font_px: None,
+            },
+        ];
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: &items,
+            style: &st,
+            lang: "en",
+        };
+        let mut out = page.clone();
+        let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
+        assert_eq!(drawn.len(), 2);
+        let r0 = drawn[0].rect;
+        let r1 = drawn[1].rect;
+        assert!(
+            r0[3] <= r1[1],
+            "two blocks in same bubble overlapped: {r0:?} vs {r1:?}"
+        );
+    }
+
+    #[test]
+    fn font_size_aware_caps_size_to_raw_font_px() {
+        let page = RgbImage::from_pixel(800, 1200, Rgb([255, 255, 255]));
+        let item = TextItem {
+            id: 1,
+            text: "NO!".into(),
+            bbox: [150, 200, 350, 400],
+            bubble: Some([100, 150, 400, 450]),
+            outline: None,
+            room: None,
+            vertical: true,
+            ink: Some([10, 10, 10]),
+            role: None,
+            style: None,
+            raw_font_px: Some(16.0),
+        };
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: std::slice::from_ref(&item),
+            style: &st,
+            lang: "en",
+        };
+
+        let mut out_default = page.clone();
+        let drawn_default = LayoutTypesetter::new()
+            .typeset(&input, &mut out_default)
+            .unwrap();
+        let h_default = drawn_default[0].rect[3] - drawn_default[0].rect[1];
+
+        let tuning = Arc::new(RwLock::new(LayoutTuning {
+            typeset: TypesetTuning {
+                font_size_aware: true,
+                ..TypesetTuning::default()
+            },
+            ..LayoutTuning::default()
+        }));
+        let mut out_aware = page.clone();
+        let drawn_aware = LayoutTypesetter::new()
+            .with_tuning(tuning)
+            .typeset(&input, &mut out_aware)
+            .unwrap();
+        let h_aware = drawn_aware[0].rect[3] - drawn_aware[0].rect[1];
+
+        assert!(
+            h_aware < h_default / 2,
+            "expected font_size_aware height ({h_aware}) to be much smaller than default ({h_default})"
+        );
+    }
+
+    #[test]
+    fn fill_bubble_grows_bubble_text_but_keeps_art_text_capped() {
+        let page = RgbImage::from_pixel(800, 1200, Rgb([255, 255, 255]));
+        let items = [
+            TextItem {
+                id: 1,
+                text: "NO!".into(),
+                bbox: [100, 100, 300, 300],
+                bubble: Some([80, 80, 380, 380]),
+                outline: None,
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
+                raw_font_px: Some(16.0),
+            },
+            TextItem {
+                id: 2,
+                text: "THIS IS A MUCH LONGER LINE OF DIALOGUE THAT KEEPS THE MEDIAN SMALL".into(),
+                bbox: [420, 100, 620, 220],
+                bubble: Some([400, 80, 640, 240]),
+                outline: None,
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: None,
+                style: None,
+                raw_font_px: None,
+            },
+            TextItem {
+                id: 3,
+                text: "SFX".into(),
+                bbox: [100, 700, 400, 1000],
+                bubble: None,
+                outline: None,
+                room: None,
+                vertical: false,
+                ink: Some([10, 10, 10]),
+                role: Some(RegionRole::Sfx),
+                style: None,
+                raw_font_px: None,
+            },
+        ];
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: &items,
+            style: &st,
+            lang: "en",
+        };
+
+        let mut out_default = page.clone();
+        let drawn_default = LayoutTypesetter::new()
+            .typeset(&input, &mut out_default)
+            .unwrap();
+        let bubble_h_default = drawn_default[0].rect[3] - drawn_default[0].rect[1];
+        let sfx_h_default = drawn_default[2].rect[3] - drawn_default[2].rect[1];
+
+        // Even with both font_size_aware and fill_bubble enabled, bubble auto-adjusts to fill,
+        // while outside-bubble SFX keeps its normal capped size.
+        let tuning = Arc::new(RwLock::new(LayoutTuning {
+            typeset: TypesetTuning {
+                font_size_aware: true,
+                fill_bubble: true,
+                ..TypesetTuning::default()
+            },
+            ..LayoutTuning::default()
+        }));
+        let mut out_fill = page.clone();
+        let drawn_fill = LayoutTypesetter::new()
+            .with_tuning(tuning)
+            .typeset(&input, &mut out_fill)
+            .unwrap();
+        let bubble_h_fill = drawn_fill[0].rect[3] - drawn_fill[0].rect[1];
+        let sfx_h_fill = drawn_fill[2].rect[3] - drawn_fill[2].rect[1];
+
+        assert!(
+            bubble_h_fill > bubble_h_default * 2,
+            "expected fill_bubble height ({bubble_h_fill}) to be much larger than default ({bubble_h_default})"
+        );
+        assert_eq!(
+            sfx_h_fill, sfx_h_default,
+            "outside-bubble SFX should remain untouched"
         );
     }
 }

@@ -196,6 +196,106 @@ pub fn chat_request_body(
     body
 }
 
+fn numbered_instructions(
+    src_name: &str,
+    tgt_name: &str,
+    context: Option<&str>,
+    glossary: &[(String, String)],
+) -> String {
+    let mut b = format!(
+        "Translate manga/comic dialogue from {src_name} to {tgt_name}. \
+         Be natural and concise, like a published translation. \
+         Keep names and honorifics (-san, -kun). \
+         Short sound effects get a short {tgt_name} equivalent. \
+         Keep every ¶ mark where it belongs in the translation; it separates the parts of one speech bubble. \
+         Output only one `[id] translation` line per input item, keeping the exact `[id]` prefix, with no extra commentary."
+    );
+    let ctx = context_or_empty(context);
+    if !ctx.is_empty() {
+        b.push_str(&format!(
+            "\nContext from the previous page (reference only, do not translate): {ctx}"
+        ));
+    }
+    let terms: Vec<String> = glossary
+        .iter()
+        .filter(|(source, _)| !source.trim().is_empty())
+        .map(|(source, target)| {
+            format!("{} => {}", one_line(source).trim(), one_line(target).trim())
+        })
+        .collect();
+    if !terms.is_empty() {
+        b.push_str(&format!(
+            "\nGlossary, always use these translations: {}",
+            terms.join("; ")
+        ));
+    }
+    b
+}
+
+fn numbered_lines_input(segs: &[Segment]) -> String {
+    segs.iter()
+        .map(|s| format!("[{}] {}", s.id, one_line(&s.text)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Body for `/v1/chat/completions` using numbered `[id] text` lines instead of JSON.
+pub fn index_request_body(
+    model: &str,
+    segs: &[Segment],
+    src_name: &str,
+    tgt_name: &str,
+    context: Option<&str>,
+    glossary: &[(String, String)],
+    disable_thinking: bool,
+) -> Value {
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": numbered_instructions(src_name, tgt_name, context, glossary)},
+            {"role": "user", "content": numbered_lines_input(segs)},
+        ],
+        "temperature": 0.2,
+        "max_tokens": chat_max_tokens_for(segs),
+        "stream": false,
+    });
+    if disable_thinking {
+        body["reasoning_effort"] = json!("none");
+    }
+    body
+}
+
+/// Body for `/v1/chat/completions` tailored for Gemma / TranslateGemma (single user message, no system role).
+pub fn gemma_request_body(
+    model: &str,
+    segs: &[Segment],
+    src_name: &str,
+    tgt_name: &str,
+    context: Option<&str>,
+    glossary: &[(String, String)],
+    disable_thinking: bool,
+) -> Value {
+    let prompt = format!(
+        "{}\n\nInput:\n{}",
+        numbered_instructions(src_name, tgt_name, context, glossary),
+        numbered_lines_input(segs)
+    );
+    let mut body = json!({
+        "model": model,
+        "messages": [
+            {"role": "user", "content": prompt},
+        ],
+        "temperature": 0.1,
+        "top_p": 0.95,
+        "max_tokens": chat_max_tokens_for(segs),
+        "stream": false,
+    });
+    if disable_thinking {
+        body["reasoning_effort"] = json!("none");
+    }
+    body
+}
+
 /// Parses `[id] text` lines (continuation lines are joined); `ids` drops ids nobody asked for.
 pub fn parse_numbered_lines(out: &str, ids: Option<&[usize]>) -> BTreeMap<usize, String> {
     let cut = [out.find(TAG), out.find(BOS)]

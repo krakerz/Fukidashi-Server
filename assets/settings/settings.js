@@ -22,6 +22,7 @@ const BASE_KEYS = [
   'translate_target',
   'openai_base_url',
   'openai_model',
+  'openai_prompt_style',
   'openai_api_key',
   'allow_client_translator',
 ];
@@ -62,7 +63,7 @@ const OCR_LAYOUT_NOTE =
 /** Layout keys are only bound when the page has their markup, so an older page never breaks. */
 const KEYS = [
   ...BASE_KEYS,
-  ...['split_bubbles', ...Object.keys(LAYOUT_RANGES)].filter(
+  ...['split_bubbles', 'text_font_size_aware', 'text_fill_bubble', ...Object.keys(LAYOUT_RANGES)].filter(
     (key) => document.getElementById(key) && document.getElementById(`field-${key}`),
   ),
 ];
@@ -116,6 +117,8 @@ function readInput(key) {
     case 'check_updates':
     case 'render_cache':
     case 'split_bubbles':
+    case 'text_font_size_aware':
+    case 'text_fill_bubble':
     case 'allow_client_translator':
       return el.checked;
     case 'threads': {
@@ -152,6 +155,8 @@ function writeInput(key, value) {
     case 'check_updates':
     case 'render_cache':
     case 'split_bubbles':
+    case 'text_font_size_aware':
+    case 'text_fill_bubble':
     case 'allow_client_translator':
       el.checked = Boolean(value);
       break;
@@ -337,6 +342,14 @@ function updateApiKeyUi() {
   btn.classList.toggle('ghost', clearApiKey);
 }
 
+const PROMPT_STYLE_LABELS = {
+  auto: 'Auto-detect (from model)',
+  plamo: 'PLaMo',
+  index: 'Index (numbered lines)',
+  gemma: 'Gemma / TranslateGemma',
+  chat_json: 'Generic (Chat JSON)',
+};
+
 function renderChoices(choices) {
   if (!choices) {
     return;
@@ -345,6 +358,14 @@ function renderChoices(choices) {
   if (Array.isArray(choices.translate_backends)) {
     backendEl.replaceChildren(
       ...choices.translate_backends.map((code) => new Option(BACKEND_LABELS[code] || code, code)),
+    );
+  }
+  const promptEl = $('openai_prompt_style');
+  if (promptEl && Array.isArray(choices.openai_prompt_styles)) {
+    promptEl.replaceChildren(
+      ...choices.openai_prompt_styles.map(
+        (code) => new Option(PROMPT_STYLE_LABELS[code] || code, code),
+      ),
     );
   }
   const targetEl = $('translate_target');

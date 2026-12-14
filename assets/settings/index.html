@@ -509,6 +509,18 @@
                   <p class="note" id="note-openai_model"></p>
                 </div>
 
+                <div class="field" id="field-openai_prompt_style">
+                  <div class="field-head">
+                    <label for="openai_prompt_style">Prompt style</label>
+                  </div>
+                  <div class="select-wrap">
+                    <select id="openai_prompt_style"></select>
+                    <svg class="ico-sm select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                  </div>
+                  <p class="hint">Auto-detects from model name (PLaMo, Gemma/TranslateGemma, or Generic).</p>
+                  <p class="note" id="note-openai_prompt_style"></p>
+                </div>
+
                 <div class="field field-full" id="field-openai_api_key">
                   <div class="field-head">
                     <label for="openai_api_key">OpenAI API key</label>
@@ -581,6 +593,38 @@
                 <input type="number" id="text_vertical_min_aspect" min="0.30" max="1.50" step="0.05" inputmode="decimal" placeholder="0.75">
                 <p class="hint">Minimum width-to-height ratio for vertical text inside a bubble (0.30–1.50, default 0.75).</p>
                 <p class="note" id="note-text_vertical_min_aspect"></p>
+              </div>
+
+              <div class="field field-toggle field-full" id="field-text_font_size_aware">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="text_font_size_aware">Font-size aware typesetting</label>
+                    </div>
+                    <p class="hint">Match each bubble's target font size to the raw source text size (shrinking only when needed to fit).</p>
+                  </div>
+                  <label class="switch" aria-label="Font-size aware typesetting">
+                    <input type="checkbox" id="text_font_size_aware" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-text_font_size_aware"></p>
+              </div>
+
+              <div class="field field-toggle field-full" id="field-text_fill_bubble">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="text_fill_bubble">Fill bubbles</label>
+                    </div>
+                    <p class="hint">Grow text to fill each speech bubble as much as possible (overrides page median and raw font-size caps; excludes text outside bubbles like SFX).</p>
+                  </div>
+                  <label class="switch" aria-label="Fill bubbles">
+                    <input type="checkbox" id="text_fill_bubble" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-text_fill_bubble"></p>
               </div>
             </div>
 
