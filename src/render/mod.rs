@@ -803,6 +803,8 @@ mod tests {
             lobes: Vec::new(),
             role: None,
             style: None,
+            split: None,
+            placement: None,
         }
     }
 

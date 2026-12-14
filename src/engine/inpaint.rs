@@ -125,6 +125,8 @@ pub trait Inpainter: Send + Sync {
                 lobes: Vec::new(),
                 role: None,
                 style: None,
+                split: None,
+                placement: None,
             })
             .collect();
         self.clean(page, &regions, extra_dilate)
@@ -800,6 +802,8 @@ mod tests {
             lobes: Vec::new(),
             role: None,
             style: None,
+            split: None,
+            placement: None,
         }
     }
 
