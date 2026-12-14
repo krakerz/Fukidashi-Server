@@ -616,6 +616,44 @@ async fn settings_are_loopback_only() {
         .unwrap();
     assert_eq!(page.status(), StatusCode::OK);
     assert!(page.headers().contains_key("content-security-policy"));
+
+    // Browser navigation to / when remote settings are disabled gets a non-blank landing page.
+    let root = lan
+        .clone()
+        .oneshot(Request::get("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(root.status(), StatusCode::OK);
+    let root_bytes = axum::body::to_bytes(root.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&root_bytes).contains("Fukidashi Server"));
+
+    // Enabling remote settings + IP whitelist allows only whitelisted LAN peers (and loopback).
+    let (status, _) = send_json(
+        &t.app,
+        Method::PUT,
+        "/v1/settings",
+        json!({
+            "settings_allow_remote": true,
+            "settings_allowed_ips": ["192.168.1.20"]
+        }),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let req = Request::get("/v1/settings")
+        .header("host", "192.168.1.10:5000")
+        .body(Body::empty())
+        .unwrap();
+    let res = lan.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    let other_lan = app_for(&t.state, "192.168.1.99:5000");
+    let (status, body) = get_json(&other_lan, "/v1/settings").await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["error"], "not_local");
 }
 
 #[tokio::test]

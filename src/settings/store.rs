@@ -51,6 +51,8 @@ pub(super) struct SettingsUpdate {
     pub(super) cache_dir: Option<PathBuf>,
     pub(super) cache_max_mb: Option<u64>,
     pub(super) allow_public: Option<bool>,
+    pub(super) settings_allow_remote: Option<bool>,
+    pub(super) settings_allowed_ips: Option<Vec<String>>,
     pub(super) fetch_concurrency: Option<usize>,
     pub(super) job_idle_minutes: Option<u64>,
     pub(super) threads: Option<usize>,
@@ -188,6 +190,9 @@ impl SettingsUpdate {
         }
         if let Some(list) = &self.allowed_lrr_servers {
             self.allowed_lrr_servers = Some(normalize_lrr_list(list)?);
+        }
+        if let Some(list) = &self.settings_allowed_ips {
+            self.settings_allowed_ips = Some(crate::config::normalize_ip_whitelist(list)?);
         }
         if let Some(target) = &self.translate_target
             && !lang::is_supported_target(target)
@@ -412,6 +417,9 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(v) = update.allow_public {
         doc["allow_public"] = toml_edit::value(v);
     }
+    if let Some(v) = update.settings_allow_remote {
+        doc["settings_allow_remote"] = toml_edit::value(v);
+    }
     if let Some(v) = update.fetch_concurrency {
         doc["fetch_concurrency"] = toml_edit::value(i64::try_from(v)?);
     }
@@ -541,6 +549,10 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(list) = &update.allowed_lrr_servers {
         let array: Array = list.iter().map(String::as_str).collect();
         doc["allowed_lrr_servers"] = toml_edit::value(array);
+    }
+    if let Some(list) = &update.settings_allowed_ips {
+        let array: Array = list.iter().map(String::as_str).collect();
+        doc["settings_allowed_ips"] = toml_edit::value(array);
     }
     if let Some(roles) = &update.region_roles {
         write_role_policies(&mut doc, "region_roles", roles);

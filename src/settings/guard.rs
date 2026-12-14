@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use axum::extract::rejection::ExtensionRejection;
 use axum::extract::{ConnectInfo, Request, State};
-use axum::http::{Method, header};
+use axum::http::{Method, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 
 use super::Settings;
 use crate::api::ApiError;
@@ -19,8 +19,32 @@ pub(super) async fn local_only(
     next: Next,
 ) -> Response {
     let peer = peer.ok().map(|ConnectInfo(addr)| addr.ip());
+    let wants_html = matches!(*request.method(), Method::GET | Method::HEAD)
+        && request
+            .headers()
+            .get(header::ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("text/html"));
     match check_request(&settings, peer, &request) {
         Ok(()) => next.run(request).await,
+        Err(ApiError::NotLocal) if wants_html => (
+            StatusCode::FORBIDDEN,
+            Html(
+                "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+                 <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+                 <meta name=\"color-scheme\" content=\"dark light\">\
+                 <title>Fukidashi Server — Settings Restricted</title>\
+                 <style>body{font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1.25rem;line-height:1.5}\
+                 code{padding:.15em .35em;border-radius:4px;background:rgba(127,127,127,.15)}</style></head>\
+                 <body><h1>Settings are local-only</h1>\
+                 <p>Remote access to the settings page is disabled on this server.</p>\
+                 <p>To open settings from another device on your network, enable \
+                 <code>settings_allow_remote = true</code> in <code>config.toml</code> \
+                 (or toggle it in the local settings UI), and optionally restrict access with \
+                 <code>settings_allowed_ips</code>.</p></body></html>",
+            ),
+        )
+            .into_response(),
         Err(e) => e.into_response(),
     }
 }
@@ -30,7 +54,7 @@ fn check_request(
     peer: Option<IpAddr>,
     request: &Request,
 ) -> Result<(), ApiError> {
-    if !peer.is_some_and(|ip| settings.is_local(ip)) {
+    if !peer.is_some_and(|ip| settings.settings_ip_allowed(ip)) {
         return Err(ApiError::NotLocal);
     }
     let host = match request.headers().get(header::HOST) {
@@ -38,7 +62,7 @@ fn check_request(
         None => request.uri().authority().map(|a| a.as_str()),
     };
     if let Some(host) = host
-        && !host_is_local(host, settings.bound_ip())
+        && !host_allowed(host, settings)
     {
         return Err(ApiError::NotLocal);
     }
@@ -64,13 +88,7 @@ fn check_request(
 
 /// `localhost`, a loopback literal or the bound IP, with or without a port.
 fn host_is_local(host: &str, bound: Option<IpAddr>) -> bool {
-    let name = if let Some(rest) = host.strip_prefix('[') {
-        rest.split(']').next().unwrap_or(rest)
-    } else if host.matches(':').count() == 1 {
-        host.split(':').next().unwrap_or(host)
-    } else {
-        host
-    };
+    let name = strip_host_port(host);
     if name.eq_ignore_ascii_case("localhost") {
         return true;
     }
@@ -78,6 +96,30 @@ fn host_is_local(host: &str, bound: Option<IpAddr>) -> bool {
         let ip = ip.to_canonical();
         ip.is_loopback() || Some(ip) == bound
     })
+}
+
+fn host_allowed(host: &str, settings: &Settings) -> bool {
+    if host_is_local(host, settings.bound_ip()) {
+        return true;
+    }
+    if !settings.settings_allow_remote() {
+        return false;
+    }
+    let name = strip_host_port(host);
+    if let Ok(ip) = name.parse::<IpAddr>() {
+        return crate::lan::is_lan(ip) || settings.allow_public();
+    }
+    name.to_ascii_lowercase().ends_with(".local")
+}
+
+fn strip_host_port(host: &str) -> &str {
+    if let Some(rest) = host.strip_prefix('[') {
+        rest.split(']').next().unwrap_or(rest)
+    } else if host.matches(':').count() == 1 {
+        host.split(':').next().unwrap_or(host)
+    } else {
+        host
+    }
 }
 
 #[cfg(test)]
