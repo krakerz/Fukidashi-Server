@@ -384,8 +384,8 @@ impl AsStrKey for RegionStyle {
 
 /// Sets the keys of `update` in the `config.toml` text, keeping comments and other keys.
 ///
-/// The result must still load as a [`FileConfig`], so an unknown key already in the
-/// file is reported instead of written back.
+/// The result must still load as a [`FileConfig`], while unknown keys already in the file
+/// (e.g. from a newer version) are preserved.
 fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     let mut doc: DocumentMut = text.parse().context("config.toml is not valid TOML")?;
     if let Some(v) = update.listen {
@@ -583,8 +583,9 @@ mod tests {
     }
 
     #[test]
-    fn update_refuses_a_file_with_unknown_keys() {
-        assert!(apply_update("bogus = 1\n", &update()).is_err());
+    fn update_preserves_unknown_keys() {
+        let out = apply_update("future_key = 1\n", &update()).unwrap();
+        assert!(out.contains("future_key = 1"));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use crate::render::{RenderStyle, fonts};
 
 /// Pipeline actions enabled for one [`RegionRole`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RolePolicy {
     pub translate: bool,
     pub clean: bool,
@@ -28,7 +28,7 @@ impl Default for RolePolicy {
 
 /// Partial `config.toml` / API override for [`RolePolicy`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct RolePolicyOverride {
     pub translate: Option<bool>,
     pub clean: Option<bool>,
@@ -37,7 +37,7 @@ pub struct RolePolicyOverride {
 
 /// Partial typesetting override for one [`RegionStyle`] or [`RegionRole`].
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default)]
 pub struct StyleOverride {
     pub font: Option<String>,
     pub font_scale: Option<f32>,

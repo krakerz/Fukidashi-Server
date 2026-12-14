@@ -166,8 +166,9 @@ impl Default for Config {
 }
 
 /// Every key of `config.toml`; all optional.
+///
+/// Unknown keys are ignored so a newer `config.toml` does not block an older binary from starting.
 #[derive(Debug, Default, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct FileConfig {
     pub(crate) listen: Option<SocketAddr>,
     pub(crate) device: Option<Device>,
@@ -220,7 +221,7 @@ impl FileConfig {
     /// Parses `path`; `Ok(None)` when no file exists there.
     ///
     /// # Errors
-    /// The file exists but cannot be read or parsed (unknown keys included).
+    /// The file exists but cannot be read or parsed as valid TOML / valid known-field values.
     pub(crate) fn read(path: &Path) -> Result<Option<Self>> {
         if !path.is_file() {
             return Ok(None);
@@ -466,7 +467,8 @@ mod tests {
         let err = Config::load(Some(&path), Overrides::default()).unwrap_err();
         assert!(format!("{err:#}").contains("split_waist_ratio"), "{err:#}");
         std::fs::write(&path, "split_foo = 1\n").unwrap();
-        assert!(Config::load(Some(&path), Overrides::default()).is_err());
+        let c = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert_eq!(c.layout, LayoutTuning::default());
     }
 
     #[test]
@@ -502,11 +504,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_key_is_an_error() {
+    fn unknown_key_is_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, "bogus = 1\n").unwrap();
-        assert!(Config::load(Some(&path), Overrides::default()).is_err());
+        std::fs::write(&path, "future_key = 1\n[future_section.sub]\nflag = true\n").unwrap();
+        assert!(Config::load(Some(&path), Overrides::default()).is_ok());
     }
 
     #[test]
