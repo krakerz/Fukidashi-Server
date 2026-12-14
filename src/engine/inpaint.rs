@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use tracing::debug;
 
 use super::Region;
-use super::classify::RegionRole;
+use super::classify::{RegionRole, RegionStyle};
 use super::device::{self, Provider};
 use super::mask::{Mask, dilate};
 use crate::models;
@@ -664,7 +664,11 @@ pub fn clean_page_with_sfx(
 ) -> Result<Vec<Patch>> {
     let specs: Vec<CleanSpec> = regions
         .iter()
-        .filter(|r| !(skip_sfx_inpaint && r.role == Some(RegionRole::Sfx) && r.bubble.is_none()))
+        .filter(|r| {
+            !(skip_sfx_inpaint
+                && r.role == Some(RegionRole::Sfx)
+                && (r.bubble.is_none() || r.style == Some(RegionStyle::BrushSfx)))
+        })
         .filter_map(|r| {
             let mask = r.mask.clone()?;
             Some(CleanSpec {
@@ -1360,6 +1364,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(patches.len(), 1);
+
+        // BrushSfx with a traced bubble is still skipped when skip_sfx_inpaint = true
+        let mut brush_sfx_with_bubble = region_with_mask(3, bbox, &blob_mask());
+        brush_sfx_with_bubble.role = Some(RegionRole::Sfx);
+        brush_sfx_with_bubble.style = Some(RegionStyle::BrushSfx);
+        brush_sfx_with_bubble.bubble = Some([0, 0, 128, 128]);
+        let patches = clean_page_with_sfx(
+            &page,
+            &[brush_sfx_with_bubble],
+            DEFAULT_EXTRA_DILATE,
+            true,
+            &mut grey_model,
+        )
+        .unwrap();
+        assert!(patches.is_empty());
     }
 
     #[test]

@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.17.1] — 2026-12-14
+
+### Fixed
+- Hand-drawn `brush_sfx` regions are no longer inpainted or overwritten when `skip_sfx_inpaint` is enabled, even if a bubble is traced around them.
+
 ## [0.17.0] — 2026-12-14
 
 ### Added

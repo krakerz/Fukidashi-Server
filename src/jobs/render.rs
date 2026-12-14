@@ -16,7 +16,7 @@ use super::types::{
 use super::{GateId, Inner, Jobs};
 use crate::cache::BookKey;
 use crate::engine::inpaint::{CleanSpec, Inpainter, clean_flat_bubbles, leftover_specs};
-use crate::engine::{PageResult, Region, RegionRole};
+use crate::engine::{PageResult, Region, RegionRole, RegionStyle};
 use crate::lrr::LrrSource;
 use crate::render::fonts::{self, FontStatus, FontStore};
 use crate::render::{
@@ -812,8 +812,12 @@ pub(super) fn compose_page_with_behavior(
     let should_clean_region = |r: &Region| {
         let policy = behavior.policy_for(r.role, skip_sfx);
         if !policy.clean {
-            // Preserve oval-bubble dialogue misclassified as Sfx when skip_sfx is true.
-            return skip_sfx && r.role == Some(RegionRole::Sfx) && r.bubble.is_some();
+            // Preserve oval-bubble dialogue misclassified as Sfx when skip_sfx is true,
+            // but never clean BrushSfx even if a bubble was traced around it.
+            return skip_sfx
+                && r.role == Some(RegionRole::Sfx)
+                && r.bubble.is_some()
+                && r.style != Some(RegionStyle::BrushSfx);
         }
         true
     };
