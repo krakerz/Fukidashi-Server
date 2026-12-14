@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import io
 import json
@@ -345,6 +346,61 @@ def _iter_raw_pages(raw_dir: Path, max_pages: int = 0):
                 print(f"warn: skipping bad archive {path}", file=sys.stderr)
 
 
+def _process_raw_page(
+    server_url: str,
+    fname: str,
+    data: bytes,
+    page_hash: str,
+    out_dir: Path,
+    existing_ids: set[str],
+    resize_to: int | None,
+) -> tuple[str, list[dict[str, Any]], int, int]:
+    """Run OCR + crop PNGs in a worker thread; return (page_hash, records, skipped_existing, skipped_invalid)."""
+    res = _multipart_ocr(server_url, fname, data)
+    with Image.open(io.BytesIO(data)) as im:
+        img = im.convert("RGB")
+    img_w, img_h = img.size
+
+    records: list[dict[str, Any]] = []
+    skipped_existing = 0
+    skipped_invalid = 0
+
+    for idx, region in enumerate(res.get("regions") or []):
+        box = region.get("box") or region.get("bbox")
+        region_id = region.get("id", idx)
+        if not isinstance(box, list) or len(box) != 4:
+            skipped_invalid += 1
+            continue
+        sample_id = f"{page_hash}_{region_id}"
+        crop_rel = f"crops/{sample_id}.png"
+        crop_abs = out_dir / crop_rel
+        if sample_id in existing_ids and crop_abs.is_file():
+            skipped_existing += 1
+            continue
+        crop_box = compute_padded_crop_box(box, img_w, img_h, scale=1.5)
+        if crop_box is None:
+            skipped_invalid += 1
+            continue
+        crop_img = img.crop(crop_box)
+        if resize_to is not None and resize_to > 0:
+            crop_img = crop_img.resize((resize_to, resize_to), _BILINEAR)
+        crop_img.save(crop_abs, format="PNG")
+        records.append(
+            {
+                "id": sample_id,
+                "crop": crop_rel,
+                "page_hash": page_hash,
+                "region_id": region_id,
+                "box": box,
+                "text": region.get("text", ""),
+                "has_bubble": bool(region.get("bubble")),
+                "vertical": bool(region.get("vertical", False)),
+            }
+        )
+
+    return page_hash, records, skipped_existing, skipped_invalid
+
+
 def dump_from_raw(
     raw_dir: Path,
     cache_dir: Path,
@@ -354,6 +410,7 @@ def dump_from_raw(
     limit: int = 0,
     resize_to: int | None = None,
     raw_pages: int = 0,
+    workers: int = 4,
 ) -> dict[str, int]:
     """Run /v1/ocr/image on raw images / CBZ archives and append crops directly to out_dir."""
     proc: subprocess.Popen[bytes] | None = None
@@ -410,12 +467,63 @@ def dump_from_raw(
     }
 
     bar = _ProgressBar("Raw", total_pages) if total_pages > 0 else None
+    workers = max(1, workers)
+    max_in_flight = workers * 2
 
     try:
         with (
             manifest_path.open("a", encoding="utf-8") as mf,
             done_pages_path.open("a", encoding="utf-8") as df,
+            concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool,
         ):
+            pending: dict[concurrent.futures.Future[tuple[str, list[dict[str, Any]], int, int]], str] = {}
+
+            def drain_one(block: bool = True) -> None:
+                if not pending:
+                    return
+                timeout = None if block else 0
+                done_futs, _ = concurrent.futures.wait(
+                    pending.keys(),
+                    timeout=timeout,
+                    return_when=concurrent.futures.FIRST_COMPLETED,
+                )
+                for fut in done_futs:
+                    fname = pending.pop(fut)
+                    stats["raw_pages"] += 1
+                    try:
+                        page_hash, records, sk_ex, sk_inv = fut.result()
+                    except Exception as exc:
+                        print(f"\nwarn: failed OCR on {fname}: {exc}", file=sys.stderr)
+                        if bar is not None:
+                            bar.update(
+                                stats["raw_pages"],
+                                extra=f"dumped={stats['dumped']} skipped_pages={stats['skipped_pages']}",
+                            )
+                        continue
+
+                    stats["skipped_existing"] += sk_ex
+                    stats["skipped_invalid"] += sk_inv
+                    for rec in records:
+                        if limit > 0 and stats["total_manifest"] >= limit:
+                            break
+                        sid = rec["id"]
+                        if sid not in existing_ids:
+                            mf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                            existing_ids.add(sid)
+                            stats["total_manifest"] += 1
+                        stats["dumped"] += 1
+
+                    existing_pages.add(page_hash)
+                    df.write(page_hash + "\n")
+                    mf.flush()
+                    df.flush()
+
+                    if bar is not None:
+                        bar.update(
+                            stats["raw_pages"],
+                            extra=f"dumped={stats['dumped']} skipped_pages={stats['skipped_pages']}",
+                        )
+
             for fname, data in _iter_raw_pages(raw_dir, max_pages=raw_pages):
                 if limit > 0 and stats["total_manifest"] >= limit:
                     break
@@ -431,74 +539,27 @@ def dump_from_raw(
                         )
                     continue
 
-                try:
-                    res = _multipart_ocr(server_url, fname, data)
-                except Exception as exc:
-                    print(f"\nwarn: failed OCR on {fname}: {exc}", file=sys.stderr)
-                    stats["raw_pages"] += 1
-                    if bar is not None:
-                        bar.update(
-                            stats["raw_pages"],
-                            extra=f"dumped={stats['dumped']} skipped_pages={stats['skipped_pages']}",
-                        )
-                    continue
+                while len(pending) >= max_in_flight:
+                    drain_one(block=True)
 
-                stats["raw_pages"] += 1
-                try:
-                    with Image.open(io.BytesIO(data)) as im:
-                        img = im.convert("RGB")
-                except Exception:
-                    continue
-                img_w, img_h = img.size
+                if limit > 0 and stats["total_manifest"] >= limit:
+                    break
 
-                for idx, region in enumerate(res.get("regions") or []):
-                    if limit > 0 and stats["total_manifest"] >= limit:
-                        break
-                    box = region.get("box") or region.get("bbox")
-                    region_id = region.get("id", idx)
-                    if not isinstance(box, list) or len(box) != 4:
-                        stats["skipped_invalid"] += 1
-                        continue
-                    sample_id = f"{page_hash}_{region_id}"
-                    crop_rel = f"crops/{sample_id}.png"
-                    crop_abs = out_dir / crop_rel
-                    if sample_id in existing_ids and crop_abs.is_file():
-                        stats["skipped_existing"] += 1
-                        continue
-                    crop_box = compute_padded_crop_box(box, img_w, img_h, scale=1.5)
-                    if crop_box is None:
-                        stats["skipped_invalid"] += 1
-                        continue
-                    crop_img = img.crop(crop_box)
-                    if resize_to is not None and resize_to > 0:
-                        crop_img = crop_img.resize((resize_to, resize_to), _BILINEAR)
-                    crop_img.save(crop_abs, format="PNG")
-                    record = {
-                        "id": sample_id,
-                        "crop": crop_rel,
-                        "page_hash": page_hash,
-                        "region_id": region_id,
-                        "box": box,
-                        "text": region.get("text", ""),
-                        "has_bubble": bool(region.get("bubble")),
-                        "vertical": bool(region.get("vertical", False)),
-                    }
-                    if sample_id not in existing_ids:
-                        mf.write(json.dumps(record, ensure_ascii=False) + "\n")
-                        existing_ids.add(sample_id)
-                        stats["total_manifest"] += 1
-                    stats["dumped"] += 1
+                fut = pool.submit(
+                    _process_raw_page,
+                    server_url,
+                    fname,
+                    data,
+                    page_hash,
+                    out_dir,
+                    set(existing_ids),
+                    resize_to,
+                )
+                pending[fut] = fname
+                drain_one(block=False)
 
-                existing_pages.add(page_hash)
-                df.write(page_hash + "\n")
-                mf.flush()
-                df.flush()
-
-                if bar is not None:
-                    bar.update(
-                        stats["raw_pages"],
-                        extra=f"dumped={stats['dumped']} skipped_pages={stats['skipped_pages']}",
-                    )
+            while pending:
+                drain_one(block=True)
     finally:
         if bar is not None:
             bar.finish(
@@ -566,6 +627,12 @@ def main() -> int:
         default=None,
         help="Path to fukidashi-server binary when auto-starting for --raw-dir",
     )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=4,
+        help="Concurrent worker threads for --raw-dir OCR + cropping (default: 4)",
+    )
     args = parser.parse_args()
 
     cache_dir = args.cache_dir.expanduser().resolve()
@@ -585,6 +652,7 @@ def main() -> int:
             limit=args.limit,
             resize_to=args.resize if args.resize > 0 else None,
             raw_pages=args.raw_pages,
+            workers=args.workers,
         )
         print(
             f"Raw done: raw_pages={rstats['raw_pages']} skipped_pages={rstats['skipped_pages']} "
