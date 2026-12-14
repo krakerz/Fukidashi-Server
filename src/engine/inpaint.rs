@@ -471,6 +471,65 @@ fn expand_halo(crop: &RgbImage, core: &GrayImage, every: &GrayImage) -> GrayImag
     out
 }
 
+/// Dilates `mask` by `radius` px, stopping at dark bubble/panel borders (`luma < 90`)
+/// beyond the immediate 1 px glyph fringe when the immediate background around `mask` is light.
+fn dilated_preserving_borders(crop: &RgbImage, mask: &GrayImage, radius: usize) -> GrayImage {
+    if radius <= 1 {
+        return dilated(mask, radius);
+    }
+    let inner = dilated(mask, 1);
+    let ring = dilated(&inner, 2);
+    let mut ring_lumas: Vec<f32> = ring
+        .enumerate_pixels()
+        .filter(|&(x, y, p)| p[0] > 0 && inner.get_pixel(x, y)[0] == 0)
+        .map(|(x, y, _)| luma(crop.get_pixel(x, y)))
+        .collect();
+    let bg_light = if ring_lumas.len() >= MIN_RING_PIXELS {
+        let mid = ring_lumas.len() / 2;
+        let (_, &mut med, _) = ring_lumas.select_nth_unstable_by(mid, f32::total_cmp);
+        med >= FLAT_LIGHT_MIN
+    } else {
+        false
+    };
+    if !bg_light {
+        return dilated(mask, radius);
+    }
+    let mut out = inner;
+    let (w, h) = (out.width(), out.height());
+    let mut frontier: Vec<(u32, u32)> = out
+        .enumerate_pixels()
+        .filter(|(_, _, p)| p[0] > 0)
+        .map(|(x, y, _)| (x, y))
+        .collect();
+    for _step in 1..radius {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for &(x, y) in &frontier {
+            let x0 = x.saturating_sub(1);
+            let y0 = y.saturating_sub(1);
+            let x1 = (x + 1).min(w.saturating_sub(1));
+            let y1 = (y + 1).min(h.saturating_sub(1));
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if out.get_pixel(nx, ny)[0] > 0 {
+                        continue;
+                    }
+                    // Keep dark bubble outlines / panel borders intact outside the 1 px fringe.
+                    if luma(crop.get_pixel(nx, ny)) < 90.0 {
+                        continue;
+                    }
+                    out.put_pixel(nx, ny, Luma([255]));
+                    next.push((nx, ny));
+                }
+            }
+        }
+        frontier = next;
+    }
+    out
+}
+
 /// Inpaints one region. `run` is the model: CHW RGB 0..1 image plus 0/1 mask in, CHW out.
 fn inpaint_region(
     page: &RgbImage,
@@ -490,11 +549,11 @@ fn inpaint_region(
     own.paste_into(&mut mine, origin);
 
     let crop = imageops::crop_imm(page, win.x, win.y, win.s, win.s).to_image();
-    let mut core = dilated(&mine, extra_dilate);
+    let mut core = dilated_preserving_borders(&crop, &mine, extra_dilate);
     if needs_patch(page, own, all, extra_dilate) {
         core = expand_halo(&crop, &core, &every);
     }
-    let mut every_dilated = dilated(&every, extra_dilate);
+    let mut every_dilated = dilated_preserving_borders(&crop, &every, extra_dilate);
     for (x, y, p) in core.enumerate_pixels() {
         if p[0] > 0 {
             every_dilated.put_pixel(x, y, Luma([255]));
@@ -1106,5 +1165,28 @@ mod tests {
         }
         let expanded = expand_halo(&crop, &core, &core);
         assert_eq!(expanded.as_raw(), core.as_raw());
+    }
+
+    #[test]
+    fn dilation_stops_at_dark_bubble_border_on_light_bg() {
+        let mut crop = RgbImage::from_pixel(64, 64, Rgb([250, 250, 250]));
+        // Black bubble border at x=20..23
+        for y in 10..54 {
+            for x in 20..23 {
+                crop.put_pixel(x, y, Rgb([10, 10, 10]));
+            }
+        }
+        // Text mask at x=25..35, y=24..40 (2 px away from the border)
+        let mut mask = GrayImage::new(64, 64);
+        for y in 24..40 {
+            for x in 25..35 {
+                mask.put_pixel(x, y, Luma([255]));
+            }
+        }
+        let d = dilated_preserving_borders(&crop, &mask, 4);
+        // 1px fringe at x=24 is included, but border at x=20..22 is preserved.
+        assert_eq!(d.get_pixel(24, 30)[0], 255);
+        assert_eq!(d.get_pixel(22, 30)[0], 0);
+        assert_eq!(d.get_pixel(21, 30)[0], 0);
     }
 }

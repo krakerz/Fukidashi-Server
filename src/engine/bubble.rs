@@ -140,6 +140,86 @@ pub fn trace_bubble_with_lines(
     }
 }
 
+/// Like [`trace_bubble_with_lines`], but clamps the flood-fill search window to
+/// `clamp` (an ML-detected bubble box) and falls back to an inset rect inside
+/// `clamp` if a border-crossing glyph still causes the fill to leak.
+pub fn trace_bubble_clamped(
+    img: &RgbImage,
+    bbox: [i32; 4],
+    mask: Option<&Mask>,
+    lines: &[[i32; 4]],
+    t: &TraceTuning,
+    clamp: [i32; 4],
+) -> BubbleTrace {
+    let (iw, ih) = (img.width(), img.height());
+    if iw == 0 || ih == 0 {
+        return BubbleTrace::default();
+    }
+    let l = (bbox[0].max(0) as u32).min(iw);
+    let top = (bbox[1].max(0) as u32).min(ih);
+    let r = (bbox[2].max(0) as u32).min(iw);
+    let b = (bbox[3].max(0) as u32).min(ih);
+    if r <= l || b <= top {
+        return BubbleTrace::default();
+    }
+    let cl = (clamp[0].saturating_sub(2).max(0) as u32).min(iw);
+    let ct = (clamp[1].saturating_sub(2).max(0) as u32).min(ih);
+    let cr = ((clamp[2] + 2).max(0) as u32).min(iw);
+    let cb = ((clamp[3] + 2).max(0) as u32).min(ih);
+    if cr <= cl || cb <= ct {
+        return BubbleTrace::default();
+    }
+    let gray = mask.and_then(|m| m.to_gray().ok());
+    if let Some(median) = sample_bubble_bg(img, [l, top, r, b], gray.as_ref(), t.color_tol)
+        && let Some(fill) = trace_fill_with_clamp(
+            img,
+            [l, top, r, b],
+            gray.as_ref(),
+            lines,
+            median,
+            t,
+            Some([cl, ct, cr, cb]),
+        )
+    {
+        let rect = if gray.is_some() {
+            fill.rect
+        } else {
+            [
+                fill.rect[0].min(bbox[0]),
+                fill.rect[1].min(bbox[1]),
+                fill.rect[2].max(bbox[2]),
+                fill.rect[3].max(bbox[3]),
+            ]
+        };
+        return BubbleTrace {
+            rect: Some(rect),
+            outline: Some(fill.outline),
+            room: None,
+            lobes: fill.lobes,
+        };
+    }
+
+    // Fallback when a glyph crosses the bubble border: inset the ML bubble box
+    // by 8% on each side (keeping `bbox` covered inside `clamp`).
+    let cw = (clamp[2] - clamp[0]).max(1);
+    let ch = (clamp[3] - clamp[1]).max(1);
+    let pad_x = (cw as f32 * 0.08).round() as i32;
+    let pad_y = (ch as f32 * 0.08).round() as i32;
+    let inset = [
+        (clamp[0] + pad_x).min(bbox[0].max(clamp[0])),
+        (clamp[1] + pad_y).min(bbox[1].max(clamp[1])),
+        (clamp[2] - pad_x).max(bbox[2].min(clamp[2])),
+        (clamp[3] - pad_y).max(bbox[3].min(clamp[3])),
+    ];
+    let rect = (inset[2] > inset[0] && inset[3] > inset[1]).then_some(inset);
+    BubbleTrace {
+        rect,
+        outline: Some(clamp),
+        room: None,
+        lobes: Vec::new(),
+    }
+}
+
 /// Flood-fills the bubble interior around `bbox` and returns its inscribed
 /// rectangle, the bounding box of the fill and its lobes, or `None` when it leaks.
 fn trace_fill(
@@ -150,6 +230,18 @@ fn trace_fill(
     median: Rgb<u8>,
     tune: &TraceTuning,
 ) -> Option<Fill> {
+    trace_fill_with_clamp(img, bbox, gray, lines, median, tune, None)
+}
+
+fn trace_fill_with_clamp(
+    img: &RgbImage,
+    bbox: [u32; 4],
+    gray: Option<&GrayImage>,
+    lines: &[[i32; 4]],
+    median: Rgb<u8>,
+    tune: &TraceTuning,
+    outer_clamp: Option<[u32; 4]>,
+) -> Option<Fill> {
     let (iw, ih) = (img.width(), img.height());
     let [l, t, r, b] = bbox;
     let (bw, bh) = (r - l, b - t);
@@ -158,10 +250,16 @@ fn trace_fill(
     // wide oval bubbles, capped so borderless text cannot flood the whole page.
     let pad_x = (bw * 2).clamp(96, 260);
     let pad_y = (bh / 2 + 48).clamp(48, 160);
-    let wl = l.saturating_sub(pad_x);
-    let wt = t.saturating_sub(pad_y);
-    let wr = (r + pad_x).min(iw);
-    let wb = (b + pad_y).min(ih);
+    let mut wl = l.saturating_sub(pad_x);
+    let mut wt = t.saturating_sub(pad_y);
+    let mut wr = (r + pad_x).min(iw);
+    let mut wb = (b + pad_y).min(ih);
+    if let Some([cl, ct, cr, cb]) = outer_clamp {
+        wl = wl.max(cl).min(l);
+        wt = wt.max(ct).min(t);
+        wr = wr.min(cr).max(r);
+        wb = wb.min(cb).max(b);
+    }
     let (ww, wh) = (wr - wl, wb - wt);
 
     // Dilate the text mask inside `bbox` by 2px so anti-aliased glyph edges
@@ -194,30 +292,88 @@ fn trace_fill(
     let open: Vec<bool> = sealed_walls.iter().map(|&w| !w).collect();
 
     let mut filled = vec![false; (ww * wh) as usize];
-    let mut stack = Vec::new();
-    if gray.is_some() {
+    if let Some(dm) = dilated_mask.as_ref() {
+        let mut seeds = Vec::new();
         for y in t..b {
             for x in l..r {
+                let midx = ((y - t) * bw + (x - l)) as usize;
                 let idx = ((y - wt) * ww + (x - wl)) as usize;
-                if open[idx] {
-                    filled[idx] = true;
-                    stack.push((x - wl, y - wt));
+                if dm[midx] && open[idx] {
+                    seeds.push((x - wl, y - wt));
                 }
             }
         }
-        if stack.is_empty() {
+        if seeds.is_empty() {
+            for y in t..b {
+                for x in l..r {
+                    let midx = ((y - t) * bw + (x - l)) as usize;
+                    let idx = ((y - wt) * ww + (x - wl)) as usize;
+                    if dm[midx] && passable[idx] {
+                        seeds.push((x - wl, y - wt));
+                    }
+                }
+            }
+        }
+        if seeds.is_empty() {
             for y in t..b {
                 for x in l..r {
                     let idx = ((y - wt) * ww + (x - wl)) as usize;
-                    if passable[idx] {
-                        filled[idx] = true;
-                        stack.push((x - wl, y - wt));
+                    if open[idx] {
+                        seeds.push((x - wl, y - wt));
                     }
+                }
+            }
+        }
+        // Flood-fill per connected component so a stray exterior mask pixel
+        // leaking to the search perimeter does not discard enclosed bubbles.
+        let mut visited = vec![false; (ww * wh) as usize];
+        let mut stack = Vec::new();
+        let mut comp = Vec::new();
+        for (sx, sy) in seeds {
+            let sidx = (sy * ww + sx) as usize;
+            if visited[sidx] {
+                continue;
+            }
+            visited[sidx] = true;
+            stack.push((sx, sy));
+            comp.clear();
+            let mut leaked = false;
+            while let Some((wx, wy)) = stack.pop() {
+                let idx = (wy * ww + wx) as usize;
+                comp.push(idx);
+                if (wx == 0 && wl > 0)
+                    || (wy == 0 && wt > 0)
+                    || (wx + 1 == ww && wr < iw)
+                    || (wy + 1 == wh && wb < ih)
+                {
+                    leaked = true;
+                }
+                let neighbors = [
+                    (wx.wrapping_sub(1), wy, wx > 0),
+                    (wx + 1, wy, wx + 1 < ww),
+                    (wx, wy.wrapping_sub(1), wy > 0),
+                    (wx, wy + 1, wy + 1 < wh),
+                ];
+                for (nx, ny, ok) in neighbors {
+                    if !ok {
+                        continue;
+                    }
+                    let nidx = (ny * ww + nx) as usize;
+                    if !visited[nidx] && open[nidx] {
+                        visited[nidx] = true;
+                        stack.push((nx, ny));
+                    }
+                }
+            }
+            if !leaked {
+                for &idx in &comp {
+                    filled[idx] = true;
                 }
             }
         }
     } else {
         // Without a text mask, the whole text box counts as bubble interior.
+        let mut stack = Vec::new();
         for y in t..b {
             for x in l..r {
                 filled[((y - wt) * ww + (x - wl)) as usize] = true;
@@ -226,23 +382,22 @@ fn trace_fill(
                 }
             }
         }
-    }
-
-    while let Some((wx, wy)) = stack.pop() {
-        let neighbors = [
-            (wx.wrapping_sub(1), wy, wx > 0),
-            (wx + 1, wy, wx + 1 < ww),
-            (wx, wy.wrapping_sub(1), wy > 0),
-            (wx, wy + 1, wy + 1 < wh),
-        ];
-        for (nx, ny, ok) in neighbors {
-            if !ok {
-                continue;
-            }
-            let nidx = (ny * ww + nx) as usize;
-            if !filled[nidx] && open[nidx] {
-                filled[nidx] = true;
-                stack.push((nx, ny));
+        while let Some((wx, wy)) = stack.pop() {
+            let neighbors = [
+                (wx.wrapping_sub(1), wy, wx > 0),
+                (wx + 1, wy, wx + 1 < ww),
+                (wx, wy.wrapping_sub(1), wy > 0),
+                (wx, wy + 1, wy + 1 < wh),
+            ];
+            for (nx, ny, ok) in neighbors {
+                if !ok {
+                    continue;
+                }
+                let nidx = (ny * ww + nx) as usize;
+                if !filled[nidx] && open[nidx] {
+                    filled[nidx] = true;
+                    stack.push((nx, ny));
+                }
             }
         }
     }
@@ -262,7 +417,7 @@ fn trace_fill(
     let count = filled.iter().filter(|&&f| f).count();
     let box_area = (bw as f32) * (bh as f32);
     let count = count as f32;
-    if count > tune.leak_area_max * box_area || count < (1.0 + tune.outside_min) * box_area {
+    if count > tune.leak_area_max * box_area {
         return None;
     }
 
@@ -310,13 +465,24 @@ fn trace_fill(
             (lr > ll && lb > lt).then_some([ll, lt, lr, lb])
         })
         .collect();
-    let lobes = find_lobes(&filled, ww, wh, [bl, t - wt, br, b - wt], &lines_win, tune)
-        .into_iter()
-        .map(|lobe| LobeTrace {
-            rect: offset(lobe.rect, wl, wt),
-            outline: offset(lobe.outline, wl, wt),
-        })
-        .collect();
+    let lobes: Vec<LobeTrace> = find_lobes(
+        &filled,
+        ww,
+        wh,
+        [bl, t - wt, br, b - wt],
+        best,
+        &lines_win,
+        tune,
+    )
+    .into_iter()
+    .map(|lobe| LobeTrace {
+        rect: offset(lobe.rect, wl, wt),
+        outline: offset(lobe.outline, wl, wt),
+    })
+    .collect();
+    if lobes.len() < 2 && count < (1.0 + tune.outside_min) * box_area {
+        return None;
+    }
     Some(Fill {
         rect,
         outline,
@@ -348,6 +514,7 @@ fn find_lobes(
     ww: u32,
     wh: u32,
     cover: [u32; 4],
+    best_rect: [u32; 4],
     lines_win: &[[u32; 4]],
     tune: &TraceTuning,
 ) -> Vec<WindowLobe> {
@@ -367,10 +534,13 @@ fn find_lobes(
             *c += u32::from(filled[row + x]);
         }
     }
-    let by_rows = axis_cuts(&rows, tune);
-    let by_cols = axis_cuts(&cols, tune);
+    let by_rows = axis_cuts(&rows, lines_win, true, tune);
+    let by_cols = axis_cuts(&cols, lines_win, false, tune);
     let (stacked, cuts) = match (by_rows, by_cols) {
-        (None, None) => return Vec::new(),
+        (None, None) => match line_gap_cuts(lines_win, best_rect, tune) {
+            Some(pair) => pair,
+            None => return Vec::new(),
+        },
         (Some(r), None) => (true, r.cuts),
         (None, Some(c)) => (false, c.cuts),
         (Some(r), Some(c)) => {
@@ -407,6 +577,64 @@ fn find_lobes(
     lobes
 }
 
+/// Fallback for wide-waist joined bubbles where the single-bubble rect misses at
+/// least one line (<50% coverage) and `lines_win` separates cleanly into >=2
+/// non-overlapping bands along Y (stacked) or X (side by side).
+fn line_gap_cuts(
+    lines_win: &[[u32; 4]],
+    best_rect: [u32; 4],
+    tune: &TraceTuning,
+) -> Option<(bool, Vec<u32>)> {
+    if lines_win.len() < 2 || tune.waist_ratio <= 0.40 {
+        return None;
+    }
+    let misses_line = lines_win.iter().any(|ln| {
+        let area = u64::from(ln[2].saturating_sub(ln[0])) * u64::from(ln[3].saturating_sub(ln[1]));
+        let iw = u64::from(
+            ln[2]
+                .min(best_rect[2])
+                .saturating_sub(ln[0].max(best_rect[0])),
+        );
+        let ih = u64::from(
+            ln[3]
+                .min(best_rect[3])
+                .saturating_sub(ln[1].max(best_rect[1])),
+        );
+        area > 0 && iw * ih * 2 < area
+    });
+    if !misses_line {
+        return None;
+    }
+    for stacked in [true, false] {
+        let mut spans: Vec<(u32, u32)> = lines_win
+            .iter()
+            .map(|ln| {
+                if stacked {
+                    (ln[1], ln[3])
+                } else {
+                    (ln[0], ln[2])
+                }
+            })
+            .collect();
+        spans.sort_unstable();
+        let mut merged: Vec<(u32, u32)> = Vec::new();
+        for (lo, hi) in spans {
+            if let Some(last) = merged.last_mut()
+                && lo <= last.1
+            {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+            merged.push((lo, hi));
+        }
+        if merged.len() >= 2 && merged.len() <= MAX_LOBES {
+            let cuts = merged.windows(2).map(|w| (w[0].1 + w[1].0) / 2).collect();
+            return Some((stacked, cuts));
+        }
+    }
+    None
+}
+
 /// Cut positions of one axis plus the depth (`waist / smaller lobe max`, lower is
 /// deeper) of the first cut.
 struct AxisCuts {
@@ -433,7 +661,12 @@ fn smooth(counts: &[u32]) -> Vec<f32> {
         .collect()
 }
 
-fn axis_cuts(counts: &[u32], tune: &TraceTuning) -> Option<AxisCuts> {
+fn axis_cuts(
+    counts: &[u32],
+    lines_win: &[[u32; 4]],
+    stacked: bool,
+    tune: &TraceTuning,
+) -> Option<AxisCuts> {
     let (a, b) = extent(counts);
     if b <= a {
         return None;
@@ -446,6 +679,8 @@ fn axis_cuts(counts: &[u32], tune: &TraceTuning) -> Option<AxisCuts> {
             .iter()
             .copied()
             .fold(0.0, f32::max),
+        lines: lines_win,
+        stacked,
         tune,
     };
     let (first, first_depth) = ctx.best_cut(a, b)?;
@@ -472,6 +707,8 @@ struct CutContext<'a> {
     total: u32,
     /// Widest value of the whole extent.
     peak: f32,
+    lines: &'a [[u32; 4]],
+    stacked: bool,
     tune: &'a TraceTuning,
 }
 
@@ -500,7 +737,37 @@ impl CutContext<'_> {
             let max_right = suffix[(c - a) as usize];
             let waist = self.p[c as usize];
             let smaller = max_left.min(max_right);
-            let limit = self.tune.waist_ratio;
+            let limit = if self.lines.len() >= 2 {
+                let (mut left_n, mut right_n, mut crosses) = (0usize, 0usize, false);
+                for ln in self.lines {
+                    let (lo, hi) = if self.stacked {
+                        (ln[1], ln[3])
+                    } else {
+                        (ln[0], ln[2])
+                    };
+                    let center = (lo + hi) / 2;
+                    if center >= a && center < c {
+                        left_n += 1;
+                    } else if center >= c && center < b {
+                        right_n += 1;
+                    }
+                    let spill = (hi.saturating_sub(c)).min(c.saturating_sub(lo));
+                    let len = hi.saturating_sub(lo).max(1);
+                    if spill * 5 > len {
+                        crosses = true;
+                    }
+                }
+                if left_n == 0 || right_n == 0 {
+                    continue;
+                }
+                if crosses {
+                    self.tune.waist_ratio
+                } else {
+                    (self.tune.waist_ratio + 0.17).min(0.92)
+                }
+            } else {
+                self.tune.waist_ratio
+            };
             if waist < limit * max_left
                 && waist < limit * max_right
                 && max_left >= side_min
@@ -1877,6 +2144,111 @@ mod tests {
         assert!(
             inter_h >= 200,
             "expected full-height fallback covering >=200px of cover, got {rect:?}"
+        );
+    }
+
+    #[test]
+    fn mask_seeding_traces_two_bubbles_across_dark_border_without_leaking() {
+        // Two separate white bubbles stacked across a dark horizontal panel border,
+        // with white panel gutter in the corners of `bbox`. Without mask-only seeding,
+        // seeding the whole `bbox` floods into the white gutter and leaks to perimeter.
+        let mut img = RgbImage::from_pixel(640, 720, Rgb([255, 255, 255]));
+        // Dark background around the upper bubble (x=220..380, y=220..345)
+        for y in 220..345 {
+            for x in 220..380 {
+                let in_upper = (245..335).contains(&x) && (235..335).contains(&y);
+                let border = (242..338).contains(&x) && (232..338).contains(&y) && !in_upper;
+                if border {
+                    img.put_pixel(x, y, Rgb([20, 20, 20]));
+                } else if !in_upper {
+                    img.put_pixel(x, y, Rgb([140, 140, 140]));
+                }
+            }
+        }
+        // Dark horizontal panel border separating the two panels (y=345..355)
+        for y in 345..355 {
+            for x in 0..640 {
+                img.put_pixel(x, y, Rgb([15, 15, 15]));
+            }
+        }
+        // Lower bubble shifted left (x=225..315, y=365..475) inside a white panel
+        for y in 362..478 {
+            for x in 222..318 {
+                let in_lower = (225..315).contains(&x) && (365..475).contains(&y);
+                if !in_lower {
+                    img.put_pixel(x, y, Rgb([20, 20, 20]));
+                }
+            }
+        }
+        // `bbox` spans both bubbles; its top-left and bottom-right corners sit outside
+        // the bubbles (bottom-right is in the white lower panel!).
+        let bbox = [225, 235, 335, 475];
+        let (mw, mh) = (110u32, 240u32);
+        let mut mask_img = GrayImage::new(mw, mh);
+        for y in 20..80 {
+            for x in 40..80 {
+                mask_img.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        for y in 150..210 {
+            for x in 15..55 {
+                mask_img.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        // Stray exterior mask pixel in the white lower panel (must not discard the
+        // two enclosed bubbles).
+        mask_img.put_pixel(95, 200, image::Luma([255]));
+        use base64::Engine as _;
+        let mut png_bytes = Vec::new();
+        image::DynamicImage::ImageLuma8(mask_img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        let mask = Mask {
+            w: mw,
+            h: mh,
+            png: base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+        };
+        let tr = trace_bubble_with_lines(
+            &img,
+            bbox,
+            Some(&mask),
+            &[[235, 250, 305, 450]],
+            &TraceTuning::default(),
+        );
+        assert_eq!(
+            tr.lobes.len(),
+            2,
+            "expected 2 lobes across panel border, got {tr:?}"
+        );
+        assert!(tr.lobes[0].outline[3] < tr.lobes[1].outline[1]);
+    }
+
+    #[test]
+    fn wide_waist_offset_bubbles_split_when_single_rect_misses_a_line() {
+        // Two horizontally offset white bubbles joined with no narrow waist (both ~90px
+        // wide at the join), where the single inscribed rect only covers the upper lobe
+        // and misses the lower line.
+        let mut img = RgbImage::from_pixel(240, 260, Rgb([20, 20, 20]));
+        for y in 20..130 {
+            for x in 80..170 {
+                img.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        for y in 130..240 {
+            for x in 40..130 {
+                img.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        let bbox = [60, 35, 150, 225];
+        let lines = [[110, 40, 140, 120], [42, 140, 72, 220]];
+        let tr = trace_bubble_with_lines(&img, bbox, None, &lines, &TraceTuning::default());
+        assert_eq!(
+            tr.lobes.len(),
+            2,
+            "expected 2 lobes via line-gap split: {tr:?}"
         );
     }
 }

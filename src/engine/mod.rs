@@ -1,6 +1,7 @@
 //! OCR engine: comic-text-detector finds the bubbles, manga-ocr reads them.
 
 pub mod bubble;
+pub mod bubble_det;
 pub mod classify;
 pub mod detector;
 pub mod device;
@@ -20,6 +21,7 @@ use image::{DynamicImage, RgbImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use self::bubble::{BubbleTrace, LobeTrace};
+use self::bubble_det::{BubbleDetection, BubbleDetector};
 pub use self::classify::{RegionClassifier, RegionRole, RegionStyle};
 use self::detector::Detector;
 use self::device::Provider;
@@ -150,6 +152,7 @@ pub type CropHook<'a> = &'a mut dyn FnMut(usize, &RgbImage, &str) -> Result<()>;
 /// Detector plus recogniser; needs `&mut` because ONNX sessions do.
 pub struct Pipeline {
     detector: Detector,
+    bubble_detector: Option<BubbleDetector>,
     recognizer: Recognizer,
     classifier: Option<Arc<dyn RegionClassifier>>,
 }
@@ -172,9 +175,26 @@ impl Pipeline {
         let decoder = device::open(&env, provider, threads, &models_dir.join(models::DECODER))?;
         let recognizer = Recognizer::new(encoder, decoder, &models_dir.join(models::VOCAB), beams)
             .context("loading manga-ocr")?;
+        let bubble_path = models_dir.join(models::BUBBLE_DET);
+        let bubble_detector = if bubble_path.is_file() {
+            match device::open_first(&env, device, threads, &bubble_path) {
+                Ok((sess, _)) => Some(BubbleDetector::new(sess)),
+                Err(e) => {
+                    tracing::warn!(
+                        path = %bubble_path.display(),
+                        error = %format!("{e:#}"),
+                        "bubble detector did not load; continuing without it"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok((
             Self {
                 detector: Detector::new(det_session),
+                bubble_detector,
                 recognizer,
                 classifier: None,
             },
@@ -202,7 +222,33 @@ impl Pipeline {
     ) -> Result<(PageResult, Stats)> {
         let start = Instant::now();
         let det_start = Instant::now();
-        let detection = self.detector.detect(img)?;
+        let mut detection = self.detector.detect(img)?;
+        let bubble_det: Option<BubbleDetection> =
+            self.bubble_detector
+                .as_mut()
+                .and_then(|bd| match bd.detect(img) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "bubble detector failed on page");
+                        None
+                    }
+                });
+        if let Some(bd) = bubble_det.as_ref() {
+            let mut expanded = Vec::with_capacity(detection.blocks.len());
+            for block in detection.blocks {
+                if let Some(subs) = bd.split_block(&block.bbox) {
+                    for sub in subs {
+                        expanded.push(geom::Cand {
+                            bbox: sub,
+                            conf: block.conf,
+                        });
+                    }
+                } else {
+                    expanded.push(block);
+                }
+            }
+            detection.blocks = expanded;
+        }
         let detect_ms = ms_since(det_start);
 
         let order = reading_order(&detection, img.height() as f32);
@@ -228,8 +274,31 @@ impl Pipeline {
                 .as_ref()
                 .and_then(|seg| seg.region_mask(&bbox.map(|v| v as f32)));
             let line_boxes: Vec<[i32; 4]> = lines.iter().map(round_box).collect();
-            let trace =
+            let ml_bubble = bubble_det
+                .as_ref()
+                .and_then(|bd| bd.match_bubble(&block.bbox))
+                .map(|b| round_box(&b));
+            let mut trace =
                 bubble::trace_bubble_with_lines(img, bbox, mask.as_ref(), &line_boxes, tuning);
+            let bled_outside_ml = trace.rect.zip(ml_bubble).is_some_and(|(tr, ml)| {
+                const TOL: i32 = 6;
+                tr[0] < ml[0] - TOL
+                    || tr[1] < ml[1] - TOL
+                    || tr[2] > ml[2] + TOL
+                    || tr[3] > ml[3] + TOL
+            });
+            if (trace.rect.is_none() || bled_outside_ml)
+                && let Some(clamped) = ml_bubble
+            {
+                trace = bubble::trace_bubble_clamped(
+                    img,
+                    bbox,
+                    mask.as_ref(),
+                    &line_boxes,
+                    tuning,
+                    clamped,
+                );
+            }
             let vertical = is_vertical(&block.bbox, &lines);
             let lobes = self.read_lobes(img, &trace, &lines, vertical)?;
             regions.push(Region {
@@ -285,7 +354,9 @@ impl Pipeline {
         lines: &[BBox],
         vertical: bool,
     ) -> Result<Vec<Lobe>> {
-        let Some(groups) = assign_lines(&trace.lobes, lines) else {
+        let Some(groups) =
+            assign_lines(&trace.lobes, lines).or_else(|| split_disjoint_lobes(&trace.lobes, lines))
+        else {
             return Ok(Vec::new());
         };
         let mut lobes = Vec::with_capacity(groups.len());
@@ -383,6 +454,47 @@ fn assign_lines(lobes: &[LobeTrace], lines: &[BBox]) -> Option<Vec<Vec<BBox>>> {
         groups[owner].push(*line);
     }
     groups.iter().all(|g| !g.is_empty()).then_some(groups)
+}
+
+/// Fallback for physically disconnected bubbles (e.g. separated by a dark panel
+/// border) where CTD merged a line across the gap: clips `lines` to each lobe's
+/// outline when consecutive lobes have a strict >=1 px gap along the split axis.
+fn split_disjoint_lobes(lobes: &[LobeTrace], lines: &[BBox]) -> Option<Vec<Vec<BBox>>> {
+    if lobes.len() < 2 || lines.is_empty() {
+        return None;
+    }
+    let stacked = is_stacked(lobes);
+    let separated = lobes.windows(2).all(|w| {
+        if stacked {
+            w[0].outline[3] < w[1].outline[1]
+        } else {
+            w[1].outline[2] < w[0].outline[0]
+        }
+    });
+    if !separated {
+        return None;
+    }
+    let mut groups = Vec::with_capacity(lobes.len());
+    for lobe in lobes {
+        let o = lobe.outline.map(|v| v as f32);
+        let clipped: Vec<BBox> = lines
+            .iter()
+            .filter_map(|ln| {
+                let b = [
+                    ln[0].max(o[0]),
+                    ln[1].max(o[1]),
+                    ln[2].min(o[2]),
+                    ln[3].min(o[3]),
+                ];
+                (b[2] - b[0] >= 4.0 && b[3] - b[1] >= 4.0).then_some(b)
+            })
+            .collect();
+        if clipped.is_empty() {
+            return None;
+        }
+        groups.push(clipped);
+    }
+    Some(groups)
 }
 
 fn union_box(boxes: &[BBox]) -> BBox {
@@ -587,6 +699,7 @@ mod tests {
                                 role_conf: 0.9,
                                 style: Some(RegionStyle::BrushSfx),
                                 style_conf: 0.85,
+                                ..Default::default()
                             }
                         } else {
                             RegionClassification {
@@ -594,6 +707,7 @@ mod tests {
                                 role_conf: 0.95,
                                 style: Some(RegionStyle::Shout),
                                 style_conf: 0.8,
+                                ..Default::default()
                             }
                         }
                     })
@@ -672,6 +786,24 @@ mod tests {
         assert!(assign_lines(&lobes, &crossing).is_none());
         assert!(assign_lines(&lobes, &[[10.0, 10.0, 30.0, 90.0]]).is_none());
         assert!(assign_lines(&lobes[..1], &crossing).is_none());
+    }
+
+    #[test]
+    fn disjoint_lobes_clip_merged_line() {
+        let lobes = [lobe([0, 0, 100, 100]), lobe([0, 120, 100, 220])];
+        let merged = [[20.0, 20.0, 80.0, 200.0]];
+        let groups = split_disjoint_lobes(&lobes, &merged).expect("disjoint clip");
+        assert_eq!(
+            groups,
+            vec![
+                vec![[20.0, 20.0, 80.0, 100.0]],
+                vec![[20.0, 120.0, 80.0, 200.0]]
+            ]
+        );
+
+        // Touching lobes (no gap) must not split a crossing line.
+        let touching = [lobe([0, 0, 100, 100]), lobe([0, 100, 100, 220])];
+        assert!(split_disjoint_lobes(&touching, &merged).is_none());
     }
 
     #[test]

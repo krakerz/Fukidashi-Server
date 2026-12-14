@@ -20,6 +20,8 @@ from typing import Any
 
 ROLES = ("dialogue", "narration", "sfx", "sign")
 STYLES = ("regular", "shout", "thought", "narration", "brush_sfx")
+SPLITS = ("single", "split_v", "split_h")
+PLACEMENTS = ("inside_bubble", "leaked_or_clipped", "borderless")
 
 SYSTEM_PROMPT = """You classify manga text region crops (shown with 1.5x surrounding context).
 Return ONLY a single strict JSON object with keys:
@@ -34,6 +36,14 @@ Return ONLY a single strict JSON object with keys:
   * thought: cloudy/dashed/trailing thought bubble or internal monologue
   * narration: caption box / narrator style
   * brush_sfx: stylized, hand-drawn, or brush-stroke SFX / expressive lettering
+- "split": one of "single", "split_v", "split_h"
+  * single: one cohesive text block / single bubble
+  * split_v: 2+ side-by-side (left/right) distinct bubbles or vertical columns merged together
+  * split_h: 2+ stacked (top/bottom) distinct bubbles merged together
+- "placement": one of "inside_bubble", "leaked_or_clipped", "borderless"
+  * inside_bubble: text sits cleanly inside a closed speech/thought/caption bubble
+  * leaked_or_clipped: text strokes cross/touch the bubble border or bubble bounds appear clipped
+  * borderless: text has no enclosing bubble (free narration, SFX, or sign)
 - "confidence": float in [0.0, 1.0]
 
 Output strict JSON only, no markdown or explanation."""
@@ -123,17 +133,25 @@ def call_vlm(
 
     role = parsed.get("role")
     style = parsed.get("style")
+    split = parsed.get("split", "single")
+    placement = parsed.get("placement", "inside_bubble")
     conf_raw = parsed.get("confidence", 0.0)
 
     if role not in ROLES:
         raise ValueError(f"Invalid role {role!r} (expected one of {ROLES})")
     if style not in STYLES:
         raise ValueError(f"Invalid style {style!r} (expected one of {STYLES})")
+    if split not in SPLITS:
+        raise ValueError(f"Invalid split {split!r} (expected one of {SPLITS})")
+    if placement not in PLACEMENTS:
+        raise ValueError(f"Invalid placement {placement!r} (expected one of {PLACEMENTS})")
 
     conf = max(0.0, min(1.0, float(conf_raw)))
     return {
         "role": role,
         "style": style,
+        "split": split,
+        "placement": placement,
         "confidence": conf,
     }
 

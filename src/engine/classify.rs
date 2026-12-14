@@ -60,13 +60,43 @@ impl RegionStyle {
     ];
 }
 
-/// Predicted role and style for one region, gated by confidence.
+/// Crop-level split prediction for merged multi-bubble regions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionSplit {
+    Single,
+    SplitV,
+    SplitH,
+}
+
+impl RegionSplit {
+    const ALL: [Self; 3] = [Self::Single, Self::SplitV, Self::SplitH];
+}
+
+/// Crop-level bubble-placement quality judgement.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegionPlacement {
+    InsideBubble,
+    LeakedOrClipped,
+    Borderless,
+}
+
+impl RegionPlacement {
+    const ALL: [Self; 3] = [Self::InsideBubble, Self::LeakedOrClipped, Self::Borderless];
+}
+
+/// Predicted role, style, split, and placement for one region, gated by confidence.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct RegionClassification {
     pub role: Option<RegionRole>,
     pub role_conf: f32,
     pub style: Option<RegionStyle>,
     pub style_conf: f32,
+    pub split: Option<RegionSplit>,
+    pub split_conf: f32,
+    pub placement: Option<RegionPlacement>,
+    pub placement_conf: f32,
 }
 
 /// Classifies detected text regions on a page into role and style.
@@ -127,39 +157,64 @@ impl OnnxRegionClassifier {
             );
         }
 
-        let style_slice = outputs
-            .get("style_logits")
-            .and_then(|v| v.try_extract_tensor::<f32>().ok())
-            .and_then(|(shape, logits)| {
-                let cols = usize::try_from(*shape.last().unwrap_or(&0)).unwrap_or(0);
-                (cols == RegionStyle::ALL.len() && logits.len() >= n * cols).then_some(logits)
-            });
+        let style_slice = extract_head_logits(&outputs, "style_logits", n, RegionStyle::ALL.len());
+        let split_slice = extract_head_logits(&outputs, "split_logits", n, RegionSplit::ALL.len());
+        let placement_slice =
+            extract_head_logits(&outputs, "placement_logits", n, RegionPlacement::ALL.len());
 
         let mut results = Vec::with_capacity(n);
         for i in 0..n {
             let r_logits = &role_logits[i * role_cols..(i + 1) * role_cols];
             let (role, role_conf) = pick_class(&RegionRole::ALL, r_logits, self.min_conf);
-
-            let (style, style_conf) = match style_slice {
-                Some(logits) => {
-                    let cols = RegionStyle::ALL.len();
-                    pick_class(
-                        &RegionStyle::ALL,
-                        &logits[i * cols..(i + 1) * cols],
-                        self.min_conf,
-                    )
-                }
-                None => (None, 0.0),
-            };
+            let (style, style_conf) =
+                pick_optional_head(&RegionStyle::ALL, style_slice, i, self.min_conf);
+            let (split, split_conf) =
+                pick_optional_head(&RegionSplit::ALL, split_slice, i, self.min_conf);
+            let (placement, placement_conf) =
+                pick_optional_head(&RegionPlacement::ALL, placement_slice, i, self.min_conf);
 
             results.push(RegionClassification {
                 role,
                 role_conf,
                 style,
                 style_conf,
+                split,
+                split_conf,
+                placement,
+                placement_conf,
             });
         }
         Ok(results)
+    }
+}
+
+fn extract_head_logits<'a>(
+    outputs: &'a ort::session::SessionOutputs<'_>,
+    name: &str,
+    n: usize,
+    cols_expected: usize,
+) -> Option<&'a [f32]> {
+    outputs
+        .get(name)
+        .and_then(|v| v.try_extract_tensor::<f32>().ok())
+        .and_then(|(shape, logits)| {
+            let cols = usize::try_from(*shape.last().unwrap_or(&0)).unwrap_or(0);
+            (cols == cols_expected && logits.len() >= n * cols).then_some(logits)
+        })
+}
+
+fn pick_optional_head<T: Copy>(
+    classes: &[T],
+    slice: Option<&[f32]>,
+    row: usize,
+    min_conf: f32,
+) -> (Option<T>, f32) {
+    match slice {
+        Some(logits) => {
+            let cols = classes.len();
+            pick_class(classes, &logits[row * cols..(row + 1) * cols], min_conf)
+        }
+        None => (None, 0.0),
     }
 }
 
