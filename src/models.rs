@@ -16,6 +16,8 @@ pub const ENCODER: &str = "mocr/encoder_model.onnx";
 pub const DECODER: &str = "mocr/decoder_model.onnx";
 /// Path of the manga-ocr vocabulary below the models directory.
 pub const VOCAB: &str = "mocr/vocab.txt";
+/// Path of the speech-bubble detector below the models directory.
+pub const BUBBLE_DET: &str = "bubble/detector-v4-s_int8.onnx";
 
 /// Path of the optional LaMa inpainting model below the models directory.
 pub const LAMA: &str = "lama/lama-manga_fp16.onnx";
@@ -30,7 +32,7 @@ pub struct ModelFile {
 }
 
 /// Every file the engine needs (Apache-2.0 exports on Hugging Face).
-pub const MODEL_FILES: [ModelFile; 4] = [
+pub const MODEL_FILES: [ModelFile; 5] = [
     ModelFile {
         name: CTD,
         url: "https://huggingface.co/mayocream/comic-text-detector-onnx/resolve/main/comic-text-detector.onnx",
@@ -50,6 +52,11 @@ pub const MODEL_FILES: [ModelFile; 4] = [
         name: VOCAB,
         url: "https://huggingface.co/mayocream/manga-ocr-onnx/resolve/main/vocab.txt",
         sha256: "5cb5c5586d98a2f331d9f8828e4586479b0611bfba5d8c3b6dadffc84d6a36a3",
+    },
+    ModelFile {
+        name: BUBBLE_DET,
+        url: "https://huggingface.co/ogkalu/comic-text-and-bubble-detector/resolve/main/detector-v4-s_int8.onnx",
+        sha256: "5fe9e4f576e49d4e7e8b0e029d6d3cdc252abd4694113e1cae120e62c931ea79",
     },
 ];
 

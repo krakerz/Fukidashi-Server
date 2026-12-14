@@ -2,6 +2,23 @@
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-14
+
+### Added
+- RT-DETRv2 speech-bubble and text-block detector (`bubble/detector-v4-s_int8.onnx`, Apache-2.0) to split merged multi-bubble CTD blocks before OCR and clamp/recover bubble bounds when hand-drawn strokes cross bubble borders.
+- Crop-level split (`single`/`split_v`/`split_h`) and placement (`inside_bubble`/`leaked_or_clipped`/`borderless`) heads in `tools/region-classifier/` and `OnnxRegionClassifier`.
+
+### Changed
+- Skip regions whose OCR text is already in the target language (conservative script check for `en`, `ja`, `ko`, `ru`) before calling the translator, and skip inpainting and typesetting for any region whose translation is empty or identical to the source text (trimmed, case-insensitive).
+
+### Fixed
+- Keep vertical bubble typesetting inside the inscribed `bubble` rectangle instead of widening to the axis-aligned `outline`, preventing text from clipping past curved oval walls and notched panel edges.
+- Compute each joined-bubble lobe's inscribed rectangle from its own assigned lines, add aspect-aware scoring and low-fill-density / fallback-overlap leak guards, and reject lobe splits whose `rect` covers less than 50% of the lobe's text box.
+- Prefer higher text-box coverage in the `best_inscribed_rect` fallback so tall tapered bubbles are not cramped into a small corner.
+- Add contrast-guided halo expansion around dilated CTD masks on textured/floating text regions, pad `patch_box` in `compose_page`, and stop inpaint mask dilation at dark bubble/panel borders on light backgrounds.
+- Skip typesetting `Sfx` regions when `skip_sfx_inpaint` is enabled so translated text is never drawn over un-erased Japanese SFX.
+- Bump `OCR_VERSION` (11), `INPAINT_VERSION` (4), and `LayoutTypesetter::version` (9) to invalidate stale cached OCR, clean patches, and renders.
+
 ## [0.10.0] — 2026-12-13
 
 ### Added

@@ -1,6 +1,7 @@
 //! OCR engine: comic-text-detector finds the bubbles, manga-ocr reads them.
 
 pub mod bubble;
+pub mod bubble_det;
 pub mod classify;
 pub mod detector;
 pub mod device;
@@ -20,7 +21,8 @@ use image::{DynamicImage, RgbImage, imageops};
 use serde::{Deserialize, Serialize};
 
 use self::bubble::{BubbleTrace, LobeTrace};
-pub use self::classify::{RegionClassifier, RegionRole, RegionStyle};
+use self::bubble_det::{BubbleDetection, BubbleDetector};
+pub use self::classify::{RegionClassifier, RegionPlacement, RegionRole, RegionSplit, RegionStyle};
 use self::detector::Detector;
 use self::device::Provider;
 use self::geom::BBox;
@@ -33,7 +35,7 @@ use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 10;
+pub const OCR_VERSION: u32 = 11;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;
@@ -73,6 +75,12 @@ pub struct Region {
     /// Visual lettering style predicted by the optional region classifier.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub style: Option<RegionStyle>,
+    /// Crop-level split prediction from the optional region classifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split: Option<RegionSplit>,
+    /// Text placement relative to its bubble, predicted by the optional region classifier.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<RegionPlacement>,
 }
 
 /// One lobe of a joined bubble. Boxes are `[l, t, r, b]` in source-image pixels.
@@ -150,6 +158,7 @@ pub type CropHook<'a> = &'a mut dyn FnMut(usize, &RgbImage, &str) -> Result<()>;
 /// Detector plus recogniser; needs `&mut` because ONNX sessions do.
 pub struct Pipeline {
     detector: Detector,
+    bubble_detector: Option<BubbleDetector>,
     recognizer: Recognizer,
     classifier: Option<Arc<dyn RegionClassifier>>,
 }
@@ -172,9 +181,26 @@ impl Pipeline {
         let decoder = device::open(&env, provider, threads, &models_dir.join(models::DECODER))?;
         let recognizer = Recognizer::new(encoder, decoder, &models_dir.join(models::VOCAB), beams)
             .context("loading manga-ocr")?;
+        let bubble_path = models_dir.join(models::BUBBLE_DET);
+        let bubble_detector = if bubble_path.is_file() {
+            match device::open_first(&env, device, threads, &bubble_path) {
+                Ok((sess, _)) => Some(BubbleDetector::new(sess)),
+                Err(e) => {
+                    tracing::warn!(
+                        path = %bubble_path.display(),
+                        error = %format!("{e:#}"),
+                        "bubble detector did not load; continuing without it"
+                    );
+                    None
+                }
+            }
+        } else {
+            None
+        };
         Ok((
             Self {
                 detector: Detector::new(det_session),
+                bubble_detector,
                 recognizer,
                 classifier: None,
             },
@@ -202,7 +228,80 @@ impl Pipeline {
     ) -> Result<(PageResult, Stats)> {
         let start = Instant::now();
         let det_start = Instant::now();
-        let detection = self.detector.detect(img)?;
+        let mut detection = self.detector.detect(img)?;
+        let bubble_det: Option<BubbleDetection> =
+            self.bubble_detector
+                .as_mut()
+                .and_then(|bd| match bd.detect(img) {
+                    Ok(d) => Some(d),
+                    Err(e) => {
+                        tracing::warn!(error = %format!("{e:#}"), "bubble detector failed on page");
+                        None
+                    }
+                });
+        let mut blocks: Vec<(geom::Cand, bool)> = Vec::with_capacity(detection.blocks.len());
+        if let Some(bd) = bubble_det.as_ref() {
+            for block in detection.blocks.drain(..) {
+                if let Some(subs) = bd.split_block(&block.bbox) {
+                    for sub in subs {
+                        blocks.push((
+                            geom::Cand {
+                                bbox: sub,
+                                conf: block.conf,
+                            },
+                            true,
+                        ));
+                    }
+                } else {
+                    blocks.push((block, false));
+                }
+            }
+        } else {
+            for block in detection.blocks.drain(..) {
+                blocks.push((block, false));
+            }
+        }
+        if let Some(classifier) = self.classifier.as_deref() {
+            let unsplit_indices: Vec<usize> = blocks
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, already_split))| (!already_split).then_some(i))
+                .collect();
+            if !unsplit_indices.is_empty() {
+                let unsplit_boxes: Vec<[u32; 4]> = unsplit_indices
+                    .iter()
+                    .map(|&i| {
+                        round_box(&blocks[i].0.bbox).map(|v| u32::try_from(v.max(0)).unwrap_or(0))
+                    })
+                    .collect();
+                let preds = classifier.classify(img, &unsplit_boxes);
+                let mut split_by_idx: Vec<Option<RegionSplit>> = vec![None; blocks.len()];
+                for (idx, pred) in unsplit_indices.into_iter().zip(preds) {
+                    split_by_idx[idx] = pred.split;
+                }
+                let mut expanded = Vec::with_capacity(blocks.len());
+                for ((block, _), pred_split) in blocks.into_iter().zip(split_by_idx) {
+                    if let Some(split) = pred_split
+                        && let Some(subs) =
+                            split_block_by_lines(&lines_in(&detection, &block.bbox), split)
+                    {
+                        for sub in subs {
+                            expanded.push(geom::Cand {
+                                bbox: sub,
+                                conf: block.conf,
+                            });
+                        }
+                    } else {
+                        expanded.push(block);
+                    }
+                }
+                detection.blocks = expanded;
+            } else {
+                detection.blocks = blocks.into_iter().map(|(b, _)| b).collect();
+            }
+        } else {
+            detection.blocks = blocks.into_iter().map(|(b, _)| b).collect();
+        }
         let detect_ms = ms_since(det_start);
 
         let order = reading_order(&detection, img.height() as f32);
@@ -227,7 +326,32 @@ impl Pipeline {
                 .seg
                 .as_ref()
                 .and_then(|seg| seg.region_mask(&bbox.map(|v| v as f32)));
-            let trace = bubble::trace_bubble(img, bbox, mask.as_ref(), tuning);
+            let line_boxes: Vec<[i32; 4]> = lines.iter().map(round_box).collect();
+            let ml_bubble = bubble_det
+                .as_ref()
+                .and_then(|bd| bd.match_bubble(&block.bbox))
+                .map(|b| round_box(&b));
+            let mut trace =
+                bubble::trace_bubble_with_lines(img, bbox, mask.as_ref(), &line_boxes, tuning);
+            let bled_outside_ml = trace.rect.zip(ml_bubble).is_some_and(|(tr, ml)| {
+                const TOL: i32 = 6;
+                tr[0] < ml[0] - TOL
+                    || tr[1] < ml[1] - TOL
+                    || tr[2] > ml[2] + TOL
+                    || tr[3] > ml[3] + TOL
+            });
+            if (trace.rect.is_none() || bled_outside_ml)
+                && let Some(clamped) = ml_bubble
+            {
+                trace = bubble::trace_bubble_clamped(
+                    img,
+                    bbox,
+                    mask.as_ref(),
+                    &line_boxes,
+                    tuning,
+                    clamped,
+                );
+            }
             let vertical = is_vertical(&block.bbox, &lines);
             let lobes = self.read_lobes(img, &trace, &lines, vertical)?;
             regions.push(Region {
@@ -236,7 +360,7 @@ impl Pipeline {
                 vertical,
                 text: rec.text,
                 conf: rec.conf,
-                lines: lines.iter().map(round_box).collect(),
+                lines: line_boxes,
                 mask,
                 bubble: trace.rect,
                 outline: trace.outline,
@@ -244,6 +368,8 @@ impl Pipeline {
                 lobes,
                 role: None,
                 style: None,
+                split: None,
+                placement: None,
             });
         }
         let boxes: Vec<[i32; 4]> = regions.iter().map(|r| r.bbox).collect();
@@ -283,12 +409,18 @@ impl Pipeline {
         lines: &[BBox],
         vertical: bool,
     ) -> Result<Vec<Lobe>> {
-        let Some(groups) = assign_lines(&trace.lobes, lines) else {
+        let Some(groups) =
+            assign_lines(&trace.lobes, lines).or_else(|| split_disjoint_lobes(&trace.lobes, lines))
+        else {
             return Ok(Vec::new());
         };
         let mut lobes = Vec::with_capacity(groups.len());
         for (lobe, group) in trace.lobes.iter().zip(&groups) {
             let union = union_box(group);
+            let bbox = round_box(&union);
+            if !lobe_rect_covers_box(lobe.rect, bbox) {
+                return Ok(Vec::new());
+            }
             let text = self
                 .recognizer
                 .recognise(&crop_block(img, &union))?
@@ -299,7 +431,7 @@ impl Pipeline {
                 return Ok(Vec::new());
             }
             lobes.push(Lobe {
-                bbox: round_box(&union),
+                bbox,
                 bubble: lobe.rect,
                 outline: lobe.outline,
                 text,
@@ -312,6 +444,20 @@ impl Pipeline {
         }
         Ok(lobes)
     }
+}
+
+/// Whether `rect` covers at least 50% of `bbox` area (prevents placing a lobe
+/// into a leaked pocket with little or no overlap with its text).
+fn lobe_rect_covers_box(rect: [i32; 4], bbox: [i32; 4]) -> bool {
+    let box_w = (bbox[2] - bbox[0]).max(0) as i64;
+    let box_h = (bbox[3] - bbox[1]).max(0) as i64;
+    let box_area = box_w * box_h;
+    if box_area <= 0 {
+        return false;
+    }
+    let iw = (rect[2].min(bbox[2]) - rect[0].max(bbox[0])).max(0) as i64;
+    let ih = (rect[3].min(bbox[3]) - rect[1].max(bbox[1])).max(0) as i64;
+    iw * ih * 2 >= box_area
 }
 
 /// Whether the lobes sit one above the other (else side by side).
@@ -363,6 +509,47 @@ fn assign_lines(lobes: &[LobeTrace], lines: &[BBox]) -> Option<Vec<Vec<BBox>>> {
         groups[owner].push(*line);
     }
     groups.iter().all(|g| !g.is_empty()).then_some(groups)
+}
+
+/// Fallback for physically disconnected bubbles (e.g. separated by a dark panel
+/// border) where CTD merged a line across the gap: clips `lines` to each lobe's
+/// outline when consecutive lobes have a strict >=1 px gap along the split axis.
+fn split_disjoint_lobes(lobes: &[LobeTrace], lines: &[BBox]) -> Option<Vec<Vec<BBox>>> {
+    if lobes.len() < 2 || lines.is_empty() {
+        return None;
+    }
+    let stacked = is_stacked(lobes);
+    let separated = lobes.windows(2).all(|w| {
+        if stacked {
+            w[0].outline[3] < w[1].outline[1]
+        } else {
+            w[1].outline[2] < w[0].outline[0]
+        }
+    });
+    if !separated {
+        return None;
+    }
+    let mut groups = Vec::with_capacity(lobes.len());
+    for lobe in lobes {
+        let o = lobe.outline.map(|v| v as f32);
+        let clipped: Vec<BBox> = lines
+            .iter()
+            .filter_map(|ln| {
+                let b = [
+                    ln[0].max(o[0]),
+                    ln[1].max(o[1]),
+                    ln[2].min(o[2]),
+                    ln[3].min(o[3]),
+                ];
+                (b[2] - b[0] >= 4.0 && b[3] - b[1] >= 4.0).then_some(b)
+            })
+            .collect();
+        if clipped.is_empty() {
+            return None;
+        }
+        groups.push(clipped);
+    }
+    Some(groups)
 }
 
 fn union_box(boxes: &[BBox]) -> BBox {
@@ -466,7 +653,54 @@ fn apply_classifier(classifier: &dyn RegionClassifier, img: &RgbImage, regions: 
     for (region, pred) in regions.iter_mut().zip(preds) {
         region.role = pred.role;
         region.style = pred.style;
+        region.split = pred.split;
+        region.placement = pred.placement;
     }
+}
+
+/// Splits a block's CTD lines into two sub-boxes along the largest positive gap on
+/// the classifier's predicted split axis (`SplitV` = X, `SplitH` = Y).
+fn split_block_by_lines(lines: &[BBox], split: RegionSplit) -> Option<[BBox; 2]> {
+    let axis = match split {
+        RegionSplit::Single => return None,
+        RegionSplit::SplitV => 0,
+        RegionSplit::SplitH => 1,
+    };
+    if lines.len() < 2 {
+        return None;
+    }
+    let mut sorted = lines.to_vec();
+    sorted.sort_by(|a, b| {
+        let ca = (a[axis] + a[axis + 2]) * 0.5;
+        let cb = (b[axis] + b[axis + 2]) * 0.5;
+        ca.total_cmp(&cb)
+    });
+
+    let n = sorted.len();
+    let mut prefix_max = vec![f32::NEG_INFINITY; n];
+    let mut cur_max = f32::NEG_INFINITY;
+    for (i, b) in sorted.iter().enumerate() {
+        cur_max = cur_max.max(b[axis + 2]);
+        prefix_max[i] = cur_max;
+    }
+    let mut suffix_min = vec![f32::INFINITY; n];
+    let mut cur_min = f32::INFINITY;
+    for (i, b) in sorted.iter().enumerate().rev() {
+        cur_min = cur_min.min(b[axis]);
+        suffix_min[i] = cur_min;
+    }
+
+    let mut best_k = None;
+    let mut best_gap = 0.0f32;
+    for k in 1..n {
+        let gap = suffix_min[k] - prefix_max[k - 1];
+        if gap > best_gap {
+            best_gap = gap;
+            best_k = Some(k);
+        }
+    }
+    let k = best_k?;
+    Some([union_box(&sorted[..k]), union_box(&sorted[k..])])
 }
 
 pub fn crop_block(img: &RgbImage, b: &BBox) -> RgbImage {
@@ -539,6 +773,8 @@ mod tests {
             lobes: Vec::new(),
             role: None,
             style: None,
+            split: None,
+            placement: None,
         };
         let v = serde_json::to_value(&region).unwrap();
         assert_eq!(v["box"][3], 4);
@@ -546,7 +782,12 @@ mod tests {
         assert!(v.get("bubble").is_none());
         assert!(v.get("outline").is_none() && v.get("room").is_none());
         assert!(v.get("lobes").is_none());
-        assert!(v.get("role").is_none() && v.get("style").is_none());
+        assert!(
+            v.get("role").is_none()
+                && v.get("style").is_none()
+                && v.get("split").is_none()
+                && v.get("placement").is_none()
+        );
         assert!(serde_json::to_value(&r).unwrap().get("tuning").is_none());
     }
 
@@ -567,6 +808,10 @@ mod tests {
                                 role_conf: 0.9,
                                 style: Some(RegionStyle::BrushSfx),
                                 style_conf: 0.85,
+                                split: Some(RegionSplit::Single),
+                                split_conf: 0.92,
+                                placement: Some(RegionPlacement::Borderless),
+                                placement_conf: 0.88,
                             }
                         } else {
                             RegionClassification {
@@ -574,6 +819,10 @@ mod tests {
                                 role_conf: 0.95,
                                 style: Some(RegionStyle::Shout),
                                 style_conf: 0.8,
+                                split: Some(RegionSplit::SplitV),
+                                split_conf: 0.9,
+                                placement: Some(RegionPlacement::LeakedOrClipped),
+                                placement_conf: 0.84,
                             }
                         }
                     })
@@ -597,6 +846,8 @@ mod tests {
                 lobes: Vec::new(),
                 role: None,
                 style: None,
+                split: None,
+                placement: None,
             },
             Region {
                 id: 2,
@@ -612,21 +863,52 @@ mod tests {
                 lobes: Vec::new(),
                 role: None,
                 style: None,
+                split: None,
+                placement: None,
             },
         ];
 
         apply_classifier(&MockClassifier, &img, &mut regions);
         assert_eq!(regions[0].role, Some(RegionRole::Sfx));
         assert_eq!(regions[0].style, Some(RegionStyle::BrushSfx));
+        assert_eq!(regions[0].split, Some(RegionSplit::Single));
+        assert_eq!(regions[0].placement, Some(RegionPlacement::Borderless));
         assert_eq!(regions[1].role, Some(RegionRole::Dialogue));
         assert_eq!(regions[1].style, Some(RegionStyle::Shout));
+        assert_eq!(regions[1].split, Some(RegionSplit::SplitV));
+        assert_eq!(regions[1].placement, Some(RegionPlacement::LeakedOrClipped));
 
         let v0 = serde_json::to_value(&regions[0]).unwrap();
         assert_eq!(v0["role"], "sfx");
         assert_eq!(v0["style"], "brush_sfx");
+        assert_eq!(v0["split"], "single");
+        assert_eq!(v0["placement"], "borderless");
         let v1 = serde_json::to_value(&regions[1]).unwrap();
         assert_eq!(v1["role"], "dialogue");
         assert_eq!(v1["style"], "shout");
+        assert_eq!(v1["split"], "split_v");
+        assert_eq!(v1["placement"], "leaked_or_clipped");
+    }
+
+    #[test]
+    fn split_block_by_lines_splits_v_and_h_and_ignores_overlapping() {
+        let side_by_side = [
+            [10.0, 20.0, 30.0, 80.0],
+            [35.0, 20.0, 50.0, 80.0],
+            [90.0, 25.0, 110.0, 85.0],
+        ];
+        assert!(split_block_by_lines(&side_by_side, RegionSplit::Single).is_none());
+        let [left, right] = split_block_by_lines(&side_by_side, RegionSplit::SplitV).unwrap();
+        assert_eq!(left, [10.0, 20.0, 50.0, 80.0]);
+        assert_eq!(right, [90.0, 25.0, 110.0, 85.0]);
+
+        let stacked = [[20.0, 10.0, 80.0, 30.0], [20.0, 90.0, 80.0, 110.0]];
+        let [top, bottom] = split_block_by_lines(&stacked, RegionSplit::SplitH).unwrap();
+        assert_eq!(top, [20.0, 10.0, 80.0, 30.0]);
+        assert_eq!(bottom, [20.0, 90.0, 80.0, 110.0]);
+
+        let overlapping = [[10.0, 20.0, 40.0, 80.0], [30.0, 20.0, 60.0, 80.0]];
+        assert!(split_block_by_lines(&overlapping, RegionSplit::SplitV).is_none());
     }
 
     fn lobe(outline: [i32; 4]) -> LobeTrace {
@@ -655,6 +937,24 @@ mod tests {
     }
 
     #[test]
+    fn disjoint_lobes_clip_merged_line() {
+        let lobes = [lobe([0, 0, 100, 100]), lobe([0, 120, 100, 220])];
+        let merged = [[20.0, 20.0, 80.0, 200.0]];
+        let groups = split_disjoint_lobes(&lobes, &merged).expect("disjoint clip");
+        assert_eq!(
+            groups,
+            vec![
+                vec![[20.0, 20.0, 80.0, 100.0]],
+                vec![[20.0, 120.0, 80.0, 200.0]]
+            ]
+        );
+
+        // Touching lobes (no gap) must not split a crossing line.
+        let touching = [lobe([0, 0, 100, 100]), lobe([0, 100, 100, 220])];
+        assert!(split_disjoint_lobes(&touching, &merged).is_none());
+    }
+
+    #[test]
     fn side_by_side_lobes_are_not_stacked() {
         assert!(!is_stacked(&[
             lobe([120, 0, 220, 100]),
@@ -664,5 +964,19 @@ mod tests {
             lobe([0, 0, 100, 100]),
             lobe([0, 120, 100, 220])
         ]));
+    }
+
+    #[test]
+    fn lobe_overlap_invariant_rejects_leaked_pocket() {
+        // Region 2 Lobe 0: box=[609, 207, 653, 324], leaked rect=[348, 160, 562, 215] -> 0 overlap.
+        assert!(!lobe_rect_covers_box(
+            [348, 160, 562, 215],
+            [609, 207, 653, 324]
+        ));
+        // Valid lobe: Region 2 Lobe 1: rect=[474, 385, 575, 551], box=[481, 393, 573, 536].
+        assert!(lobe_rect_covers_box(
+            [474, 385, 575, 551],
+            [481, 393, 573, 536]
+        ));
     }
 }

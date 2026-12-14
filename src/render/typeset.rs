@@ -181,7 +181,7 @@ impl LayoutTypesetter {
 
 impl Typesetter for LayoutTypesetter {
     fn version(&self) -> u32 {
-        8
+        9
     }
 
     fn tuning_key(&self) -> String {
@@ -577,13 +577,12 @@ fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geomet
             Rect::with_size(cx, cy, bbox.width() + 2.0 * g, bbox.height() + 2.0 * g)
         }
     };
-    // How far widening may reach: the bubble's outline, else the room, else nowhere.
-    let limit = match (item.bubble, outline, room) {
-        (Some(_), Some(o), _) => {
-            let inset = (outer.height().min(outer.width()) * tune.padding).max(MIN_BUBBLE_PAD);
-            Some(o.inset(inset))
-        }
-        (None, _, Some(room)) => Some(room),
+    // How far widening may reach: only light-background room for unbubbled text.
+    // Bubbled text (`item.bubble.is_some()`) already uses an inscribed rectangle
+    // computed from the traced fill, so widening toward the axis-aligned `outline`
+    // would push text past curved oval walls or notched panel edges.
+    let limit = match (item.bubble, room) {
+        (None, Some(room)) => Some(room),
         _ => None,
     };
     // Horizontal output from vertical source: a tall narrow area is widened toward
@@ -1667,22 +1666,22 @@ mod tests {
             item.vertical = false;
             target_box(&item, 400, 400, &TypesetTuning::default())
         };
-        // the bubble is not shrunk; the clip is the outline
+        // the bubble is not shrunk or widened past itself; the clip is the outline
         assert!(
             (plain.clip.width() - 180.0).abs() < 0.5,
             "{}",
             plain.clip.width()
         );
-        assert!(wide.inner.width() > plain.inner.width());
-        // widened toward 0.75 * 240 = 180, capped by the outline inset by the padding
-        // (180 - 2 * 8.4): the clip is the outline itself
-        let pad = 140.0 * TypesetTuning::default().padding;
-        let area = 180.0 - 2.0 * pad;
-        let inner = area - 2.0 * area.min(240.0) * TypesetTuning::default().padding;
         assert!(
-            (wide.inner.width() - inner).abs() < 0.5,
+            (wide.outer.width() - 140.0).abs() < 0.5,
             "{}",
-            wide.inner.width()
+            wide.outer.width()
+        );
+        assert!(
+            (wide.inner.width() - plain.inner.width()).abs() < 0.5,
+            "{} vs {}",
+            wide.inner.width(),
+            plain.inner.width()
         );
         assert!(
             (wide.clip.width() - 180.0).abs() < 0.5,
@@ -1764,19 +1763,97 @@ mod tests {
     }
 
     #[test]
-    fn narrow_vertical_bubble_widens_and_cuts_no_glyph() {
+    fn narrow_vertical_bubble_stays_inside_bubble_and_cuts_no_glyph() {
         let (_, drawn, geo) = narrow_vertical_render();
-        assert!(geo.clip.width() > 70.0 * 1.5, "{}", geo.clip.width());
-        let r = drawn[0].rect;
-        assert!(r[2] - r[0] > 70, "ink wider than the bubble: {r:?}");
-        // ink stays strictly inside the clip, so nothing was discarded at its edge
         assert!(
-            r[0] as f32 > geo.clip.l && (r[2] as f32) < geo.clip.r,
+            (geo.outer.width() - 70.0).abs() < 0.5,
+            "{}",
+            geo.outer.width()
+        );
+        let r = drawn[0].rect;
+        assert!(
+            r[0] >= 150 && r[2] <= 220,
+            "ink expanded outside bubble [150..220]: {r:?}"
+        );
+        // ink stays strictly inside the outer box and clip
+        assert!(
+            r[0] as f32 >= geo.outer.l && (r[2] as f32) <= geo.outer.r,
             "{r:?} {geo:?}"
         );
         assert!(
             r[1] as f32 > geo.clip.t && (r[3] as f32) < geo.clip.b,
             "{r:?} {geo:?}"
+        );
+    }
+
+    #[test]
+    fn tall_narrow_oval_stays_inside_bubble() {
+        let page = RgbImage::from_pixel(400, 1400, Rgb([255, 255, 255]));
+        // Region 6 geometry: tall narrow oval where outline is wider than bubble.
+        let bubble = [95, 772, 178, 957];
+        let item = TextItem {
+            id: 6,
+            text: "NOTHING YOU DO WILL MATTER".into(),
+            bbox: [98, 803, 178, 935],
+            bubble: Some(bubble),
+            outline: Some([81, 735, 201, 994]),
+            room: None,
+            vertical: true,
+            ink: Some([10, 10, 10]),
+            role: None,
+            style: None,
+        };
+        let geo = target_box(&item, 400, 1400, &TypesetTuning::default());
+        assert!(geo.outer.l >= bubble[0] as f32 && geo.outer.r <= bubble[2] as f32);
+        assert!(geo.inner.l >= bubble[0] as f32 && geo.inner.r <= bubble[2] as f32);
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: std::slice::from_ref(&item),
+            style: &st,
+            lang: "en",
+        };
+        let mut out = page.clone();
+        let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
+        let r = drawn[0].rect;
+        assert!(
+            r[0] >= bubble[0] && r[2] <= bubble[2] && r[1] >= bubble[1] && r[3] <= bubble[3],
+            "drawn ink {r:?} escaped oval bubble {bubble:?}"
+        );
+    }
+
+    #[test]
+    fn notched_panel_edge_bubble_stays_inside_bubble() {
+        let page = RgbImage::from_pixel(1000, 1000, Rgb([255, 255, 255]));
+        // Region 4 geometry: notched/panel-edge bubble where outline extends left into hair/border.
+        let bubble = [877, 651, 956, 829];
+        let item = TextItem {
+            id: 4,
+            text: "YOU'VE GOT A PLAN, DON'T YOU!?".into(),
+            bbox: [877, 673, 943, 816],
+            bubble: Some(bubble),
+            outline: Some([844, 647, 960, 856]),
+            room: None,
+            vertical: true,
+            ink: Some([10, 10, 10]),
+            role: None,
+            style: None,
+        };
+        let geo = target_box(&item, 1000, 1000, &TypesetTuning::default());
+        assert!(geo.outer.l >= bubble[0] as f32 && geo.outer.r <= bubble[2] as f32);
+        let st = style();
+        let input = TypesetInput {
+            original: &page,
+            items: std::slice::from_ref(&item),
+            style: &st,
+            lang: "en",
+        };
+        let mut out = page.clone();
+        let drawn = LayoutTypesetter::new().typeset(&input, &mut out).unwrap();
+        let r = drawn[0].rect;
+        assert!(
+            r[0] >= bubble[0] && r[2] <= bubble[2] && r[1] >= bubble[1] && r[3] <= bubble[3],
+            "drawn ink {r:?} escaped notched bubble {bubble:?}"
         );
     }
 

@@ -22,16 +22,20 @@ from torchvision.transforms import InterpolationMode
 
 ROLES = ("dialogue", "narration", "sfx", "sign")
 STYLES = ("regular", "shout", "thought", "narration", "brush_sfx")
+SPLITS = ("single", "split_v", "split_h")
+PLACEMENTS = ("inside_bubble", "leaked_or_clipped", "borderless")
 ROLE_TO_IDX = {name: idx for idx, name in enumerate(ROLES)}
 STYLE_TO_IDX = {name: idx for idx, name in enumerate(STYLES)}
+SPLIT_TO_IDX = {name: idx for idx, name in enumerate(SPLITS)}
+PLACEMENT_TO_IDX = {name: idx for idx, name in enumerate(PLACEMENTS)}
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
 INPUT_SIZE = 160
 
 
-class DualHeadClassifier(nn.Module):
-    """Backbone with dual linear heads for role (4 classes) and style (5 classes)."""
+class MultiHeadClassifier(nn.Module):
+    """Backbone with 4 linear heads for role, style, split, and placement."""
 
     def __init__(self, backbone_name: str, pretrained: bool) -> None:
         super().__init__()
@@ -52,10 +56,22 @@ class DualHeadClassifier(nn.Module):
 
         self.role_head = nn.Linear(in_features, len(ROLES))
         self.style_head = nn.Linear(in_features, len(STYLES))
+        self.split_head = nn.Linear(in_features, len(SPLITS))
+        self.placement_head = nn.Linear(in_features, len(PLACEMENTS))
 
-    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(
+        self, x: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         feat = self.backbone(x)
-        return self.role_head(feat), self.style_head(feat)
+        return (
+            self.role_head(feat),
+            self.style_head(feat),
+            self.split_head(feat),
+            self.placement_head(feat),
+        )
+
+
+DualHeadClassifier = MultiHeadClassifier
 
 
 class RegionDataset(Dataset):
@@ -72,13 +88,21 @@ class RegionDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int, int]:
+    def __getitem__(self, idx: int) -> tuple[torch.Tensor, int, int, int, int]:
         rec = self.samples[idx]
         crop_path = (self.base_dir / rec["crop"]).resolve()
         with Image.open(crop_path) as im:
             img = im.convert("RGB")
         tensor = self.transform(img)
-        return tensor, ROLE_TO_IDX[rec["role"]], STYLE_TO_IDX[rec["style"]]
+        split = rec.get("split", "single")
+        placement = rec.get("placement", "inside_bubble")
+        return (
+            tensor,
+            ROLE_TO_IDX[rec["role"]],
+            STYLE_TO_IDX[rec["style"]],
+            SPLIT_TO_IDX.get(split, 0),
+            PLACEMENT_TO_IDX.get(placement, 0),
+        )
 
 
 def load_labeled_samples(labels_path: Path, min_conf: float) -> list[dict[str, Any]]:
@@ -208,14 +232,21 @@ def train_model(args: argparse.Namespace) -> tuple[DualHeadClassifier, torch.dev
     for epoch in range(1, args.epochs + 1):
         model.train()
         total_loss = 0.0
-        for imgs, role_y, style_y in train_loader:
+        for imgs, role_y, style_y, split_y, place_y in train_loader:
             imgs = imgs.to(device)
             role_y = role_y.to(device)
             style_y = style_y.to(device)
+            split_y = split_y.to(device)
+            place_y = place_y.to(device)
 
             optimizer.zero_grad()
-            role_logits, style_logits = model(imgs)
-            loss = criterion(role_logits, role_y) + criterion(style_logits, style_y)
+            role_logits, style_logits, split_logits, place_logits = model(imgs)
+            loss = (
+                criterion(role_logits, role_y)
+                + criterion(style_logits, style_y)
+                + 0.5 * criterion(split_logits, split_y)
+                + 0.5 * criterion(place_logits, place_y)
+            )
             loss.backward()
             optimizer.step()
             total_loss += loss.item() * imgs.size(0)
@@ -226,23 +257,34 @@ def train_model(args: argparse.Namespace) -> tuple[DualHeadClassifier, torch.dev
         role_targets: list[int] = []
         style_preds: list[int] = []
         style_targets: list[int] = []
+        split_preds: list[int] = []
+        split_targets: list[int] = []
+        place_preds: list[int] = []
+        place_targets: list[int] = []
         with torch.no_grad():
-            for imgs, role_y, style_y in val_loader:
-                role_logits, style_logits = model(imgs.to(device))
+            for imgs, role_y, style_y, split_y, place_y in val_loader:
+                role_logits, style_logits, split_logits, place_logits = model(imgs.to(device))
                 role_preds.extend(role_logits.argmax(dim=1).cpu().tolist())
                 role_targets.extend(role_y.tolist())
                 style_preds.extend(style_logits.argmax(dim=1).cpu().tolist())
                 style_targets.extend(style_y.tolist())
+                split_preds.extend(split_logits.argmax(dim=1).cpu().tolist())
+                split_targets.extend(split_y.tolist())
+                place_preds.extend(place_logits.argmax(dim=1).cpu().tolist())
+                place_targets.extend(place_y.tolist())
 
         r_acc, r_f1 = compute_metrics(role_preds, role_targets, len(ROLES))
         s_acc, s_f1 = compute_metrics(style_preds, style_targets, len(STYLES))
+        sp_acc, sp_f1 = compute_metrics(split_preds, split_targets, len(SPLITS))
+        pl_acc, pl_f1 = compute_metrics(place_preds, place_targets, len(PLACEMENTS))
         avg_loss = total_loss / max(1, len(train_ds))
         print(
             f"Epoch {epoch:02d}/{args.epochs:02d} | loss={avg_loss:.4f} | "
-            f"role acc={r_acc:.3f} f1={r_f1:.3f} | style acc={s_acc:.3f} f1={s_f1:.3f}"
+            f"role acc={r_acc:.3f} f1={r_f1:.3f} | style acc={s_acc:.3f} f1={s_f1:.3f} | "
+            f"split acc={sp_acc:.3f} | place acc={pl_acc:.3f}"
         )
 
-        score = 0.5 * (r_f1 + s_f1)
+        score = 0.4 * r_f1 + 0.4 * s_f1 + 0.1 * sp_f1 + 0.1 * pl_f1
         if score >= best_score:
             best_score = score
             best_state = copy.deepcopy(model.state_dict())
@@ -269,7 +311,7 @@ def export_onnx(
         opset_version=18,
         external_data=False,
         input_names=["input"],
-        output_names=["role_logits", "style_logits"],
+        output_names=["role_logits", "style_logits", "split_logits", "placement_logits"],
         dynamic_shapes={"x": {0: torch.export.Dim("batch")}},
     )
 
@@ -309,21 +351,27 @@ def export_onnx(
         for batch in (1, 3):
             test_in = torch.randn(batch, 3, INPUT_SIZE, INPUT_SIZE, dtype=torch.float32)
             with torch.no_grad():
-                pt_role, pt_style = model_cpu(test_in)
-            ort_role, ort_style = sess.run(
-                ["role_logits", "style_logits"],
+                pt_role, pt_style, pt_split, pt_place = model_cpu(test_in)
+            ort_role, ort_style, ort_split, ort_place = sess.run(
+                ["role_logits", "style_logits", "split_logits", "placement_logits"],
                 {"input": test_in.numpy()},
             )
             assert ort_role.shape == (batch, len(ROLES)), f"Bad role shape: {ort_role.shape}"
             assert ort_style.shape == (batch, len(STYLES)), f"Bad style shape: {ort_style.shape}"
+            assert ort_split.shape == (batch, len(SPLITS)), f"Bad split shape: {ort_split.shape}"
+            assert ort_place.shape == (batch, len(PLACEMENTS)), f"Bad placement shape: {ort_place.shape}"
             atol = 2e-2 if fp16_weights else 1e-4
             max_err_r = float(np.max(np.abs(pt_role.numpy() - ort_role)))
             max_err_s = float(np.max(np.abs(pt_style.numpy() - ort_style)))
+            max_err_sp = float(np.max(np.abs(pt_split.numpy() - ort_split)))
+            max_err_pl = float(np.max(np.abs(pt_place.numpy() - ort_place)))
             print(
-                f"ORT parity (batch={batch}): role_shape={ort_role.shape} max_err={max_err_r:.2e}, "
-                f"style_shape={ort_style.shape} max_err={max_err_s:.2e}"
+                f"ORT parity (batch={batch}): role={ort_role.shape} ({max_err_r:.2e}), "
+                f"style={ort_style.shape} ({max_err_s:.2e}), "
+                f"split={ort_split.shape} ({max_err_sp:.2e}), "
+                f"placement={ort_place.shape} ({max_err_pl:.2e})"
             )
-            if max_err_r > atol or max_err_s > atol:
+            if max(max_err_r, max_err_s, max_err_sp, max_err_pl) > atol:
                 print(f"warn: ORT parity error exceeds {atol}", file=sys.stderr)
     except ImportError:
         print("note: onnxruntime not installed; skipping ORT parity check.")
