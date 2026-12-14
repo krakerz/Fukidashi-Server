@@ -46,6 +46,7 @@ pub struct Settings {
     allow_public: AtomicBool,
     inpaint_dilate: Arc<AtomicUsize>,
     skip_sfx_inpaint: Arc<AtomicBool>,
+    flat_bubble_cleanup: Arc<AtomicBool>,
     check_updates: AtomicBool,
     render_cache: Arc<AtomicBool>,
     render_ahead: Arc<AtomicUsize>,
@@ -89,6 +90,7 @@ impl Settings {
             allow_public: AtomicBool::new(config.allow_public),
             inpaint_dilate: Arc::new(AtomicUsize::new(config.inpaint_dilate)),
             skip_sfx_inpaint: Arc::new(AtomicBool::new(config.skip_sfx_inpaint)),
+            flat_bubble_cleanup: Arc::new(AtomicBool::new(config.flat_bubble_cleanup)),
             check_updates: AtomicBool::new(config.check_updates),
             render_cache: Arc::new(AtomicBool::new(config.render_cache)),
             render_ahead: Arc::new(AtomicUsize::new(config.render_ahead)),
@@ -157,7 +159,7 @@ impl Settings {
                 .unwrap_or(&default.cache_dir)
                 != &started.cache_dir,
         ) || pending(
-            o.inpaint,
+            o.inpaint || o.no_inpaint,
             saved.and_then(|f| f.inpaint).unwrap_or(default.inpaint) != started.inpaint,
         ) || pending(
             false,
@@ -193,6 +195,11 @@ impl Settings {
     /// Shared live `skip_sfx_inpaint` setting for the inpainter and render worker.
     pub fn skip_sfx_inpaint_shared(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.skip_sfx_inpaint)
+    }
+
+    /// Shared live `flat_bubble_cleanup` setting for the render worker.
+    pub fn flat_bubble_cleanup_shared(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.flat_bubble_cleanup)
     }
 
     /// Shared live `render_cache` setting for the job worker.
@@ -290,7 +297,13 @@ impl Settings {
         let saved_job_idle_minutes = saved.and_then(|f| f.job_idle_minutes);
         let threads_flag = o.threads.map(|_| "--threads");
         let saved_threads = saved.and_then(|f| f.threads);
-        let inpaint_flag = o.inpaint.then_some("--inpaint");
+        let inpaint_flag = if o.no_inpaint {
+            Some("--no-inpaint")
+        } else if o.inpaint {
+            Some("--inpaint")
+        } else {
+            None
+        };
         let saved_inpaint = saved.and_then(|f| f.inpaint);
         let inpaint_dilate_flag = o.inpaint_dilate.map(|_| "--inpaint-dilate");
         let classifier_flag = o.classifier_model.as_ref().map(|_| "--classifier-model");
@@ -389,6 +402,11 @@ impl Settings {
                 self.skip_sfx_inpaint.load(Ordering::Relaxed),
                 saved.and_then(|f| f.skip_sfx_inpaint),
                 default.skip_sfx_inpaint,
+            ),
+            flat_bubble_cleanup: live_field(
+                self.flat_bubble_cleanup.load(Ordering::Relaxed),
+                saved.and_then(|f| f.flat_bubble_cleanup),
+                default.flat_bubble_cleanup,
             ),
             cache_max_mb: FieldView {
                 value: self.cache.max_mb(),
@@ -696,6 +714,10 @@ impl Settings {
                 changed.push("skip_sfx_inpaint");
                 self.skip_sfx_inpaint.store(skip, Ordering::Relaxed);
             }
+            if let Some(flat) = update.flat_bubble_cleanup {
+                changed.push("flat_bubble_cleanup");
+                self.flat_bubble_cleanup.store(flat, Ordering::Relaxed);
+            }
             if let Some(v) = update.render_cache {
                 changed.push("render_cache");
                 self.render_cache.store(v, Ordering::Relaxed);
@@ -879,6 +901,7 @@ struct SettingsFields {
     inpaint_dilate: FieldView<usize>,
     classifier_model: FieldView<String>,
     skip_sfx_inpaint: FieldView<bool>,
+    flat_bubble_cleanup: FieldView<bool>,
     cache_max_mb: FieldView<u64>,
     allow_public: FieldView<bool>,
     fetch_concurrency: FieldView<usize>,

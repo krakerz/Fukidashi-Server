@@ -12,6 +12,7 @@ const BASE_KEYS = [
   'inpaint',
   'inpaint_dilate',
   'skip_sfx_inpaint',
+  'flat_bubble_cleanup',
   'allow_public',
   'fetch_concurrency',
   'allowed_lrr_servers',
@@ -114,6 +115,7 @@ function readInput(key) {
     case 'allow_public':
     case 'inpaint':
     case 'skip_sfx_inpaint':
+    case 'flat_bubble_cleanup':
     case 'check_updates':
     case 'render_cache':
     case 'split_bubbles':
@@ -152,6 +154,7 @@ function writeInput(key, value) {
     case 'allow_public':
     case 'inpaint':
     case 'skip_sfx_inpaint':
+    case 'flat_bubble_cleanup':
     case 'check_updates':
     case 'render_cache':
     case 'split_bubbles':
@@ -297,7 +300,20 @@ function updateDirty() {
     $('dirty-count').textContent = count === 1 ? '1 unsaved change' : `${count} unsaved changes`;
   }
   updateRestartBadges();
+  updateTabDirtyBadges();
   syncSavebarHint();
+}
+
+function updateTabDirtyBadges() {
+  for (const tab of document.querySelectorAll('.tab-btn[role="tab"]')) {
+    const dot = tab.querySelector('.tab-dirty-dot');
+    const panelId = tab.getAttribute('aria-controls');
+    const panel = panelId ? $(panelId) : null;
+    if (!dot || !panel) {
+      continue;
+    }
+    dot.hidden = !panel.querySelector('.field.dirty, .field.invalid');
+  }
 }
 
 function renderNote(key, field) {
@@ -795,6 +811,73 @@ if (typeof ResizeObserver === 'function') {
   }
 }
 syncSavebarPadding();
+
+function activateTab(tabId, { focusTab = false, updateHash = true } = {}) {
+  const tabs = Array.from(document.querySelectorAll('.tab-btn[role="tab"]'));
+  const target = tabs.find((t) => t.id === tabId) || tabs[0];
+  if (!target) {
+    return;
+  }
+  for (const tab of tabs) {
+    const selected = tab === target;
+    tab.setAttribute('aria-selected', selected ? 'true' : 'false');
+    tab.tabIndex = selected ? 0 : -1;
+    const panelId = tab.getAttribute('aria-controls');
+    const panel = panelId ? $(panelId) : null;
+    if (panel) {
+      panel.hidden = !selected;
+    }
+  }
+  if (focusTab) {
+    target.focus();
+  }
+  try {
+    localStorage.setItem('fukidashi.settings.tab', target.id);
+  } catch {
+    // ignore storage restrictions
+  }
+  if (updateHash && history.replaceState) {
+    history.replaceState(null, '', `#${target.id}`);
+  }
+}
+
+function initTabs() {
+  const tabs = Array.from(document.querySelectorAll('.tab-btn[role="tab"]'));
+  if (!tabs.length) {
+    return;
+  }
+  for (const tab of tabs) {
+    tab.addEventListener('click', () => activateTab(tab.id));
+    tab.addEventListener('keydown', (e) => {
+      const idx = tabs.indexOf(tab);
+      let nextIdx = -1;
+      if (e.key === 'ArrowRight') {
+        nextIdx = (idx + 1) % tabs.length;
+      } else if (e.key === 'ArrowLeft') {
+        nextIdx = (idx - 1 + tabs.length) % tabs.length;
+      } else if (e.key === 'Home') {
+        nextIdx = 0;
+      } else if (e.key === 'End') {
+        nextIdx = tabs.length - 1;
+      }
+      if (nextIdx >= 0) {
+        e.preventDefault();
+        activateTab(tabs[nextIdx].id, { focusTab: true });
+      }
+    });
+  }
+  const hashTab = location.hash.slice(1);
+  let savedTab = '';
+  try {
+    savedTab = localStorage.getItem('fukidashi.settings.tab') || '';
+  } catch {
+    // ignore
+  }
+  const initial = tabs.find((t) => t.id === hashTab) || tabs.find((t) => t.id === savedTab) || tabs[0];
+  activateTab(initial.id, { updateHash: Boolean(hashTab) });
+}
+
+initTabs();
 
 load();
 setInterval(poll, POLL_MS);

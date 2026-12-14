@@ -112,7 +112,7 @@ impl Default for TypesetTuning {
             grow_limit: 1.3,
             art_max_factor: 1.6,
             font_size_aware: false,
-            fill_bubble: false,
+            fill_bubble: true,
         }
     }
 }

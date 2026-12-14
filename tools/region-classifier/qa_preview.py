@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import os
 import random
 import shutil
 import socket
@@ -115,25 +116,37 @@ def multipart_ocr(server: str, fname: str, data: bytes, timeout: int = 120) -> d
         return json.loads(resp.read().decode("utf-8"))
 
 
-def collect_pages(source_dir: Path) -> list[tuple[str, Path, str | None]]:
-    """Collect (label, file_path, archive_member_or_none) sorted deterministically."""
+def collect_pages(source: Path) -> list[tuple[str, Path, str | None]]:
+    """Collect (label, file_path, archive_member_or_none) from a file or directory tree."""
     items: list[tuple[str, Path, str | None]] = []
-    for path in sorted(source_dir.rglob("*")):
-        if not path.is_file():
-            continue
-        suf = path.suffix.lower()
+
+    def add_archive(arc_path: Path, rel_label: Path) -> None:
+        try:
+            with zipfile.ZipFile(arc_path, "r") as zf:
+                for name in sorted(zf.namelist()):
+                    if not name.endswith("/") and Path(name).suffix.lower() in IMAGE_EXTS:
+                        items.append((f"{rel_label}/{Path(name).name}", arc_path, name))
+        except zipfile.BadZipFile:
+            print(f"warn: skipping bad archive {arc_path}", file=sys.stderr)
+
+    if source.is_file():
+        suf = source.suffix.lower()
         if suf in IMAGE_EXTS:
-            rel = path.relative_to(source_dir)
-            items.append((str(rel), path, None))
+            items.append((source.name, source, None))
         elif suf in {".cbz", ".zip"}:
-            try:
-                with zipfile.ZipFile(path, "r") as zf:
-                    for name in sorted(zf.namelist()):
-                        if not name.endswith("/") and Path(name).suffix.lower() in IMAGE_EXTS:
-                            rel_arc = path.relative_to(source_dir)
-                            items.append((f"{rel_arc}/{Path(name).name}", path, name))
-            except zipfile.BadZipFile:
-                print(f"warn: skipping bad archive {path}", file=sys.stderr)
+            add_archive(source, Path(source.name))
+        return items
+
+    for root, dirs, files in os.walk(source, followlinks=True):
+        dirs.sort()
+        root_path = Path(root)
+        for fname in sorted(files):
+            path = root_path / fname
+            suf = path.suffix.lower()
+            if suf in IMAGE_EXTS:
+                items.append((str(path.relative_to(source)), path, None))
+            elif suf in {".cbz", ".zip"}:
+                add_archive(path, path.relative_to(source))
     return items
 
 
@@ -200,7 +213,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         description="Run OCR + 4-head classifier on random or sequential pages and save raw-vs-result previews."
     )
-    parser.add_argument("--source", type=Path, required=True, help="Directory of .cbz/.zip archives or images")
+    parser.add_argument(
+        "--source",
+        type=Path,
+        required=True,
+        help="Image file, .cbz/.zip archive, or directory (searched recursively)",
+    )
     parser.add_argument("--count", type=int, default=30, help="Number of pages to preview (default: 30; 0 = all)")
     parser.add_argument(
         "--order",
@@ -224,22 +242,29 @@ def main() -> int:
     parser.add_argument("--no-grid", action="store_true", help="Skip generating overview grid.jpg")
     args = parser.parse_args()
 
-    source_dir = args.source.expanduser().resolve()
-    if not source_dir.is_dir():
-        print(f"error: source directory not found: {source_dir}", file=sys.stderr)
+    source = args.source.expanduser().resolve()
+    if not source.exists():
+        print(f"error: source not found: {source}", file=sys.stderr)
+        return 1
+    if not (source.is_file() or source.is_dir()):
+        print(f"error: source must be a file or directory: {source}", file=sys.stderr)
         return 1
 
-    all_pages = collect_pages(source_dir)
+    all_pages = collect_pages(source)
     if not all_pages:
-        print(f"error: no images or .cbz/.zip pages found under {source_dir}", file=sys.stderr)
+        print(f"error: no images or .cbz/.zip pages found at {source}", file=sys.stderr)
         return 1
 
     n = len(all_pages) if args.count <= 0 else min(args.count, len(all_pages))
+    seed: int | None = None
     if args.order == "random":
-        rng = random.Random(args.seed)
+        seed = args.seed if args.seed is not None else random.SystemRandom().randrange(0, 2**32)
+        rng = random.Random(seed)
         selected = rng.sample(all_pages, n)
+        print(f"Sampling {n}/{len(all_pages)} pages (order=random, seed={seed})", flush=True)
     else:
         selected = all_pages[:n]
+        print(f"Sampling {n}/{len(all_pages)} pages (order=sequential)", flush=True)
 
     out_dir = args.out_dir.expanduser().resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -254,8 +279,8 @@ def main() -> int:
             server_url = f"http://127.0.0.1:{port}"
             tmpdir_obj = tempfile.TemporaryDirectory(prefix="fukidashi-qa-preview-")
             cmd = [str(bin_path), "--listen", f"127.0.0.1:{port}", "--cache-dir", tmpdir_obj.name]
-            if args.mode == "render" and not args.no_inpaint:
-                cmd.append("--inpaint")
+            if args.mode != "render" or args.no_inpaint:
+                cmd.append("--no-inpaint")
             cls_path = args.classifier_model.expanduser().resolve() if args.classifier_model else Path("assets/models/region-classifier.onnx").resolve()
             if cls_path.is_file():
                 cmd += ["--classifier-model", str(cls_path)]
@@ -291,13 +316,16 @@ def main() -> int:
                 if not image_id:
                     raise RuntimeError(f"Missing image_id in /v1/images/translate response: {res}")
                 rendered_bytes = fetch_rendered_image(server_url, image_id)
-                right_img = Image.open(io.BytesIO(rendered_bytes)).convert("RGB")
+                translated_img = Image.open(io.BytesIO(rendered_bytes)).convert("RGB")
                 regions = res.get("regions") or []
+                box_img = draw_annotated(raw_img, regions)
+                panels = [raw_img, box_img, translated_img]
                 ms = res.get("ms")
             else:
                 res = multipart_ocr(server_url, fname, data)
                 regions = res.get("regions", [])
-                right_img = draw_annotated(raw_img, regions)
+                box_img = draw_annotated(raw_img, regions)
+                panels = [raw_img, box_img]
                 ms = res.get("ms")
 
             total_regions += len(regions)
@@ -309,14 +337,19 @@ def main() -> int:
                 if r.get("lobes"):
                     total_lobes += len(r["lobes"])
 
-            combo = Image.new("RGB", (raw_img.width + right_img.width + 8, max(raw_img.height, right_img.height)), (30, 30, 30))
-            combo.paste(raw_img, (0, 0))
-            combo.paste(right_img, (raw_img.width + 8, 0))
+            gap = 8
+            combo_w = sum(p.width for p in panels) + gap * (len(panels) - 1)
+            combo_h = max(p.height for p in panels)
+            combo = Image.new("RGB", (combo_w, combo_h), (30, 30, 30))
+            x_off = 0
+            for p in panels:
+                combo.paste(p, (x_off, 0))
+                x_off += p.width + gap
             safe_stem = "".join(c if c.isalnum() or c in "-_" else "_" for c in Path(label).stem)[:48]
             combo.save(out_dir / f"{idx:03d}_{safe_stem}.jpg", quality=88)
 
             if not args.no_grid:
-                tw = 520
+                tw = 780 if len(panels) == 3 else 520
                 th = max(1, int(combo.height * (tw / combo.width)))
                 thumbs.append(combo.resize((tw, th), Image.Resampling.BILINEAR))
 
@@ -332,7 +365,7 @@ def main() -> int:
 
         if not args.no_grid and thumbs:
             cols = 3
-            cell_w = 520
+            cell_w = thumbs[0].width
             cell_h = max(t.height for t in thumbs)
             rows = (len(thumbs) + cols - 1) // cols
             grid = Image.new("RGB", (cols * cell_w + (cols - 1) * 6, rows * cell_h + (rows - 1) * 6), (20, 20, 20))
@@ -342,7 +375,8 @@ def main() -> int:
             grid.save(out_dir / "grid.jpg", quality=85)
 
         print("\n=== Summary ===")
-        print(f"Pages: {n} ({args.order}) | Total regions: {total_regions} | Total lobes: {total_lobes}")
+        order_info = f"{args.order}, seed={seed}" if seed is not None else args.order
+        print(f"Pages: {n} ({order_info}) | Total regions: {total_regions} | Total lobes: {total_lobes}")
         print("Role:     ", dict(role_c))
         print("Style:    ", dict(style_c))
         print("Split:    ", dict(split_c))

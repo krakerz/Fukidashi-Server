@@ -108,6 +108,7 @@ async fn clear_cache(State(state): State<AppState>) -> Result<Json<ClearCacheRes
             warn!(error = %e, "cannot clear the cache");
             ApiError::Internal
         })?;
+    state.jobs.clear_memory_cache();
     info!(freed_bytes, "cache cleared");
     Ok(Json(ClearCacheResponse { freed_bytes }))
 }

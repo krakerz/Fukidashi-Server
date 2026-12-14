@@ -328,6 +328,7 @@ impl Spike {
                 mask: None,
                 bubble: None,
                 outline: None,
+                contour: Vec::new(),
                 room: None,
                 lobes: Vec::new(),
                 role: None,

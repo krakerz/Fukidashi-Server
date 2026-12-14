@@ -30,7 +30,7 @@ use crate::engine::{PageResult, Region};
 use crate::translate::{Glossary, TRANSLATE_VERSION, Translator, lang, parts};
 
 /// Bumped when the composition (not the typesetter) changes output for the same input.
-pub const RENDER_VERSION: u32 = 1;
+pub const RENDER_VERSION: u32 = 4;
 
 /// JPEG quality of rendered pages.
 const JPEG_QUALITY: u8 = 90;
@@ -186,6 +186,10 @@ impl RenderProfile {
 
     /// Level-2 cache key: the texts plus everything that changes the drawn image, so a style
     /// change re-renders from the cached texts.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one hash key from all render inputs"
+    )]
     pub fn render_key(
         &self,
         translation_key: &str,
@@ -193,6 +197,8 @@ impl RenderProfile {
         format: ImageFormat,
         typesetter_version: u32,
         typeset_key: &str,
+        flat_bubble_cleanup: bool,
+        skip_sfx_inpaint: bool,
     ) -> String {
         hash_parts([
             translation_key,
@@ -202,6 +208,8 @@ impl RenderProfile {
             &self.style.cache_key(),
             &typesetter_version.to_string(),
             typeset_key,
+            if flat_bubble_cleanup { "1" } else { "0" },
+            if skip_sfx_inpaint { "1" } else { "0" },
             format.extension(),
         ])
     }
@@ -486,12 +494,13 @@ pub fn compose(
             };
             let ink = sample_ink(original, r);
             let region_font_px = deduce_raw_font_px(&r.lines, r.vertical);
-            let item = |text: String, bbox, bubble, outline, room, raw_font_px| TextItem {
+            let item = |text: String, bbox, bubble, outline, contour, room, raw_font_px| TextItem {
                 id: r.id,
                 text,
                 bbox,
                 bubble,
                 outline,
+                contour,
                 room,
                 vertical: r.vertical,
                 ink,
@@ -505,7 +514,15 @@ pub fn compose(
                     .map(|p| {
                         let lobe_px =
                             lobe_raw_font_px(&r.lines, p.outline, r.vertical).or(region_font_px);
-                        item(p.text, p.bbox, Some(p.bbox), Some(p.outline), None, lobe_px)
+                        item(
+                            p.text,
+                            p.bbox,
+                            Some(p.bbox),
+                            Some(p.outline),
+                            Vec::new(),
+                            None,
+                            lobe_px,
+                        )
                     })
                     .collect(),
                 None => vec![item(
@@ -513,6 +530,7 @@ pub fn compose(
                     r.bbox,
                     r.bubble,
                     r.outline,
+                    r.contour.clone(),
                     r.room,
                     region_font_px,
                 )],
@@ -764,12 +782,35 @@ mod tests {
         assert_eq!(t1, p2.translation_key(1, "en"));
         assert_ne!(t1, p1.translation_key(1, "de"));
         assert_ne!(t1, p1.translation_key(2, "en"));
-        let r1 = p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "");
-        assert_ne!(r1, p2.render_key(&t1, 4, ImageFormat::Jpeg, 1, ""));
-        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Png, 1, ""));
-        assert_ne!(r1, p1.render_key(&t1, 5, ImageFormat::Jpeg, 1, ""));
-        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Jpeg, 2, ""));
-        assert_ne!(r1, p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "x"));
+        let r1 = p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "", true, true);
+        assert_ne!(
+            r1,
+            p2.render_key(&t1, 4, ImageFormat::Jpeg, 1, "", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Png, 1, "", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 5, ImageFormat::Jpeg, 1, "", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Jpeg, 2, "", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "x", true, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "", false, true)
+        );
+        assert_ne!(
+            r1,
+            p1.render_key(&t1, 4, ImageFormat::Jpeg, 1, "", true, false)
+        );
         assert_eq!(r1.len(), 16);
     }
 
@@ -839,6 +880,7 @@ mod tests {
             mask,
             bubble,
             outline: None,
+            contour: Vec::new(),
             room: None,
             lobes: Vec::new(),
             role: None,

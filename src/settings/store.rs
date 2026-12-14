@@ -55,6 +55,7 @@ pub(super) struct SettingsUpdate {
     pub(super) inpaint_dilate: Option<usize>,
     pub(super) classifier_model: Option<PathBuf>,
     pub(super) skip_sfx_inpaint: Option<bool>,
+    pub(super) flat_bubble_cleanup: Option<bool>,
     pub(super) check_updates: Option<bool>,
     pub(super) render_cache: Option<bool>,
     pub(super) translate_backend: Option<BackendKind>,
@@ -314,6 +315,9 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     }
     if let Some(v) = update.skip_sfx_inpaint {
         doc["skip_sfx_inpaint"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.flat_bubble_cleanup {
+        doc["flat_bubble_cleanup"] = toml_edit::value(v);
     }
     if let Some(v) = update.check_updates {
         doc["check_updates"] = toml_edit::value(v);

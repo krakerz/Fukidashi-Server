@@ -203,6 +203,16 @@ impl Jobs {
         state.jobs.iter().map(|j| j.results.len() - j.done()).sum()
     }
 
+    /// Drops in-memory book jobs and upload memos so subsequent requests re-read from disk.
+    pub fn clear_memory_cache(&self) {
+        *self.inner.images.lock().expect("images lock poisoned") =
+            uploads::ImageRegistry::default();
+        let mut state = self.inner.lock();
+        state.jobs.clear();
+        state.explicit.clear();
+        state.fetched.clear();
+    }
+
     /// Opens (or re-focuses) the job of a book.
     ///
     /// `base` is a normalised LANraragi URL. Opening a book again returns the

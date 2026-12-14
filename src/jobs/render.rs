@@ -15,7 +15,7 @@ use super::types::{
 };
 use super::{GateId, Inner, Jobs};
 use crate::cache::BookKey;
-use crate::engine::inpaint::{CleanSpec, Inpainter, leftover_specs};
+use crate::engine::inpaint::{CleanSpec, Inpainter, clean_flat_bubbles, leftover_specs};
 use crate::engine::{PageResult, Region, RegionRole};
 use crate::lrr::LrrSource;
 use crate::render::fonts::{self, FontStatus, FontStore};
@@ -386,12 +386,15 @@ impl Inner {
         let tkey = profile.translation_key(self.engine.ocr_version(), &tgt);
         let dilate = self.cfg.inpaint_dilate.load(Ordering::Relaxed);
         let skip_sfx = self.cfg.skip_sfx_inpaint.load(Ordering::Relaxed);
+        let flat_bubble_cleanup = self.cfg.flat_bubble_cleanup.load(Ordering::Relaxed);
         let rkey = profile.render_key(
             &tkey,
             dilate,
             format,
             self.typesetter.version(),
             &self.typesetter.tuning_key(),
+            flat_bubble_cleanup,
+            skip_sfx,
         );
         let cache_on = self.cfg.render_cache.load(Ordering::Relaxed);
         let ext = format.extension();
@@ -452,6 +455,7 @@ impl Inner {
                     &work_lang,
                     dilate,
                     skip_sfx,
+                    flat_bubble_cleanup,
                     split,
                     format,
                 ))
@@ -655,11 +659,22 @@ fn render_image(
     lang: &str,
     dilate: usize,
     skip_sfx: bool,
+    flat_bubble_cleanup: bool,
     split: bool,
     format: ImageFormat,
 ) -> Result<Vec<u8>, RenderError> {
     let composed = compose_page(
-        inpainter, typesetter, original, page, texts, style, lang, dilate, skip_sfx, split,
+        inpainter,
+        typesetter,
+        original,
+        page,
+        texts,
+        style,
+        lang,
+        dilate,
+        skip_sfx,
+        flat_bubble_cleanup,
+        split,
     )?;
     composed.page.encode(format).map_err(|e| {
         warn!(error = %format!("{e:#}"), "encoding failed");
@@ -691,6 +706,7 @@ pub(super) fn compose_page(
     lang: &str,
     dilate: usize,
     skip_sfx: bool,
+    flat_bubble_cleanup: bool,
     split: bool,
 ) -> Result<Composed, RenderError> {
     // A region with nothing to typeset (no translation, only symbols, already in target
@@ -700,11 +716,23 @@ pub(super) fn compose_page(
         .iter()
         .filter(|r| {
             texts.get(&r.id).is_some_and(|t| should_render(r, t, lang))
-                && !(skip_sfx && r.role == Some(RegionRole::Sfx))
+                && !(skip_sfx && r.role == Some(RegionRole::Sfx) && r.bubble.is_none())
         })
         .cloned()
         .collect();
-    let specs: Vec<CleanSpec> = regions
+    let mut cleaned = original.clone();
+    let mut boxes = if flat_bubble_cleanup {
+        clean_flat_bubbles(&mut cleaned, &regions, dilate)
+    } else {
+        Vec::new()
+    };
+    let flat_ids: std::collections::HashSet<usize> = boxes.iter().map(|(id, _)| *id).collect();
+    let lama_regions: Vec<Region> = regions
+        .iter()
+        .filter(|r| !flat_ids.contains(&r.id))
+        .cloned()
+        .collect();
+    let specs: Vec<CleanSpec> = lama_regions
         .iter()
         .filter(|r| r.mask.is_some())
         .map(|r| CleanSpec {
@@ -715,9 +743,8 @@ pub(super) fn compose_page(
             force: true,
         })
         .collect();
-    let mut cleaned = original.clone();
-    let mut boxes = clean_pass(inpainter, &mut cleaned, &specs, dilate)?;
-    let leftover = leftover_specs(&cleaned, &regions);
+    boxes.extend(clean_pass(inpainter, &mut cleaned, &specs, dilate)?);
+    let leftover = leftover_specs(&cleaned, &lama_regions);
     boxes.extend(clean_pass(inpainter, &mut cleaned, &leftover, dilate)?);
     let mut union: BTreeMap<usize, [i32; 4]> = BTreeMap::new();
     for (id, b) in boxes {
@@ -739,7 +766,7 @@ pub(super) fn compose_page(
         let sfx_ids: std::collections::HashSet<usize> = page
             .regions
             .iter()
-            .filter(|r| r.role == Some(RegionRole::Sfx))
+            .filter(|r| r.role == Some(RegionRole::Sfx) && r.bubble.is_none())
             .map(|r| r.id)
             .collect();
         if sfx_ids.is_empty() {
@@ -964,6 +991,7 @@ mod tests {
             }),
             bubble: Some([bbox[0] - 10, bbox[1] - 10, bbox[2] + 10, bbox[3] + 10]),
             outline: None,
+            contour: Vec::new(),
             room: None,
             lobes: Vec::new(),
             role: None,
@@ -1008,6 +1036,7 @@ mod tests {
             "en",
             4,
             true,
+            false,
             true,
             ImageFormat::Png,
         )
@@ -1126,6 +1155,7 @@ mod tests {
             "en",
             4,
             true,
+            false,
             true,
         )
         .unwrap();
@@ -1154,6 +1184,7 @@ mod tests {
         let mut sfx = region(1, [40, 40, 120, 100]);
         sfx.text = "ドキッ".into();
         sfx.role = Some(RegionRole::Sfx);
+        sfx.bubble = None;
         let page = PageResult {
             index: 0,
             w: 200,
@@ -1177,10 +1208,65 @@ mod tests {
             4,
             true,
             true,
+            true,
         )
         .unwrap();
         assert!(inpainter.0.lock().unwrap().is_empty());
         assert!(composed.page.1.is_empty());
         assert_eq!(composed.page.0.as_raw(), original.as_raw());
+    }
+
+    #[test]
+    fn compose_page_flat_cleans_light_bubble_without_calling_inpainter() {
+        use base64::Engine as _;
+        use image::ImageEncoder as _;
+        use image::codecs::png::PngEncoder;
+
+        let mut original = RgbImage::from_pixel(200, 120, Rgb([250, 250, 250]));
+        let mut mask_img = image::GrayImage::new(40, 40);
+        for y in 15..25 {
+            for x in 15..25 {
+                mask_img.put_pixel(x, y, image::Luma([255]));
+                original.put_pixel(20 + x, 20 + y, Rgb([10, 10, 10]));
+            }
+        }
+        let mut png = Vec::new();
+        PngEncoder::new(&mut png)
+            .write_image(mask_img.as_raw(), 40, 40, image::ExtendedColorType::L8)
+            .unwrap();
+        let mut r1 = region(1, [20, 20, 60, 60]);
+        r1.mask = Some(crate::engine::mask::Mask {
+            w: 40,
+            h: 40,
+            png: base64::engine::general_purpose::STANDARD.encode(png),
+        });
+        let page = PageResult {
+            index: 0,
+            w: 200,
+            h: 120,
+            ocr_version: 1,
+            tuning: None,
+            ms: 0,
+            regions: vec![r1],
+            error: None,
+        };
+        let texts = BTreeMap::from([(1, "Hi".to_owned())]);
+        let inpainter = GreyInpainter::default();
+        let composed = compose_page(
+            &inpainter,
+            &LayoutTypesetter::new(),
+            &original,
+            &page,
+            &texts,
+            &RenderStyle::default(),
+            "en",
+            4,
+            true,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(inpainter.0.lock().unwrap().is_empty());
+        assert!(composed.cleaned.contains_key(&1));
     }
 }

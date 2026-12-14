@@ -31,6 +31,8 @@ pub struct JobsConfig {
     pub inpaint_dilate: Arc<AtomicUsize>,
     /// Whether `Sfx` regions are kept untouched during inpainting (live setting).
     pub skip_sfx_inpaint: Arc<AtomicBool>,
+    /// Whether uniform light speech bubbles are filled directly instead of LaMa (live setting).
+    pub flat_bubble_cleanup: Arc<AtomicBool>,
     /// Whether rendered page images are stored on disk (live setting).
     pub render_cache: Arc<AtomicBool>,
     /// Pages rendered ahead of the one being read, 0 = off (live setting).
@@ -45,6 +47,7 @@ impl Default for JobsConfig {
             max_jobs: 4,
             inpaint_dilate: Arc::new(AtomicUsize::new(DEFAULT_EXTRA_DILATE)),
             skip_sfx_inpaint: Arc::new(AtomicBool::new(true)),
+            flat_bubble_cleanup: Arc::new(AtomicBool::new(true)),
             render_cache: Arc::new(AtomicBool::new(true)),
             render_ahead: Arc::new(AtomicUsize::new(DEFAULT_RENDER_AHEAD)),
         }
