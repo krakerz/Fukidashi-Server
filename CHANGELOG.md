@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.14.1] — 2026-12-14
+
+### Fixed
+- Unknown keys in `config.toml` are ignored on startup instead of preventing the server from starting.
+
 ## [0.14.0] — 2026-12-14
 
 ### Added
