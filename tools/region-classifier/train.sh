@@ -11,6 +11,7 @@ VENV="${DIR}/.venv"; DATA="${DIR}/dataset"; OUT="${DIR}/out/region-classifier.on
 CACHE="${HOME}/.cache/fukidashi-server"; URL="${VLM_BASE_URL:-http://127.0.0.1:1234/v1}"; MODEL="${VLM_MODEL:-}"; API_KEY="${VLM_API_KEY:-${LM_API_TOKEN:-${OPENAI_API_KEY:-}}}"; API_KEY_FILE=""
 CONC=4; LIMIT=5000; BACKBONE="mobilenet_v3_small"; EPOCHS=15; BS=64; LR="3e-4"; MIN_CONF="0.7"; MAX_TOKENS=2048
 FP16=0; SMOKE=0; SKIP_DUMP=0; SKIP_LABEL=0; TORCH="cpu"; PYVER="3.12"
+RAW_DIR=""; RAW_PAGES=0; SERVER_URL=""
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -35,6 +36,9 @@ while [[ $# -gt 0 ]]; do
     --min-conf) MIN_CONF="$2"; shift 2 ;;
     --torch-backend) TORCH="$2"; shift 2 ;;
     --python) PYVER="$2"; shift 2 ;;
+    --raw-dir) RAW_DIR="$2"; shift 2 ;;
+    --raw-pages) RAW_PAGES="$2"; shift 2 ;;
+    --server) SERVER_URL="$2"; shift 2 ;;
     -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
     *) echo "error: unknown flag: $1" >&2; exit 2 ;;
   esac
@@ -69,7 +73,12 @@ if [[ "${SMOKE}" -eq 1 ]]; then
 fi
 
 mkdir -p "${DATA}"
-[[ "${SKIP_DUMP}" -eq 0 ]] && "${PY}" "${DIR}/dump_crops.py" --cache-dir "${CACHE}" --out-dir "${DATA}" --limit "${LIMIT}"
+if [[ "${SKIP_DUMP}" -eq 0 ]]; then
+  DFLAGS=(--cache-dir "${CACHE}" --out-dir "${DATA}" --limit "${LIMIT}")
+  [[ -n "${RAW_DIR}" ]] && DFLAGS+=(--raw-dir "${RAW_DIR}" --raw-pages "${RAW_PAGES}")
+  [[ -n "${SERVER_URL}" ]] && DFLAGS+=(--server "${SERVER_URL}")
+  "${PY}" "${DIR}/dump_crops.py" "${DFLAGS[@]}"
+fi
 if [[ "${SKIP_LABEL}" -eq 0 ]]; then
   [[ -z "${MODEL}" ]] && { echo "error: --model (or VLM_MODEL) required unless --skip-label" >&2; exit 2; }
   LFLAGS=(--manifest "${DATA}/manifest.jsonl" --out "${DATA}/labels.jsonl" --base-url "${URL}" --model "${MODEL}" --concurrency "${CONC}" --max-tokens "${MAX_TOKENS}")
