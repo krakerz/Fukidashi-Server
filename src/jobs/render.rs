@@ -20,7 +20,8 @@ use crate::engine::{PageResult, Region, RegionRole};
 use crate::lrr::LrrSource;
 use crate::render::fonts::{self, FontStatus, FontStore};
 use crate::render::{
-    ImageFormat, Part, RenderProfile, Typesetter, apply_patches, compose, has_text, region_parts,
+    ImageFormat, Part, RenderProfile, Typesetter, apply_patches, compose, region_parts,
+    should_render,
 };
 use crate::translate::parts;
 use crate::translate::prompt::{MAX_CONTEXT_CHARS, clamp_context};
@@ -113,14 +114,16 @@ pub(super) fn target_lang(
     }
 }
 
-/// The regions to translate: those with text, and in bubbles only when the profile says so.
-fn segments(profile: &RenderProfile, page: &PageResult) -> Vec<Segment> {
+/// The regions to translate: those with text not already in `tgt`, and in bubbles only when
+/// the profile says so.
+fn segments(profile: &RenderProfile, page: &PageResult, tgt: &str) -> Vec<Segment> {
     if page.error.is_some() {
         return Vec::new();
     }
     page.regions
         .iter()
         .filter(|r| !profile.skip_outside_bubbles || r.bubble.is_some())
+        .filter(|r| !lang::is_already_target_lang(&r.text, tgt))
         .filter_map(|r| {
             let text = r.text.trim();
             if text.is_empty() {
@@ -259,7 +262,7 @@ impl Inner {
         context: impl FnOnce() -> Option<String>,
         cached: BTreeMap<usize, String>,
     ) -> Result<Fetched, TranslateError> {
-        let wanted = segments(profile, page);
+        let wanted = segments(profile, page, tgt);
         let missing: Vec<Segment> = wanted
             .iter()
             .filter(|s| !cached.contains_key(&s.id))
@@ -664,6 +667,18 @@ fn render_image(
     })
 }
 
+/// Pads `bbox` by `dilate + 6` px (clamped to page bounds) so dilated halo/furigana
+/// pixels near `bbox` edges are not clipped during paste-back.
+fn padded_patch_box(bbox: [i32; 4], dilate: usize, w: u32, h: u32) -> [i32; 4] {
+    let pad = dilate as i32 + 6;
+    [
+        (bbox[0] - pad).max(0),
+        (bbox[1] - pad).max(0),
+        (bbox[2] + pad).min(w as i32),
+        (bbox[3] + pad).min(h as i32),
+    ]
+}
+
 /// The clean and typeset steps of [`render_image`], before encoding.
 #[expect(clippy::too_many_arguments, reason = "one pure pipeline step")]
 pub(super) fn compose_page(
@@ -678,13 +693,13 @@ pub(super) fn compose_page(
     skip_sfx: bool,
     split: bool,
 ) -> Result<Composed, RenderError> {
-    // A region with nothing to typeset (no translation, or only symbols such as a heart)
-    // keeps its original pixels: cleaning it would leave an empty blob.
+    // A region with nothing to typeset (no translation, only symbols, already in target
+    // language, or identical to source) keeps its original pixels.
     let regions: Vec<Region> = page
         .regions
         .iter()
         .filter(|r| {
-            texts.get(&r.id).is_some_and(|t| has_text(t))
+            texts.get(&r.id).is_some_and(|t| should_render(r, t, lang))
                 && !(skip_sfx && r.role == Some(RegionRole::Sfx))
         })
         .cloned()
@@ -694,7 +709,7 @@ pub(super) fn compose_page(
         .filter(|r| r.mask.is_some())
         .map(|r| CleanSpec {
             id: r.id,
-            patch_box: r.bbox,
+            patch_box: padded_patch_box(r.bbox, dilate, original.width(), original.height()),
             mask_box: r.bbox,
             mask: r.mask.clone(),
             force: true,
@@ -718,10 +733,40 @@ pub(super) fn compose_page(
             })
             .or_insert(b);
     }
+    // When `skip_sfx` kept an `Sfx` region's original pixels untouched, omit it from
+    // `compose` as well so English text is never drawn over un-erased Japanese SFX.
+    let compose_texts: std::borrow::Cow<'_, BTreeMap<usize, String>> = if skip_sfx {
+        let sfx_ids: std::collections::HashSet<usize> = page
+            .regions
+            .iter()
+            .filter(|r| r.role == Some(RegionRole::Sfx))
+            .map(|r| r.id)
+            .collect();
+        if sfx_ids.is_empty() {
+            std::borrow::Cow::Borrowed(texts)
+        } else {
+            std::borrow::Cow::Owned(
+                texts
+                    .iter()
+                    .filter(|(id, _)| !sfx_ids.contains(id))
+                    .map(|(&id, t)| (id, t.clone()))
+                    .collect(),
+            )
+        }
+    } else {
+        std::borrow::Cow::Borrowed(texts)
+    };
     // A typesetter panic fails this page only (the locks it holds recover from poisoning).
     let composed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         compose(
-            original, cleaned, page, texts, style, lang, split, typesetter,
+            original,
+            cleaned,
+            page,
+            compose_texts.as_ref(),
+            style,
+            lang,
+            split,
+            typesetter,
         )
     }));
     let rendered = match composed {
@@ -909,7 +954,7 @@ mod tests {
             id,
             bbox,
             vertical: false,
-            text: "x".into(),
+            text: "原文".into(),
             conf: 1.0,
             lines: Vec::new(),
             mask: Some(Mask {
@@ -975,5 +1020,165 @@ mod tests {
             }
         }
         assert_ne!(out.get_pixel(45, 45), original.get_pixel(45, 45));
+    }
+
+    #[test]
+    fn patch_box_is_padded_by_dilate_plus_halo_and_clamped() {
+        assert_eq!(
+            padded_patch_box([95, 1143, 190, 1316], 2, 960, 1365),
+            [87, 1135, 198, 1324]
+        );
+        assert_eq!(
+            padded_patch_box([3, 4, 958, 1362], 3, 960, 1365),
+            [0, 0, 960, 1365]
+        );
+    }
+
+    #[test]
+    fn segments_skips_regions_already_in_target_lang() {
+        use crate::render::{RenderStyle, TranslatorSource};
+        use crate::translate::{BackendKind, Translator, TranslatorSpec};
+
+        let profile = RenderProfile {
+            source_lang: "auto".into(),
+            target_lang: "en".into(),
+            translator: Arc::new(Translator::new(
+                TranslatorSpec::new(BackendKind::GoogleWeb),
+                reqwest::Client::new(),
+            )),
+            translator_source: TranslatorSource::Server,
+            style: RenderStyle::default(),
+            glossary: Vec::new(),
+            use_context: false,
+            skip_outside_bubbles: false,
+            split_parts: false,
+        };
+        let mut r1 = region(1, [10, 10, 50, 50]);
+        r1.text = "OK".into();
+        let mut r2 = region(2, [60, 10, 100, 50]);
+        r2.text = "STOP!".into();
+        let mut r3 = region(3, [110, 10, 150, 50]);
+        r3.text = "はい".into();
+        let mut r4 = region(4, [160, 10, 200, 50]);
+        r4.text = "Aさん".into();
+        let mut r5 = region(5, [210, 10, 250, 50]);
+        r5.text = "123".into();
+        let page = PageResult {
+            index: 0,
+            w: 300,
+            h: 200,
+            ocr_version: 1,
+            tuning: None,
+            ms: 0,
+            regions: vec![r1, r2, r3, r4, r5],
+            error: None,
+        };
+
+        let en_ids: Vec<usize> = segments(&profile, &page, "en")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(en_ids, vec![3, 4, 5]);
+
+        let ja_ids: Vec<usize> = segments(&profile, &page, "ja")
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(ja_ids, vec![1, 2, 4, 5]);
+    }
+
+    #[test]
+    fn compose_page_skips_already_target_lang_and_identical_translations() {
+        let mut original = RgbImage::from_pixel(300, 200, Rgb([250, 250, 250]));
+        for y in 100..140 {
+            for x in 200..260 {
+                original.put_pixel(x, y, Rgb([10, 10, 10]));
+            }
+        }
+        let mut r1 = region(1, [40, 40, 120, 90]);
+        r1.text = "はい".into();
+        let mut r2 = region(2, [200, 100, 260, 140]);
+        r2.text = "OK".into();
+        let mut r3 = region(3, [20, 150, 60, 190]);
+        r3.text = "STOP".into();
+        let page = PageResult {
+            index: 0,
+            w: 300,
+            h: 200,
+            ocr_version: 1,
+            tuning: None,
+            ms: 0,
+            regions: vec![r1, r2, r3],
+            error: None,
+        };
+        // r1: translated; r2: omitted (skipped before translation); r3: identical after trim/case.
+        let texts = BTreeMap::from([(1, "Yes".to_owned()), (3, " stop ".to_owned())]);
+        let inpainter = GreyInpainter::default();
+        let composed = compose_page(
+            &inpainter,
+            &LayoutTypesetter::new(),
+            &original,
+            &page,
+            &texts,
+            &RenderStyle::default(),
+            "en",
+            4,
+            true,
+            true,
+        )
+        .unwrap();
+        let cleaned = inpainter.0.lock().unwrap().clone();
+        assert_eq!(cleaned, vec![1]);
+        assert!(composed.cleaned.contains_key(&1));
+        assert!(!composed.cleaned.contains_key(&2));
+        assert!(!composed.cleaned.contains_key(&3));
+        assert_eq!(composed.page.1.len(), 1);
+        assert_eq!(composed.page.1[0].id, 1);
+        for y in 100..140 {
+            for x in 200..260 {
+                assert_eq!(composed.page.0.get_pixel(x, y), original.get_pixel(x, y));
+            }
+        }
+    }
+
+    #[test]
+    fn compose_page_skips_rendering_sfx_when_skip_sfx_is_true() {
+        let mut original = RgbImage::from_pixel(200, 200, Rgb([20, 20, 20]));
+        for y in 40..100 {
+            for x in 40..120 {
+                original.put_pixel(x, y, Rgb([220, 220, 220]));
+            }
+        }
+        let mut sfx = region(1, [40, 40, 120, 100]);
+        sfx.text = "ドキッ".into();
+        sfx.role = Some(RegionRole::Sfx);
+        let page = PageResult {
+            index: 0,
+            w: 200,
+            h: 200,
+            ocr_version: 1,
+            tuning: None,
+            ms: 0,
+            regions: vec![sfx],
+            error: None,
+        };
+        let texts = BTreeMap::from([(1, "Thump!".to_owned())]);
+        let inpainter = GreyInpainter::default();
+        let composed = compose_page(
+            &inpainter,
+            &LayoutTypesetter::new(),
+            &original,
+            &page,
+            &texts,
+            &RenderStyle::default(),
+            "en",
+            4,
+            true,
+            true,
+        )
+        .unwrap();
+        assert!(inpainter.0.lock().unwrap().is_empty());
+        assert!(composed.page.1.is_empty());
+        assert_eq!(composed.page.0.as_raw(), original.as_raw());
     }
 }

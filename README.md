@@ -1,6 +1,19 @@
+<div align="center">
+
+<img src="assets/icon.svg" width="128" height="128" alt="Fukidashi Server logo" />
+
 # Fukidashi Server
 
-A LAN manga OCR, inpainting, translation, and typesetting server powered by `comic-text-detector` and `manga-ocr`.
+**A LAN manga OCR, inpainting, translation, and typesetting server powered by comic-text-detector and manga-ocr.**
+
+[![Latest Release](https://img.shields.io/github/v/release/krakerz/Fukidashi-Server?style=for-the-badge&logo=github&label=Release&color=7EC8E3)](https://github.com/krakerz/Fukidashi-Server/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/krakerz/Fukidashi-Server/total?style=for-the-badge&logo=rust&logoColor=white&label=Downloads&color=4A5A6A)](https://github.com/krakerz/Fukidashi-Server/releases)
+[![Platforms](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-3DDC84?style=for-the-badge)](https://github.com/krakerz/Fukidashi-Server/releases/latest)
+[![License](https://img.shields.io/github/license/krakerz/Fukidashi-Server?style=for-the-badge&label=License&color=5C7CFA)](LICENSE)
+
+[Description](#description) • [Features](#features) • [Installation](#installation) • [Building](#building-from-source) • [Usage](#usage) • [FAQ](#faq)
+
+</div>
 
 ## Description
 

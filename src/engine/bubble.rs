@@ -78,6 +78,19 @@ pub fn trace_bubble(
     mask: Option<&Mask>,
     t: &TraceTuning,
 ) -> BubbleTrace {
+    trace_bubble_with_lines(img, bbox, mask, &[], t)
+}
+
+/// Like [`trace_bubble`], using `lines` (page `[l, t, r, b]`) to compute each
+/// lobe's inscribed rectangle against its own assigned lines rather than the
+/// whole region's `bbox`.
+pub fn trace_bubble_with_lines(
+    img: &RgbImage,
+    bbox: [i32; 4],
+    mask: Option<&Mask>,
+    lines: &[[i32; 4]],
+    t: &TraceTuning,
+) -> BubbleTrace {
     let (iw, ih) = (img.width(), img.height());
     if iw == 0 || ih == 0 {
         return BubbleTrace::default();
@@ -94,7 +107,7 @@ pub fn trace_bubble(
         return BubbleTrace::default();
     };
 
-    if let Some(fill) = trace_fill(img, [l, top, r, b], gray.as_ref(), median, t) {
+    if let Some(fill) = trace_fill(img, [l, top, r, b], gray.as_ref(), lines, median, t) {
         let rect = if gray.is_some() {
             fill.rect
         } else {
@@ -133,6 +146,7 @@ fn trace_fill(
     img: &RgbImage,
     bbox: [u32; 4],
     gray: Option<&GrayImage>,
+    lines: &[[i32; 4]],
     median: Rgb<u8>,
     tune: &TraceTuning,
 ) -> Option<Fill> {
@@ -252,17 +266,6 @@ fn trace_fill(
         return None;
     }
 
-    let cx = (l + r) / 2 - wl;
-    let (bl, br) = (l - wl, r - wl);
-    let runs = horizontal_runs(&filled, ww, wh, cx, bl, br);
-    let best = best_inscribed_rect(&runs, [bl, t - wt, br, b - wt], tune.border_inset)?;
-
-    let rect = [
-        (wl + best[0]) as i32,
-        (wt + best[1]) as i32,
-        (wl + best[2]) as i32,
-        (wt + best[3]) as i32,
-    ];
     let (mut x0, mut y0, mut x1, mut y1) = (ww, wh, 0, 0);
     for y in 0..wh {
         for x in 0..ww {
@@ -274,13 +277,40 @@ fn trace_fill(
             }
         }
     }
+    let touches_edge = x0 == 0 || y0 == 0 || x1 == ww || y1 == wh;
+    let outline_area = ((x1.saturating_sub(x0)) as f32) * ((y1.saturating_sub(y0)) as f32);
+    if touches_edge && outline_area > 0.0 && (count / outline_area) < 0.40 {
+        return None;
+    }
+
+    let cx = (l + r) / 2 - wl;
+    let (bl, br) = (l - wl, r - wl);
+    let runs = horizontal_runs(&filled, ww, wh, cx, bl, br);
+    let best = best_inscribed_rect(&runs, [bl, t - wt, br, b - wt], tune.border_inset)?;
+
+    let rect = [
+        (wl + best[0]) as i32,
+        (wt + best[1]) as i32,
+        (wl + best[2]) as i32,
+        (wt + best[3]) as i32,
+    ];
     let outline = [
         (wl + x0) as i32,
         (wt + y0) as i32,
         (wl + x1) as i32,
         (wt + y1) as i32,
     ];
-    let lobes = find_lobes(&filled, ww, wh, [bl, t - wt, br, b - wt], tune)
+    let lines_win: Vec<[u32; 4]> = lines
+        .iter()
+        .filter_map(|ln| {
+            let ll = (ln[0].max(0) as u32).saturating_sub(wl).min(ww);
+            let lt = (ln[1].max(0) as u32).saturating_sub(wt).min(wh);
+            let lr = (ln[2].max(0) as u32).saturating_sub(wl).min(ww);
+            let lb = (ln[3].max(0) as u32).saturating_sub(wt).min(wh);
+            (lr > ll && lb > lt).then_some([ll, lt, lr, lb])
+        })
+        .collect();
+    let lobes = find_lobes(&filled, ww, wh, [bl, t - wt, br, b - wt], &lines_win, tune)
         .into_iter()
         .map(|lobe| LobeTrace {
             rect: offset(lobe.rect, wl, wt),
@@ -318,6 +348,7 @@ fn find_lobes(
     ww: u32,
     wh: u32,
     cover: [u32; 4],
+    lines_win: &[[u32; 4]],
     tune: &TraceTuning,
 ) -> Vec<WindowLobe> {
     let rows: Vec<u32> = (0..wh)
@@ -357,8 +388,15 @@ fn find_lobes(
 
     let mut lobes = Vec::new();
     for pair in edges.windows(2) {
-        let Some(lobe) = lobe_in_band(filled, ww, wh, cover, (pair[0], pair[1]), stacked, tune)
-        else {
+        let Some(lobe) = lobe_in_band(
+            filled,
+            (ww, wh),
+            cover,
+            lines_win,
+            (pair[0], pair[1]),
+            stacked,
+            tune,
+        ) else {
             return Vec::new();
         };
         lobes.push(lobe);
@@ -481,9 +519,9 @@ impl CutContext<'_> {
 /// One lobe: the fill masked to the band `s..e` (rows if `stacked`, else columns).
 fn lobe_in_band(
     filled: &[bool],
-    ww: u32,
-    wh: u32,
+    (ww, wh): (u32, u32),
     cover: [u32; 4],
+    lines_win: &[[u32; 4]],
     (s, e): (u32, u32),
     stacked: bool,
     tune: &TraceTuning,
@@ -519,7 +557,28 @@ fn lobe_in_band(
         return None;
     }
     let outline = [x0, y0, x1, y1];
-    let mut lobe_cover = if stacked {
+    let mut band_union: Option<[u32; 4]> = None;
+    for ln in lines_win {
+        let center = if stacked {
+            (ln[1] + ln[3]) / 2
+        } else {
+            (ln[0] + ln[2]) / 2
+        };
+        if center >= s && center < e {
+            band_union = Some(match band_union {
+                None => *ln,
+                Some(u) => [
+                    u[0].min(ln[0]),
+                    u[1].min(ln[1]),
+                    u[2].max(ln[2]),
+                    u[3].max(ln[3]),
+                ],
+            });
+        }
+    }
+    let mut lobe_cover = if let Some(u) = band_union {
+        [u[0].max(x0), u[1].max(y0), u[2].min(x1), u[3].min(y1)]
+    } else if stacked {
         [
             cover[0].max(x0),
             cover[1].max(s).max(y0),
@@ -921,11 +980,24 @@ fn horizontal_runs(
         .collect()
 }
 
+/// Aspect-aware area score: penalizes tall skinny strips (`w/h < 0.65`) so
+/// tall ovals prefer a slightly shorter, wider inscribed rectangle.
+fn aspect_score(w: u32, h: u32) -> f32 {
+    let area = (w as f32) * (h as f32);
+    let aspect = (w as f32) / (h as f32).max(1.0);
+    let bonus = if aspect < 0.65 {
+        0.5 + 0.5 * (aspect / 0.65)
+    } else {
+        1.0
+    };
+    area * bonus
+}
+
 /// Largest rectangle inside the per-row `runs` that contains `cover`
 /// (`[l, t, r, b]` in window coordinates), inset by `inset` per side
 /// without cutting into `cover`. Falls back to the largest rectangle
 /// genuinely inscribed inside `runs` (preferring rectangles overlapping
-/// `cover`) when `cover` overhangs a concave notch.
+/// `cover` by at least 30%) when `cover` overhangs a concave notch.
 fn best_inscribed_rect(
     runs: &[Option<(u32, u32)>],
     cover: [u32; 4],
@@ -933,7 +1005,7 @@ fn best_inscribed_rect(
 ) -> Option<[u32; 4]> {
     let [cl, ct, cr, cb] = cover;
     let wh = runs.len() as u32;
-    let mut best_area = 0u32;
+    let mut best_score = 0.0f32;
     let mut best: Option<[u32; 4]> = None;
 
     for y0 in 0..=ct.min(wh.saturating_sub(1)) {
@@ -961,9 +1033,9 @@ fn best_inscribed_rect(
                 (rr.saturating_sub(inset)).max(cr),
                 (y1.saturating_sub(inset)).max(cb),
             ];
-            let area = (rect[2] - rect[0]) * (rect[3] - rect[1]);
-            if area > best_area {
-                best_area = area;
+            let score = aspect_score(rect[2] - rect[0], rect[3] - rect[1]);
+            if score > best_score {
+                best_score = score;
                 best = Some(rect);
             }
         }
@@ -972,7 +1044,8 @@ fn best_inscribed_rect(
         return best;
     }
 
-    let mut fallback: Option<(bool, u32, [u32; 4])> = None;
+    let cover_area = cr.saturating_sub(cl) * cb.saturating_sub(ct);
+    let mut fallback: Option<(bool, f32, [u32; 4])> = None;
     for y0 in 0..wh {
         let Some((mut rl, mut rr)) = runs[y0 as usize] else {
             continue;
@@ -993,10 +1066,20 @@ fn best_inscribed_rect(
             if y_bot <= y_top {
                 continue;
             }
-            let overlaps = x0 < cr && x1 > cl && y_top < cb && y_bot > ct;
-            let area = (x1 - x0) * (y_bot - y_top);
-            if fallback.is_none_or(|(bo, ba, _)| (overlaps, area) > (bo, ba)) {
-                fallback = Some((overlaps, area, [x0, y_top, x1, y_bot]));
+            let inter_w = x1.min(cr).saturating_sub(x0.max(cl));
+            let inter_h = y_bot.min(cb).saturating_sub(y_top.max(ct));
+            let inter_area = inter_w * inter_h;
+            let overlaps = cover_area > 0 && inter_area * 10 >= cover_area * 3;
+            // Weight fallback by squared cover-overlap so a 30% corner cannot beat a
+            // slightly narrower rectangle that covers most of the text box.
+            let coverage = if cover_area > 0 {
+                (inter_area as f32) / (cover_area as f32)
+            } else {
+                0.0
+            };
+            let score = coverage * coverage * aspect_score(x1 - x0, y_bot - y_top);
+            if fallback.is_none_or(|(bo, bs, _)| (overlaps, score) > (bo, bs)) {
+                fallback = Some((overlaps, score, [x0, y_top, x1, y_bot]));
             }
         }
     }
@@ -1676,5 +1759,124 @@ mod tests {
         clamp_sibling_rooms(&boxes, &mut rooms);
         let r0 = rooms[0].expect("left room kept");
         assert!(r0[2] + ROOM_SIBLING_GAP <= boxes[1][0], "r0={r0:?}");
+    }
+
+    #[test]
+    fn aspect_aware_best_inscribed_rect_on_tall_ellipse() {
+        let (cx, cy, rx, ry) = (150.0f32, 200.0f32, 60.0f32, 130.0f32);
+        let runs: Vec<Option<(u32, u32)>> = (0..400u32)
+            .map(|y| {
+                let dy = (y as f32 + 0.5 - cy) / ry;
+                if dy.abs() >= 1.0 {
+                    None
+                } else {
+                    let half_w = rx * (1.0 - dy * dy).sqrt();
+                    Some(((cx - half_w).ceil() as u32, (cx + half_w).floor() as u32))
+                }
+            })
+            .collect();
+        let rect = best_inscribed_rect(&runs, [140, 180, 160, 220], 4).expect("ellipse rect");
+        let w = (rect[2] - rect[0]) as f32;
+        let h = (rect[3] - rect[1]) as f32;
+        let aspect = w / h;
+        assert!(
+            aspect >= 0.60,
+            "tall ellipse should prefer wider inscribed rect (aspect={aspect:.2}, rect={rect:?})"
+        );
+    }
+
+    #[test]
+    fn two_lobe_bubble_with_speedline_leak_in_upper_lobe() {
+        // Dark background with speedlines on the left of Lobe 0, and a 2-lobe bubble on the right.
+        let mut img = RgbImage::from_pixel(600, 600, Rgb([20, 20, 20]));
+        // Draw white speedline stripes on the left (x=80..420, y=60..280) with low fill density.
+        for y in (60..280).step_by(6) {
+            for x in 80..420 {
+                img.put_pixel(x, y, Rgb([250, 250, 250]));
+                img.put_pixel(x, y + 1, Rgb([250, 250, 250]));
+            }
+        }
+        // Upper lobe (Lobe 0): center (460, 180), rx=55, ry=100, with a small leak at left into speedlines.
+        for y in 0..600u32 {
+            for x in 0..600u32 {
+                let dx0 = (x as f32 - 460.0) / 55.0;
+                let dy0 = (y as f32 - 180.0) / 100.0;
+                let dx1 = (x as f32 - 430.0) / 70.0;
+                let dy1 = (y as f32 - 360.0) / 90.0;
+                if dx0 * dx0 + dy0 * dy0 <= 1.0 || dx1 * dx1 + dy1 * dy1 <= 1.0 {
+                    img.put_pixel(x, y, Rgb([250, 250, 250]));
+                }
+            }
+        }
+        // Bridge between Lobe 0 and speedline pocket at y=160..170, x=380..415.
+        for y in 160..170 {
+            for x in 380..415 {
+                img.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let line0 = [440, 120, 480, 240];
+        let line1 = [400, 300, 460, 420];
+        let bbox = [400, 120, 480, 420];
+        let mut mask_img = GrayImage::new(80, 300);
+        for y in 0..120u32 {
+            for x in 40..80u32 {
+                mask_img.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        for y in 180..300u32 {
+            for x in 0..60u32 {
+                mask_img.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        let mut png = Vec::new();
+        use image::ImageEncoder as _;
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(mask_img.as_raw(), 80, 300, image::ExtendedColorType::L8)
+            .unwrap();
+        let mask = Mask {
+            w: 80,
+            h: 300,
+            png: base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png),
+        };
+        let tr = trace_bubble_with_lines(
+            &img,
+            bbox,
+            Some(&mask),
+            &[line0, line1],
+            &TraceTuning::default(),
+        );
+        // Either the leak guard rejected the fill, or Lobe 0's rect genuinely overlaps line0.
+        if let Some(l0) = tr.lobes.first() {
+            let iw = (l0.rect[2].min(line0[2]) - l0.rect[0].max(line0[0])).max(0);
+            let ih = (l0.rect[3].min(line0[3]) - l0.rect[1].max(line0[1])).max(0);
+            assert!(
+                iw * ih > 0,
+                "Lobe 0 rect {:?} must not jump into speedline pocket away from {line0:?}",
+                l0.rect
+            );
+        }
+    }
+
+    #[test]
+    fn fallback_inscribed_rect_prefers_high_cover_coverage_over_bottom_corner() {
+        // Tall bubble: upper half is 56px wide (x=42..98, y=10..160), lower half widens
+        // to 96px (x=22..118, y=160..280), while `cover` spans x=40..100, y=20..270.
+        // No single rect inside `runs` contains all of `cover` (upper half is 4px too narrow),
+        // so fallback must pick the full-height ~56x270 rect (~90% of cover) instead of the
+        // wider bottom-only ~96x120 rect (~44% of cover).
+        let mut runs: Vec<Option<(u32, u32)>> = vec![None; 300];
+        for row in &mut runs[10..160] {
+            *row = Some((42, 98));
+        }
+        for row in &mut runs[160..280] {
+            *row = Some((22, 118));
+        }
+        let cover = [40, 20, 100, 270];
+        let rect = best_inscribed_rect(&runs, cover, 2).expect("fallback rect");
+        let inter_h = rect[3].min(cover[3]).saturating_sub(rect[1].max(cover[1]));
+        assert!(
+            inter_h >= 200,
+            "expected full-height fallback covering >=200px of cover, got {rect:?}"
+        );
     }
 }

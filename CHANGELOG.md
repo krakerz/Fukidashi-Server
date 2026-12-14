@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-13
+
+### Changed
+- Skip regions whose OCR text is already in the target language (conservative script check for `en`, `ja`, `ko`, `ru`) before calling the translator, and skip inpainting and typesetting for any region whose translation is empty or identical to the source text (trimmed, case-insensitive).
+
+### Fixed
+- Keep vertical bubble typesetting inside the inscribed `bubble` rectangle instead of widening to the axis-aligned `outline`, preventing text from clipping past curved oval walls and notched panel edges.
+- Compute each joined-bubble lobe's inscribed rectangle from its own assigned lines, add aspect-aware scoring and low-fill-density / fallback-overlap leak guards, and reject lobe splits whose `rect` covers less than 50% of the lobe's text box.
+- Add contrast-guided halo expansion around dilated CTD masks on textured/floating text regions and pad `patch_box` by `extra_dilate + 6` px in `compose_page` to eliminate leftover white/dark outline halos after LaMa inpainting.
+- Bump `OCR_VERSION` (11), `INPAINT_VERSION` (4), and `LayoutTypesetter::version` (9) to invalidate stale cached OCR, clean patches, and renders.
+
 ## [0.10.0] — 2026-12-13
 
 ### Added

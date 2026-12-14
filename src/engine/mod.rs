@@ -33,7 +33,7 @@ use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 10;
+pub const OCR_VERSION: u32 = 11;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;
@@ -227,7 +227,9 @@ impl Pipeline {
                 .seg
                 .as_ref()
                 .and_then(|seg| seg.region_mask(&bbox.map(|v| v as f32)));
-            let trace = bubble::trace_bubble(img, bbox, mask.as_ref(), tuning);
+            let line_boxes: Vec<[i32; 4]> = lines.iter().map(round_box).collect();
+            let trace =
+                bubble::trace_bubble_with_lines(img, bbox, mask.as_ref(), &line_boxes, tuning);
             let vertical = is_vertical(&block.bbox, &lines);
             let lobes = self.read_lobes(img, &trace, &lines, vertical)?;
             regions.push(Region {
@@ -236,7 +238,7 @@ impl Pipeline {
                 vertical,
                 text: rec.text,
                 conf: rec.conf,
-                lines: lines.iter().map(round_box).collect(),
+                lines: line_boxes,
                 mask,
                 bubble: trace.rect,
                 outline: trace.outline,
@@ -289,6 +291,10 @@ impl Pipeline {
         let mut lobes = Vec::with_capacity(groups.len());
         for (lobe, group) in trace.lobes.iter().zip(&groups) {
             let union = union_box(group);
+            let bbox = round_box(&union);
+            if !lobe_rect_covers_box(lobe.rect, bbox) {
+                return Ok(Vec::new());
+            }
             let text = self
                 .recognizer
                 .recognise(&crop_block(img, &union))?
@@ -299,7 +305,7 @@ impl Pipeline {
                 return Ok(Vec::new());
             }
             lobes.push(Lobe {
-                bbox: round_box(&union),
+                bbox,
                 bubble: lobe.rect,
                 outline: lobe.outline,
                 text,
@@ -312,6 +318,20 @@ impl Pipeline {
         }
         Ok(lobes)
     }
+}
+
+/// Whether `rect` covers at least 50% of `bbox` area (prevents placing a lobe
+/// into a leaked pocket with little or no overlap with its text).
+fn lobe_rect_covers_box(rect: [i32; 4], bbox: [i32; 4]) -> bool {
+    let box_w = (bbox[2] - bbox[0]).max(0) as i64;
+    let box_h = (bbox[3] - bbox[1]).max(0) as i64;
+    let box_area = box_w * box_h;
+    if box_area <= 0 {
+        return false;
+    }
+    let iw = (rect[2].min(bbox[2]) - rect[0].max(bbox[0])).max(0) as i64;
+    let ih = (rect[3].min(bbox[3]) - rect[1].max(bbox[1])).max(0) as i64;
+    iw * ih * 2 >= box_area
 }
 
 /// Whether the lobes sit one above the other (else side by side).
@@ -664,5 +684,19 @@ mod tests {
             lobe([0, 0, 100, 100]),
             lobe([0, 120, 100, 220])
         ]));
+    }
+
+    #[test]
+    fn lobe_overlap_invariant_rejects_leaked_pocket() {
+        // Region 2 Lobe 0: box=[609, 207, 653, 324], leaked rect=[348, 160, 562, 215] -> 0 overlap.
+        assert!(!lobe_rect_covers_box(
+            [348, 160, 562, 215],
+            [609, 207, 653, 324]
+        ));
+        // Valid lobe: Region 2 Lobe 1: rect=[474, 385, 575, 551], box=[481, 393, 573, 536].
+        assert!(lobe_rect_covers_box(
+            [474, 385, 575, 551],
+            [481, 393, 573, 536]
+        ));
     }
 }

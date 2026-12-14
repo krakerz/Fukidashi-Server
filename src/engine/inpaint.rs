@@ -24,7 +24,7 @@ use super::mask::{Mask, dilate};
 use crate::models;
 
 /// Version of the model and the window/paste-back recipe; keys the clean-patch cache.
-pub const INPAINT_VERSION: u32 = 3;
+pub const INPAINT_VERSION: u32 = 4;
 
 /// Model input side (fixed by the export).
 const SIDE: usize = 512;
@@ -401,6 +401,76 @@ fn needs_patch(page: &RgbImage, own: &BoxMask, all: &[BoxMask], extra_dilate: us
     !flat_light || client_textured(page, own.bbox)
 }
 
+/// Outer background ring (px outside the dilated mask) sampled for halo median luma.
+const HALO_BG_RING: (usize, usize) = (8, 14);
+/// Maximum distance (px) contrast-guided halo expansion may grow beyond the dilated mask.
+const HALO_MAX_PX: usize = 6;
+/// Minimum luma difference from the outer background median to count as a halo pixel.
+const HALO_LUMA_DELTA: f32 = 38.0;
+
+/// Expands `core` into connected high-contrast halo pixels (`|luma - bg_median| > 38`)
+/// up to [`HALO_MAX_PX`] px outside `core`, using the `8..14 px` outer ring as background.
+fn expand_halo(crop: &RgbImage, core: &GrayImage, every: &GrayImage) -> GrayImage {
+    let (w, h) = (core.width(), core.height());
+    let outer = dilated(core, HALO_BG_RING.1);
+    let inner = dilated(core, HALO_BG_RING.0);
+    let blocked = dilated(every, 2);
+    let mut bg_lumas = Vec::new();
+    for (x, y, o) in outer.enumerate_pixels() {
+        if o[0] == 0 || inner.get_pixel(x, y)[0] != 0 || blocked.get_pixel(x, y)[0] != 0 {
+            continue;
+        }
+        bg_lumas.push(luma(crop.get_pixel(x, y)));
+    }
+    if bg_lumas.len() < MIN_RING_PIXELS {
+        return core.clone();
+    }
+    let mid = bg_lumas.len() / 2;
+    let (_, &mut bg_median, _) = bg_lumas.select_nth_unstable_by(mid, f32::total_cmp);
+    let near_bg = bg_lumas
+        .iter()
+        .filter(|&&l| (l - bg_median).abs() <= HALO_LUMA_DELTA)
+        .count();
+    // Only grow into halo pixels when the outer ring is a coherent background
+    // (not alternating hatching/stripes where half the background itself exceeds delta).
+    if near_bg * 10 < bg_lumas.len() * 7 {
+        return core.clone();
+    }
+
+    let mut out = core.clone();
+    let mut frontier: Vec<(u32, u32)> = Vec::new();
+    for (x, y, p) in core.enumerate_pixels() {
+        if p[0] > 0 {
+            frontier.push((x, y));
+        }
+    }
+    for _step in 0..HALO_MAX_PX {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for &(x, y) in &frontier {
+            let x0 = x.saturating_sub(1);
+            let y0 = y.saturating_sub(1);
+            let x1 = (x + 1).min(w.saturating_sub(1));
+            let y1 = (y + 1).min(h.saturating_sub(1));
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if out.get_pixel(nx, ny)[0] > 0 {
+                        continue;
+                    }
+                    if (luma(crop.get_pixel(nx, ny)) - bg_median).abs() > HALO_LUMA_DELTA {
+                        out.put_pixel(nx, ny, Luma([255]));
+                        next.push((nx, ny));
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    out
+}
+
 /// Inpaints one region. `run` is the model: CHW RGB 0..1 image plus 0/1 mask in, CHW out.
 fn inpaint_region(
     page: &RgbImage,
@@ -420,14 +490,19 @@ fn inpaint_region(
     own.paste_into(&mut mine, origin);
 
     let crop = imageops::crop_imm(page, win.x, win.y, win.s, win.s).to_image();
+    let mut core = dilated(&mine, extra_dilate);
+    if needs_patch(page, own, all, extra_dilate) {
+        core = expand_halo(&crop, &core, &every);
+    }
+    let mut every_dilated = dilated(&every, extra_dilate);
+    for (x, y, p) in core.enumerate_pixels() {
+        if p[0] > 0 {
+            every_dilated.put_pixel(x, y, Luma([255]));
+        }
+    }
     let side = SIDE as u32;
     let small = imageops::resize(&crop, side, side, imageops::FilterType::Lanczos3);
-    let mask_small = imageops::resize(
-        &dilated(&every, extra_dilate),
-        side,
-        side,
-        imageops::FilterType::Nearest,
-    );
+    let mask_small = imageops::resize(&every_dilated, side, side, imageops::FilterType::Nearest);
     let plane = SIDE * SIDE;
     let mut img = vec![0f32; 3 * plane];
     for (x, y, p) in small.enumerate_pixels() {
@@ -454,7 +529,6 @@ fn inpaint_region(
 
     // Paste back only this region's own mask, with a feathered edge. Blurring a
     // further-dilated mask keeps the alpha at 1 over the whole core.
-    let core = dilated(&mine, extra_dilate);
     let alpha = imageops::blur(&dilated(&core, 1), FEATHER_SIGMA);
     let [l, t, r, b] = clamped;
     let mut patch =
@@ -991,5 +1065,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(patches.len(), 1);
+    }
+
+    #[test]
+    fn halo_expansion_captures_white_outline_on_grey_background() {
+        let mut crop = RgbImage::from_pixel(64, 64, Rgb([200, 200, 200]));
+        // White 4px outer outline around a 6x6 dark stroke at 29..35.
+        for y in 25..39 {
+            for x in 25..39 {
+                crop.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        for y in 29..35 {
+            for x in 29..35 {
+                crop.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        let mut core = GrayImage::new(64, 64);
+        for y in 28..36 {
+            for x in 28..36 {
+                core.put_pixel(x, y, Luma([255]));
+            }
+        }
+        let expanded = expand_halo(&crop, &core, &core);
+        // White outline at (25, 25) and (38, 38) is 3px outside `core` and must be captured.
+        assert_eq!(expanded.get_pixel(25, 25)[0], 255);
+        assert_eq!(expanded.get_pixel(38, 38)[0], 255);
+        // Grey background outside the outline must remain untouched.
+        assert_eq!(expanded.get_pixel(24, 24)[0], 0);
+    }
+
+    #[test]
+    fn halo_expansion_does_not_bloat_on_uniform_background() {
+        let crop = RgbImage::from_pixel(64, 64, Rgb([200, 200, 200]));
+        let mut core = GrayImage::new(64, 64);
+        for y in 28..36 {
+            for x in 28..36 {
+                core.put_pixel(x, y, Luma([255]));
+            }
+        }
+        let expanded = expand_halo(&crop, &core, &core);
+        assert_eq!(expanded.as_raw(), core.as_raw());
     }
 }

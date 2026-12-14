@@ -27,8 +27,7 @@ pub use self::typeset::{
 };
 use crate::engine::inpaint::{INPAINT_VERSION, Patch};
 use crate::engine::{PageResult, Region};
-use crate::translate::parts;
-use crate::translate::{Glossary, TRANSLATE_VERSION, Translator};
+use crate::translate::{Glossary, TRANSLATE_VERSION, Translator, lang, parts};
 
 /// Bumped when the composition (not the typesetter) changes output for the same input.
 pub const RENDER_VERSION: u32 = 1;
@@ -433,6 +432,23 @@ fn sample_ink(original: &RgbImage, region: &Region) -> Option<[u8; 3]> {
     Some(out)
 }
 
+/// Whether `region` should be inpainted and typeset given its `translated` text and target `lang`.
+///
+/// Regions whose OCR text is already in `lang`, or whose translation is empty, symbol-only,
+/// or identical to the original text (trimmed, case-insensitive), keep their original pixels.
+#[must_use]
+pub fn should_render(region: &Region, translated: &str, lang: &str) -> bool {
+    if lang::is_already_target_lang(&region.text, lang) {
+        return false;
+    }
+    let plain = parts::strip_marker(translated);
+    let trimmed = plain.trim();
+    if !has_text(trimmed) {
+        return false;
+    }
+    trimmed.to_lowercase() != region.text.trim().to_lowercase()
+}
+
 /// Draw the translations onto the cleaned page.
 ///
 /// Regions without a non-empty translation are left as cleaned.
@@ -461,7 +477,11 @@ pub fn compose(
         .regions
         .iter()
         .flat_map(|r| {
-            let Some(text) = texts.get(&r.id).map(|t| t.trim()) else {
+            let Some(text) = texts
+                .get(&r.id)
+                .filter(|t| should_render(r, t, lang))
+                .map(|t| t.trim())
+            else {
                 return Vec::new();
             };
             let ink = sample_ink(original, r);
@@ -918,5 +938,45 @@ mod tests {
         let parts = region_parts(&page.regions[0], &texts[&1], true).expect("parts");
         assert_eq!(parts[1].text, "Bye now.");
         assert!(region_parts(&page.regions[0], &texts[&1], false).is_none());
+    }
+
+    #[test]
+    fn compose_skips_already_target_lang_and_unchanged_regions() {
+        let original = RgbImage::from_pixel(400, 300, Rgb([255, 255, 255]));
+        let mut r1 = region(1, [40, 40, 120, 100], Some([20, 20, 140, 120]), None);
+        r1.text = "OK".into();
+        let mut r2 = region(2, [200, 40, 300, 100], Some([180, 20, 320, 120]), None);
+        r2.text = "STOP".into();
+        let r3 = region(3, [40, 160, 160, 240], Some([20, 140, 180, 260]), None);
+        let page = PageResult {
+            index: 0,
+            w: 400,
+            h: 300,
+            ocr_version: 1,
+            tuning: None,
+            ms: 0,
+            regions: vec![r1, r2, r3],
+            error: None,
+        };
+        // r1 is already English, r2 is identical (case-insensitive) to source, r3 is translated.
+        let texts = BTreeMap::from([
+            (1, "Okay".to_owned()),
+            (2, " stop ".to_owned()),
+            (3, "Translated".to_owned()),
+        ]);
+        let ts = LayoutTypesetter::new();
+        let out = compose(
+            &original,
+            original.clone(),
+            &page,
+            &texts,
+            &RenderStyle::default(),
+            "en",
+            true,
+            &ts,
+        )
+        .unwrap();
+        assert_eq!(out.1.len(), 1);
+        assert_eq!(out.1[0].id, 3);
     }
 }
