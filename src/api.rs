@@ -7,7 +7,7 @@ use std::time::Duration;
 use axum::extract::{DefaultBodyLimit, Multipart, Path, Query, State};
 use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE, ETAG, IF_NONE_MATCH};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router, middleware};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -200,6 +200,7 @@ pub fn router(state: AppState) -> Router {
         })
         .on_response(DefaultOnResponse::new().level(Level::INFO));
     let ocr_routes = Router::new()
+        .route("/", get(landing))
         .route("/v1/health", get(health))
         .route("/v1/books", post(open_book))
         .route("/v1/books/{job_id}/pages/{index}", get(get_page))
@@ -257,6 +258,40 @@ struct HealthResponse {
     /// still need `render`.
     image_translate: bool,
     translate_version: u32,
+}
+
+async fn landing(State(state): State<AppState>) -> Html<String> {
+    let version = env!("CARGO_PKG_VERSION");
+    let device = state.jobs.device();
+    let status = if state.jobs.is_paused() {
+        "Paused"
+    } else {
+        "Running"
+    };
+    let settings_note = if state.settings.settings_allow_remote() {
+        "<p><a class=\"btn\" href=\"/settings\">Open Settings</a></p>"
+    } else {
+        "<p><a class=\"btn\" href=\"/settings\">Open Settings</a></p>\
+         <p class=\"hint\">Settings are local-only by default. To open them from another device, enable <code>settings_allow_remote</code> on the server.</p>"
+    };
+    Html(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <meta name=\"color-scheme\" content=\"dark light\">\
+         <title>Fukidashi Server</title>\
+         <style>\
+         body{{font-family:system-ui,-apple-system,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1.25rem;line-height:1.5}}\
+         h1{{margin:0 0 .25rem}} .meta{{opacity:.75;margin:0 0 1.5rem}}\
+         .btn{{display:inline-block;padding:.55rem 1rem;border-radius:8px;background:#2563eb;color:#fff;text-decoration:none;font-weight:600}}\
+         .hint{{opacity:.75;font-size:.9rem}} code{{padding:.15em .35em;border-radius:4px;background:rgba(127,127,127,.15)}}\
+         .links{{margin-top:1.5rem;font-size:.9rem}}\
+         </style></head><body>\
+         <h1>Fukidashi Server</h1>\
+         <p class=\"meta\">v{version} · {status} · {device}</p>\
+         {settings_note}\
+         <p class=\"links\"><a href=\"/v1/health\">API Health (<code>/v1/health</code>)</a></p>\
+         </body></html>"
+    ))
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {

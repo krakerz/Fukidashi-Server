@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
@@ -81,6 +81,10 @@ pub struct Config {
     pub cache_max_mb: u64,
     /// Accept peers outside the LAN ranges.
     pub allow_public: bool,
+    /// Allow accessing `/settings` and `/v1/settings*` from non-loopback peers.
+    pub settings_allow_remote: bool,
+    /// IP / CIDR whitelist for remote `/settings` access; empty = any LAN peer when enabled.
+    pub settings_allowed_ips: Vec<String>,
     /// Pages downloaded from LANraragi at the same time.
     pub fetch_concurrency: usize,
     /// Minutes without a request before a book job is dropped.
@@ -140,6 +144,8 @@ impl Default for Config {
             cache_dir: cache,
             cache_max_mb: 2048,
             allow_public: false,
+            settings_allow_remote: false,
+            settings_allowed_ips: Vec::new(),
             fetch_concurrency: 3,
             job_idle_minutes: 30,
             threads: None,
@@ -176,6 +182,8 @@ pub struct FileConfig {
     pub(crate) cache_dir: Option<PathBuf>,
     pub(crate) cache_max_mb: Option<u64>,
     pub(crate) allow_public: Option<bool>,
+    pub(crate) settings_allow_remote: Option<bool>,
+    pub(crate) settings_allowed_ips: Option<Vec<String>>,
     pub(crate) fetch_concurrency: Option<usize>,
     pub(crate) job_idle_minutes: Option<u64>,
     pub(crate) threads: Option<usize>,
@@ -254,6 +262,81 @@ pub fn normalize_lrr_list(raw: &[String]) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Normalises and de-duplicates `settings_allowed_ips` entries (single IPs or `ip/prefix` CIDRs).
+///
+/// # Errors
+/// An entry is not a valid IP address or CIDR range.
+pub fn normalize_ip_whitelist(raw: &[String]) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let norm = normalize_ip_rule(trimmed)
+            .with_context(|| format!("settings_allowed_ips: `{trimmed}`"))?;
+        if !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_ip_rule(raw: &str) -> Result<String> {
+    if let Some((addr_str, prefix_str)) = raw.split_once('/') {
+        let ip = addr_str.trim().parse::<IpAddr>()?.to_canonical();
+        let prefix: u8 = prefix_str.trim().parse()?;
+        let max_prefix = if ip.is_ipv4() { 32 } else { 128 };
+        if prefix > max_prefix {
+            bail!("CIDR prefix /{prefix} exceeds /{max_prefix}");
+        }
+        Ok(format!("{ip}/{prefix}"))
+    } else {
+        Ok(raw.parse::<IpAddr>()?.to_canonical().to_string())
+    }
+}
+
+/// Returns whether `ip` matches any entry in a normalised `settings_allowed_ips` list.
+pub fn ip_in_whitelist(ip: IpAddr, list: &[String]) -> bool {
+    let ip = ip.to_canonical();
+    list.iter().any(|entry| match entry.split_once('/') {
+        Some((net_str, prefix_str)) => {
+            let Ok(net) = net_str.parse::<IpAddr>() else {
+                return false;
+            };
+            let Ok(prefix) = prefix_str.parse::<u8>() else {
+                return false;
+            };
+            cidr_contains(net.to_canonical(), prefix, ip)
+        }
+        None => entry
+            .parse::<IpAddr>()
+            .is_ok_and(|allowed| allowed.to_canonical() == ip),
+    })
+}
+
+fn cidr_contains(net: IpAddr, prefix: u8, ip: IpAddr) -> bool {
+    match (net, ip) {
+        (IpAddr::V4(a), IpAddr::V4(b)) if prefix <= 32 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u32::MAX << (32 - prefix)
+            };
+            (u32::from(a) & mask) == (u32::from(b) & mask)
+        }
+        (IpAddr::V6(a), IpAddr::V6(b)) if prefix <= 128 => {
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            (u128::from(a) & mask) == (u128::from(b) & mask)
+        }
+        _ => false,
+    }
+}
+
 /// Command-line overrides.
 #[derive(Debug, Default, Clone)]
 pub struct Overrides {
@@ -311,6 +394,12 @@ impl Config {
         self.cache_dir = f.cache_dir.unwrap_or_else(|| self.cache_dir.clone());
         self.cache_max_mb = f.cache_max_mb.unwrap_or(self.cache_max_mb);
         self.allow_public = f.allow_public.unwrap_or(self.allow_public);
+        self.settings_allow_remote = f
+            .settings_allow_remote
+            .unwrap_or(self.settings_allow_remote);
+        if let Some(list) = f.settings_allowed_ips {
+            self.settings_allowed_ips = normalize_ip_whitelist(&list)?;
+        }
         self.fetch_concurrency = f.fetch_concurrency.unwrap_or(self.fetch_concurrency);
         self.job_idle_minutes = f.job_idle_minutes.unwrap_or(self.job_idle_minutes);
         self.threads = f.threads.or(self.threads);

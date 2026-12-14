@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.17.0] — 2026-12-14
+
+### Added
+- Landing page at `/` and toggleable remote settings access (`settings_allow_remote`, `settings_allowed_ips` IP/CIDR whitelist, local-only by default).
+
 ## [0.16.0] — 2026-12-14
 
 ### Added

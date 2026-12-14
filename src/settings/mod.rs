@@ -48,6 +48,8 @@ pub struct Settings {
     bound_addr: RwLock<SocketAddr>,
     cache: Arc<Cache>,
     allow_public: AtomicBool,
+    settings_allow_remote: AtomicBool,
+    settings_allowed_ips: RwLock<Vec<String>>,
     inpaint_dilate: Arc<AtomicUsize>,
     skip_sfx_inpaint: Arc<AtomicBool>,
     flat_bubble_cleanup: Arc<AtomicBool>,
@@ -94,6 +96,8 @@ impl Settings {
             bound_addr: RwLock::new(config.listen),
             cache,
             allow_public: AtomicBool::new(config.allow_public),
+            settings_allow_remote: AtomicBool::new(config.settings_allow_remote),
+            settings_allowed_ips: RwLock::new(config.settings_allowed_ips.clone()),
             inpaint_dilate: Arc::new(AtomicUsize::new(config.inpaint_dilate)),
             skip_sfx_inpaint: Arc::new(AtomicBool::new(config.skip_sfx_inpaint)),
             flat_bubble_cleanup: Arc::new(AtomicBool::new(config.flat_bubble_cleanup)),
@@ -129,6 +133,27 @@ impl Settings {
     /// Whether peers outside the LAN ranges are accepted.
     pub fn allow_public(&self) -> bool {
         self.allow_public.load(Ordering::Relaxed)
+    }
+
+    /// Whether `/settings` and `/v1/settings*` accept non-loopback peers.
+    pub fn settings_allow_remote(&self) -> bool {
+        self.settings_allow_remote.load(Ordering::Relaxed)
+    }
+
+    /// Whether `ip` is allowed to access `/settings` and `/v1/settings*`.
+    pub fn settings_ip_allowed(&self, ip: IpAddr) -> bool {
+        if self.is_local(ip) {
+            return true;
+        }
+        if !self.settings_allow_remote() {
+            return false;
+        }
+        let list = self.settings_allowed_ips.read().expect("lock poisoned");
+        if list.is_empty() {
+            crate::lan::is_lan(ip) || self.allow_public()
+        } else {
+            crate::config::ip_in_whitelist(ip, &list)
+        }
     }
 
     /// Whether startup update checks are enabled.
@@ -453,6 +478,26 @@ impl Settings {
                 apply: LIVE,
                 restart_pending: false,
             },
+            settings_allow_remote: FieldView {
+                value: self.settings_allow_remote(),
+                saved: saved.and_then(|f| f.settings_allow_remote),
+                default: default.settings_allow_remote,
+                flag: None,
+                apply: LIVE,
+                restart_pending: false,
+            },
+            settings_allowed_ips: FieldView {
+                value: self
+                    .settings_allowed_ips
+                    .read()
+                    .expect("lock poisoned")
+                    .clone(),
+                saved: saved.and_then(|f| f.settings_allowed_ips.clone()),
+                default: default.settings_allowed_ips,
+                flag: None,
+                apply: LIVE,
+                restart_pending: false,
+            },
             fetch_concurrency: FieldView {
                 value: started.fetch_concurrency,
                 saved: saved_fetch_concurrency,
@@ -748,6 +793,14 @@ impl Settings {
                     self.allow_public.store(public, Ordering::Relaxed);
                 }
             }
+            if let Some(remote) = update.settings_allow_remote {
+                changed.push("settings_allow_remote");
+                self.settings_allow_remote.store(remote, Ordering::Relaxed);
+            }
+            if let Some(list) = update.settings_allowed_ips {
+                changed.push("settings_allowed_ips");
+                *self.settings_allowed_ips.write().expect("lock poisoned") = list;
+            }
             if let Some(dilate) = update.inpaint_dilate {
                 changed.push("inpaint_dilate");
                 if self.overrides.inpaint_dilate.is_none() {
@@ -980,6 +1033,8 @@ struct SettingsFields {
     flat_bubble_cleanup: FieldView<bool>,
     cache_max_mb: FieldView<u64>,
     allow_public: FieldView<bool>,
+    settings_allow_remote: FieldView<bool>,
+    settings_allowed_ips: FieldView<Vec<String>>,
     fetch_concurrency: FieldView<usize>,
     job_idle_minutes: FieldView<u64>,
     threads: FieldView<Option<usize>>,

@@ -363,6 +363,22 @@
                 <p class="note" id="note-allow_public"></p>
               </div>
 
+              <div class="field field-toggle" id="field-settings_allow_remote">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="settings_allow_remote">Allow remote settings access</label>
+                    </div>
+                    <p class="hint">Allow other devices on the network to open this settings page.</p>
+                  </div>
+                  <label class="switch" aria-label="Allow remote settings access">
+                    <input type="checkbox" id="settings_allow_remote" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-settings_allow_remote"></p>
+              </div>
+
               <div class="field" id="field-fetch_concurrency">
                 <div class="field-head">
                   <label for="fetch_concurrency">Fetch concurrency</label>
@@ -380,6 +396,15 @@
                 <textarea id="allowed_lrr_servers" rows="2" spellcheck="false" placeholder="http://lanraragi.local:3000"></textarea>
                 <p class="hint">One URL per line. Leave empty to allow any server.</p>
                 <p class="note" id="note-allowed_lrr_servers"></p>
+              </div>
+
+              <div class="field field-full" id="field-settings_allowed_ips">
+                <div class="field-head">
+                  <label for="settings_allowed_ips">Allowed settings IPs</label>
+                </div>
+                <textarea id="settings_allowed_ips" rows="2" spellcheck="false" placeholder="192.168.1.50&#10;192.168.1.0/24"></textarea>
+                <p class="hint">One IP or CIDR per line (e.g. 192.168.1.50 or 192.168.1.0/24). Leave empty to allow any LAN device when remote settings is enabled.</p>
+                <p class="note" id="note-settings_allowed_ips"></p>
               </div>
             </div>
           </section>

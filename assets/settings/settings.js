@@ -14,6 +14,8 @@ const BASE_KEYS = [
   'skip_sfx_inpaint',
   'flat_bubble_cleanup',
   'allow_public',
+  'settings_allow_remote',
+  'settings_allowed_ips',
   'fetch_concurrency',
   'allowed_lrr_servers',
   'check_updates',
@@ -118,6 +120,7 @@ function readInput(key) {
   const el = $(key);
   switch (key) {
     case 'allow_public':
+    case 'settings_allow_remote':
     case 'inpaint':
     case 'skip_sfx_inpaint':
     case 'flat_bubble_cleanup':
@@ -150,6 +153,7 @@ function readInput(key) {
     case 'role_styles':
       return readStyleMap('table-role_styles', REGION_ROLES);
     case 'allowed_lrr_servers':
+    case 'settings_allowed_ips':
       return el.value.split('\n').map((line) => line.trim()).filter(Boolean);
     default:
       if (key in LAYOUT_RANGES) {
@@ -163,6 +167,7 @@ function writeInput(key, value) {
   const el = $(key);
   switch (key) {
     case 'allow_public':
+    case 'settings_allow_remote':
     case 'inpaint':
     case 'skip_sfx_inpaint':
     case 'flat_bubble_cleanup':
@@ -178,6 +183,7 @@ function writeInput(key, value) {
       el.value = value == null || value === 0 ? '' : String(value);
       break;
     case 'allowed_lrr_servers':
+    case 'settings_allowed_ips':
       el.value = (value ?? []).join('\n');
       break;
     case 'device':
