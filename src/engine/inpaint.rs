@@ -24,7 +24,7 @@ use super::mask::{Mask, dilate};
 use crate::models;
 
 /// Version of the model and the window/paste-back recipe; keys the clean-patch cache.
-pub const INPAINT_VERSION: u32 = 4;
+pub const INPAINT_VERSION: u32 = 5;
 
 /// Model input side (fixed by the export).
 const SIDE: usize = 512;
@@ -474,7 +474,13 @@ fn expand_halo_delta(
                     if out.get_pixel(nx, ny)[0] > 0 {
                         continue;
                     }
-                    if (luma(crop.get_pixel(nx, ny)) - bg_median).abs() > delta {
+                    let px_luma = luma(crop.get_pixel(nx, ny));
+                    // On light backgrounds, dark/mid-grey pixels outside `core` are line art
+                    // (faces, hair, bubble borders) rather than text fringes.
+                    if bg_median >= FLAT_LIGHT_MIN && px_luma < 140.0 {
+                        continue;
+                    }
+                    if (px_luma - bg_median).abs() > delta {
                         out.put_pixel(nx, ny, Luma([255]));
                         next.push((nx, ny));
                     }
@@ -531,8 +537,8 @@ fn dilated_preserving_borders(crop: &RgbImage, mask: &GrayImage, radius: usize) 
                     if out.get_pixel(nx, ny)[0] > 0 {
                         continue;
                     }
-                    // Keep dark bubble outlines / panel borders intact outside the 1 px fringe.
-                    if luma(crop.get_pixel(nx, ny)) < 90.0 {
+                    // Keep dark/mid-grey bubble outlines and panel borders intact outside the 1 px fringe.
+                    if luma(crop.get_pixel(nx, ny)) < 140.0 {
                         continue;
                     }
                     out.put_pixel(nx, ny, Luma([255]));

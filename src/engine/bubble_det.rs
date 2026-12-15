@@ -18,9 +18,11 @@ const CONF_THRESH: f32 = 0.35;
 /// count as one of its split sub-blocks.
 const SPLIT_CONTAIN_MIN: f32 = 0.55;
 /// Minimum sub-block area relative to the parent CTD block (filters tiny noise).
-const SPLIT_AREA_MIN_RATIO: f32 = 0.08;
+const SPLIT_AREA_MIN_RATIO: f32 = 0.03;
 /// IoU above which two `text_bubble` candidates are treated as duplicates.
 const SPLIT_DEDUP_IOU: f32 = 0.5;
+/// Containment ratio above which one candidate is treated as a duplicate of another.
+const SPLIT_DEDUP_CONTAIN: f32 = 0.8;
 
 const LABEL_BUBBLE: i64 = 0;
 const LABEL_TEXT_BUBBLE: i64 = 1;
@@ -35,15 +37,15 @@ pub struct BubbleDetection {
 }
 
 impl BubbleDetection {
-    /// Splits a merged CTD `block` into individual `text_bubble` boxes when 2+
-    /// distinct `text_bubble` detections lie inside it.
+    /// Splits a merged CTD `block` into individual `text_bubble` / `text_free` boxes when 2+
+    /// distinct detections lie inside it.
     pub fn split_block(&self, block: &BBox) -> Option<Vec<BBox>> {
         let parent_area = box_area(block);
         if parent_area <= 0.0 {
             return None;
         }
         let mut matches: Vec<BBox> = Vec::new();
-        for &tb in &self.text_bubbles {
+        for &tb in self.text_bubbles.iter().chain(self.text_free.iter()) {
             let tb_area = box_area(&tb);
             if tb_area <= 0.0 || tb_area / parent_area < SPLIT_AREA_MIN_RATIO {
                 continue;
@@ -52,8 +54,31 @@ impl BubbleDetection {
             if inter / tb_area < SPLIT_CONTAIN_MIN {
                 continue;
             }
-            let duplicate = matches.iter().any(|m| box_iou(m, &tb) > SPLIT_DEDUP_IOU);
-            if !duplicate {
+            let mut skip = false;
+            let mut replace: Option<usize> = None;
+            for (i, m) in matches.iter().enumerate() {
+                if box_iou(m, &tb) > SPLIT_DEDUP_IOU {
+                    skip = true;
+                    break;
+                }
+                let m_area = box_area(m);
+                let ov = intersection_area(m, &tb);
+                // Drop the larger outer box when one match is contained inside another.
+                if ov / tb_area >= SPLIT_DEDUP_CONTAIN && tb_area < m_area {
+                    replace = Some(i);
+                    break;
+                }
+                if ov / m_area >= SPLIT_DEDUP_CONTAIN && m_area <= tb_area {
+                    skip = true;
+                    break;
+                }
+            }
+            if skip {
+                continue;
+            }
+            if let Some(i) = replace {
+                matches[i] = tb;
+            } else {
                 matches.push(tb);
             }
         }

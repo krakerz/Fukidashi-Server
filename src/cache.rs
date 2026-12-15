@@ -313,15 +313,21 @@ impl Cache {
         )
     }
 
-    fn upload_patch_file(dilate: usize) -> String {
-        format!("clean{INPAINT_VERSION}_d{dilate}.json")
+    fn upload_patch_file(dilate: usize, skip_sfx: bool) -> String {
+        let sfx = u8::from(skip_sfx);
+        format!("clean{INPAINT_VERSION}_d{dilate}_s{sfx}.json")
     }
 
     /// The cached clean patches of an uploaded image.
-    pub fn get_upload_clean(&self, image_id: &str, dilate: usize) -> Option<Vec<Patch>> {
+    pub fn get_upload_clean(
+        &self,
+        image_id: &str,
+        dilate: usize,
+        skip_sfx: bool,
+    ) -> Option<Vec<Patch>> {
         let path = self
             .upload_dir(image_id)
-            .join(Self::upload_patch_file(dilate));
+            .join(Self::upload_patch_file(dilate, skip_sfx));
         serde_json::from_slice(&fs::read(path).ok()?).ok()
     }
 
@@ -333,11 +339,12 @@ impl Cache {
         &self,
         image_id: &str,
         dilate: usize,
+        skip_sfx: bool,
         patches: &[Patch],
     ) -> io::Result<()> {
         self.write_upload_file(
             image_id,
-            &Self::upload_patch_file(dilate),
+            &Self::upload_patch_file(dilate, skip_sfx),
             &serde_json::to_vec(patches)?,
         )
     }
@@ -730,9 +737,10 @@ mod tests {
             .put_upload_rendered("aa", "k", "jpg", &[7; 2048])
             .unwrap();
         assert!(cache.get_upload_rendered("aa", "k", "png").is_none());
-        cache.put_upload_clean("aa", 8, &[]).unwrap();
-        assert_eq!(cache.get_upload_clean("aa", 8), Some(Vec::new()));
-        assert!(cache.get_upload_clean("aa", 2).is_none());
+        cache.put_upload_clean("aa", 8, true, &[]).unwrap();
+        assert_eq!(cache.get_upload_clean("aa", 8, true), Some(Vec::new()));
+        assert!(cache.get_upload_clean("aa", 8, false).is_none());
+        assert!(cache.get_upload_clean("aa", 2, true).is_none());
         cache.put_upload_crops("aa", "c", &[]).unwrap();
         assert_eq!(cache.get_upload_crops("aa", "c"), Some(Vec::new()));
         // a second image; a zero cap removes each image directory on its own

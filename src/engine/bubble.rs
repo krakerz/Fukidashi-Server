@@ -208,17 +208,22 @@ pub fn trace_bubble_clamped(
         };
     }
 
-    // Fallback when a glyph crosses the bubble border: inset the ML bubble box
-    // by 8% on each side (keeping `bbox` covered inside `clamp`).
+    // Fallback when a glyph crosses the bubble border: anchor the rect to `bbox`
+    // within `clamp` (inset by 8% per side), allowing up to 16 px horizontal room
+    // without stretching vertically into interior chibis.
     let cw = (clamp[2] - clamp[0]).max(1);
     let ch = (clamp[3] - clamp[1]).max(1);
     let pad_x = (cw as f32 * 0.08).round() as i32;
     let pad_y = (ch as f32 * 0.08).round() as i32;
+    let il = clamp[0] + pad_x;
+    let it = clamp[1] + pad_y;
+    let ir = clamp[2] - pad_x;
+    let ib = clamp[3] - pad_y;
     let inset = [
-        (clamp[0] + pad_x).min(bbox[0].max(clamp[0])),
-        (clamp[1] + pad_y).min(bbox[1].max(clamp[1])),
-        (clamp[2] - pad_x).max(bbox[2].min(clamp[2])),
-        (clamp[3] - pad_y).max(bbox[3].min(clamp[3])),
+        (bbox[0] - 16).max(il).min(bbox[0].max(clamp[0])),
+        bbox[1].max(it).min(bbox[1].max(clamp[1])),
+        (bbox[2] + 16).min(ir).max(bbox[2].min(clamp[2])),
+        bbox[3].min(ib).max(bbox[3].min(clamp[3])),
     ];
     let rect = (inset[2] > inset[0] && inset[3] > inset[1]).then_some(inset);
     BubbleTrace {
@@ -418,7 +423,7 @@ fn trace_fill_with_clamp(
         *f = *f || (grown[i] && passable[i]);
     }
     if gray.is_some() {
-        fill_enclosed_holes(&mut filled, ww, wh);
+        fill_enclosed_holes(&mut filled, ww, wh, [l - wl, t - wt, r - wl, b - wt]);
     }
 
     if leaked_to_perimeter(&filled, ww, wh, wl == 0, wt == 0, wr == iw, wb == ih) {
@@ -907,9 +912,9 @@ fn dilate(src: &[bool], ww: u32, wh: u32, radius: u32) -> Vec<bool> {
     out
 }
 
-/// Fills enclosed interior holes (e.g. unmasked glyph strokes) while leaving
-/// concave notches and exterior regions reachable from the window perimeter unfilled.
-fn fill_enclosed_holes(filled: &mut [bool], ww: u32, wh: u32) {
+/// Fills enclosed interior holes inside `text_box` (e.g. unmasked glyph strokes) while
+/// leaving concave notches, exterior regions, and non-text drawings (like chibis) unfilled.
+fn fill_enclosed_holes(filled: &mut [bool], ww: u32, wh: u32, text_box: [u32; 4]) {
     if ww == 0 || wh == 0 {
         return;
     }
@@ -948,9 +953,13 @@ fn fill_enclosed_holes(filled: &mut [bool], ww: u32, wh: u32) {
             }
         }
     }
-    for (f, &ext) in filled.iter_mut().zip(&exterior) {
-        if !ext {
-            *f = true;
+    for y in text_box[1].min(wh)..text_box[3].min(wh) {
+        let row = (y * ww) as usize;
+        for x in text_box[0].min(ww)..text_box[2].min(ww) {
+            let idx = row + x as usize;
+            if !exterior[idx] {
+                filled[idx] = true;
+            }
         }
     }
 }

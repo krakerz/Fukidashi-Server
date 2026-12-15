@@ -44,6 +44,19 @@ pub struct OpenaiTranslator {
     prepared: OnceCell<()>,
 }
 
+/// Returns whether `translated` still looks like untranslated Japanese source text.
+fn looks_untranslated_ja(source: &str, translated: &str) -> bool {
+    let tr = translated.trim();
+    if tr.is_empty() {
+        return true;
+    }
+    if tr.chars().any(|c| ('\u{3040}'..='\u{30ff}').contains(&c)) {
+        return true;
+    }
+    let src = source.trim();
+    tr == src && !src.is_ascii()
+}
+
 impl OpenaiTranslator {
     /// `spec` must already be normalised (see `Translator::new`).
     pub(crate) fn new(client: reqwest::Client, spec: TranslatorSpec) -> Self {
@@ -87,6 +100,14 @@ impl OpenaiTranslator {
         }
         self.ensure_prepared().await;
         let mut result = self.complete(&req, segments, true, None).await?;
+        if req.tgt != "ja" {
+            result.retain(|id, tr| {
+                segments
+                    .iter()
+                    .find(|s| s.id == *id)
+                    .is_some_and(|s| !looks_untranslated_ja(&s.text, tr))
+            });
+        }
 
         let missing: Vec<&Segment> = segments
             .iter()
