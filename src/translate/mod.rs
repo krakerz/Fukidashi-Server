@@ -327,6 +327,8 @@ pub struct TranslatorSpec {
     pub unload_other_models: bool,
     /// Per request; clamped to 5..=120 s by [`Translator::new`].
     pub timeout: Duration,
+    /// Optional model idle unload TTL in seconds (LM Studio `ttl`, `None` = omit).
+    pub ttl: Option<u64>,
     pub api_key: Option<Secret>,
 }
 
@@ -342,6 +344,7 @@ impl TranslatorSpec {
             disable_thinking: true,
             unload_other_models: false,
             timeout: DEFAULT_TIMEOUT,
+            ttl: None,
             api_key: None,
         }
     }

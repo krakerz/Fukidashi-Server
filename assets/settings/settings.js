@@ -35,6 +35,7 @@ const BASE_KEYS = [
   'openai_model',
   'openai_prompt_style',
   'openai_api_key',
+  'translate_ttl',
   'allow_client_translator',
 ];
 /**
@@ -154,6 +155,7 @@ function readInput(key) {
     case 'job_idle_minutes':
     case 'render_ahead':
     case 'mocr_batch_size':
+    case 'translate_ttl':
     case 'bubble_color_tolerance':
     case 'bubble_seal_gap':
     case 'bubble_border_inset':
@@ -376,7 +378,76 @@ function renderNote(key, field) {
 }
 
 function updateOpenAiVisibility() {
-  $('openai-fields').hidden = $('translate_backend').value !== 'openai';
+  const isOpenAi = $('translate_backend').value === 'openai';
+  $('openai-fields').hidden = !isOpenAi;
+  if (isOpenAi) {
+    loadOpenAiModels(false);
+  }
+}
+
+let loadedOpenAiModels = null;
+let lastOpenAiModelsBase = null;
+
+function syncOpenAiModelPicker() {
+  const picker = $('openai-model-picker');
+  const select = $('openai_model_select');
+  const input = $('openai_model');
+  if (!picker || !select || !input) {
+    return;
+  }
+  const current = input.value.trim();
+  if (!Array.isArray(loadedOpenAiModels) || loadedOpenAiModels.length === 0) {
+    picker.hidden = true;
+    input.hidden = false;
+    return;
+  }
+  picker.hidden = false;
+  const opts = loadedOpenAiModels.map((m) => {
+    const label = m.state === 'loaded' ? `${m.id} (loaded)` : m.id;
+    return new Option(label, m.id);
+  });
+  opts.push(new Option('Custom…', '__custom__'));
+  select.replaceChildren(...opts);
+  const known = loadedOpenAiModels.some((m) => m.id === current);
+  if (known) {
+    select.value = current;
+    input.hidden = true;
+  } else {
+    select.value = '__custom__';
+    input.hidden = false;
+  }
+}
+
+async function loadOpenAiModels(force) {
+  const baseEl = $('openai_base_url');
+  const baseUrl = baseEl ? baseEl.value.trim() : '';
+  if (!baseUrl) {
+    loadedOpenAiModels = null;
+    syncOpenAiModelPicker();
+    return;
+  }
+  if (!force && lastOpenAiModelsBase === baseUrl && loadedOpenAiModels !== null) {
+    syncOpenAiModelPicker();
+    return;
+  }
+  const btn = $('btn-refresh-models');
+  if (btn) btn.disabled = true;
+  try {
+    const q = encodeURIComponent(baseUrl);
+    const resp = await fetch(`/v1/settings/models?base_url=${q}`);
+    if (resp.ok) {
+      const data = await resp.json();
+      lastOpenAiModelsBase = baseUrl;
+      loadedOpenAiModels = Array.isArray(data.models) ? data.models : [];
+    } else {
+      loadedOpenAiModels = null;
+    }
+  } catch {
+    loadedOpenAiModels = null;
+  } finally {
+    if (btn) btn.disabled = false;
+    syncOpenAiModelPicker();
+  }
 }
 
 function updateApiKeyUi() {
@@ -962,6 +1033,9 @@ function validateChanges(changes) {
   if ('render_ahead' in changes && (!Number.isInteger(changes.render_ahead) || changes.render_ahead < 0 || changes.render_ahead > 10)) {
     return ['render_ahead', 'Render pages ahead must be a whole number from 0 to 10.'];
   }
+  if ('translate_ttl' in changes && (!Number.isInteger(changes.translate_ttl) || changes.translate_ttl < 0 || changes.translate_ttl > 86400)) {
+    return ['translate_ttl', 'Model TTL must be a whole number from 0 to 86400.'];
+  }
   for (const [key, [min, max, integer, label]] of Object.entries(LAYOUT_RANGES)) {
     if (!(key in changes)) {
       continue;
@@ -1062,6 +1136,9 @@ for (const key of KEYS) {
     if (key === 'translate_backend') {
       updateOpenAiVisibility();
     }
+    if (key === 'openai_model') {
+      syncOpenAiModelPicker();
+    }
     $(`field-${key}`).classList.remove('invalid');
     if ($('msg').textContent && !$('msg').classList.contains('error')) {
       setMessage('', false);
@@ -1093,6 +1170,24 @@ $('btn-clear-cancel').addEventListener('click', hideClearConfirm);
 $('btn-pause').addEventListener('click', togglePause);
 $('btn-restart').addEventListener('click', restartServer);
 $('btn-update').addEventListener('click', runUpdateAction);
+
+$('openai_model_select')?.addEventListener('change', () => {
+  const val = $('openai_model_select').value;
+  const input = $('openai_model');
+  if (val === '__custom__') {
+    input.hidden = false;
+    input.focus();
+  } else {
+    input.value = val;
+    input.hidden = true;
+    $('field-openai_model').classList.remove('invalid');
+    updateDirty();
+  }
+});
+
+$('btn-refresh-models')?.addEventListener('click', () => {
+  loadOpenAiModels(true);
+});
 
 function syncSavebarPadding() {
   const wrap = document.querySelector('.savebar-wrap');

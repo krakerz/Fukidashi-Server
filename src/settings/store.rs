@@ -85,6 +85,7 @@ pub(super) struct SettingsUpdate {
     /// Absent or `""`: keep the stored key; `null`: remove it; a string: replace it.
     #[serde(default, deserialize_with = "present")]
     pub(super) openai_api_key: Option<Option<Secret>>,
+    pub(super) translate_ttl: Option<u64>,
     pub(super) allow_client_translator: Option<bool>,
     pub(super) render_ahead: Option<usize>,
     pub(super) split_bubbles: Option<bool>,
@@ -175,6 +176,11 @@ impl SettingsUpdate {
             && dilate > MAX_EXTRA_DILATE
         {
             bail!("inpaint_dilate must be at most {MAX_EXTRA_DILATE}");
+        }
+        if let Some(ttl) = self.translate_ttl
+            && ttl > 86_400
+        {
+            bail!("translate_ttl must be at most 86400");
         }
         if let Some(dir) = &self.models_dir
             && dir.to_str().is_none_or(|s| s.trim().is_empty())
@@ -535,6 +541,9 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
             doc.remove("openai_api_key");
         }
         None => {}
+    }
+    if let Some(v) = update.translate_ttl {
+        doc["translate_ttl"] = toml_edit::value(i64::try_from(v)?);
     }
     if let Some(v) = update.allow_client_translator {
         doc["allow_client_translator"] = toml_edit::value(v);

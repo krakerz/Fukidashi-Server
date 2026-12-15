@@ -627,8 +627,27 @@
                   <div class="field-head">
                     <label for="openai_model">OpenAI model</label>
                   </div>
+                  <div class="input-action" id="openai-model-picker" hidden>
+                    <div class="select-wrap" style="flex:1">
+                      <select id="openai_model_select"></select>
+                      <svg class="ico-sm select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                    </div>
+                    <button type="button" id="btn-refresh-models" class="btn btn-sm">Refresh</button>
+                  </div>
                   <input type="text" id="openai_model" autocomplete="off" spellcheck="false" placeholder="gpt-4o-mini">
                   <p class="note" id="note-openai_model"></p>
+                </div>
+
+                <div class="field" id="field-translate_ttl">
+                  <div class="field-head">
+                    <label for="translate_ttl">Model TTL</label>
+                  </div>
+                  <div class="input-unit">
+                    <input type="number" id="translate_ttl" min="0" max="86400" step="1" inputmode="numeric">
+                    <span class="unit-tag" aria-hidden="true">s</span>
+                  </div>
+                  <p class="hint">Idle unload TTL in seconds (0 = server default, LM Studio).</p>
+                  <p class="note" id="note-translate_ttl"></p>
                 </div>
 
                 <div class="field" id="field-openai_prompt_style">

@@ -172,7 +172,7 @@ impl OpenaiTranslator {
         let name = |code: &str| {
             lang::by_code(code).map_or_else(|| code.to_owned(), |l| l.label.to_owned())
         };
-        let (path, body) = match style {
+        let (path, mut body) = match style {
             PromptStyle::Plamo => {
                 let tgt_code = lang::by_code(req.tgt).map_or(req.tgt, |l| l.plamo_code);
                 let prompt = plamo_prompt(segs, tgt_code, req.context, req.glossary);
@@ -222,6 +222,11 @@ impl OpenaiTranslator {
             ),
         };
 
+        if let Some(ttl) = self.spec.ttl.filter(|&t| t > 0)
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("ttl".into(), json!(ttl));
+        }
         let raw = self.post(path, body, retry, timeout).await?;
         let shape = || TranslateError::BadResponse(SHAPE_ERROR.into());
         let choice = raw

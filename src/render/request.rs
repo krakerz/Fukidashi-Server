@@ -25,6 +25,8 @@ pub struct TranslateDefaults {
     pub openai_model: String,
     pub openai_prompt_style: Option<PromptStyle>,
     pub openai_api_key: Option<Secret>,
+    /// Idle unload TTL in seconds sent to OpenAI-compatible servers (0 = omit).
+    pub translate_ttl: u64,
     /// Whether a client may bring its own translator (and key).
     pub allow_client_translator: bool,
 }
@@ -38,6 +40,7 @@ impl TranslateDefaults {
             openai_model: config.openai_model.clone(),
             openai_prompt_style: config.openai_prompt_style,
             openai_api_key: config.openai_api_key.clone(),
+            translate_ttl: config.translate_ttl,
             allow_client_translator: config.allow_client_translator,
         }
     }
@@ -213,6 +216,7 @@ fn server_spec(d: &TranslateDefaults) -> Result<TranslatorSpec, String> {
             if let Some(style) = d.openai_prompt_style {
                 spec.prompt_style = style;
             }
+            spec.ttl = (d.translate_ttl > 0).then_some(d.translate_ttl);
             Ok(spec)
         }
         kind => Ok(TranslatorSpec::new(kind)),
