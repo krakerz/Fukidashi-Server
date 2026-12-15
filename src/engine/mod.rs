@@ -35,7 +35,7 @@ use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 12;
+pub const OCR_VERSION: u32 = 13;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;
@@ -305,6 +305,7 @@ impl Pipeline {
         } else {
             detection.blocks = blocks.into_iter().map(|(b, _)| b).collect();
         }
+        detection.blocks = geom::drop_contained(detection.blocks, 0.8);
         let detect_ms = ms_since(det_start);
 
         let order = reading_order(&detection, img.height() as f32);

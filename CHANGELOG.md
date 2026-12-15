@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [0.17.2] — 2026-12-15
+
+### Fixed
+- Upload clean-patch cache now keys on `skip_sfx_inpaint` and clears on `force=1` so toggling SFX inpainting or forcing re-translation never returns stale patches.
+- Bubble-contour text placement clamps within the bubble height and no longer shrinks non-brush SFX inside closed speech bubbles.
+- `fill_enclosed_holes` in bubble tracing is scoped to the text bounding box to avoid filling interior drawings, and the OpenAI translator retries segments returned in untranslated Japanese.
+
 ## [0.17.1] — 2026-12-14
 
 ### Fixed

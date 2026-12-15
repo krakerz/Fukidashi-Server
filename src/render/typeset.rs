@@ -87,6 +87,9 @@ fn has_leaked_sfx_bubble(item: &TextItem) -> bool {
     if item.role != Some(RegionRole::Sfx) {
         return false;
     }
+    if item.style != Some(RegionStyle::BrushSfx) && item.outline.is_some() {
+        return false;
+    }
     let b_rect = Rect::from_i32(b);
     let bbox = Rect::from_i32(item.bbox);
     let both_axes = b_rect.width() > bbox.width() * 2.0 && b_rect.height() > bbox.height() * 2.0;
@@ -571,6 +574,12 @@ impl Contour<'_> {
         }
         if r > l { (l, r) } else { (0.0, 0.0) }
     }
+
+    fn top_for(&self, block_h: f32) -> f32 {
+        let min_top = self.outline.t + self.pad;
+        let max_top = (self.outline.b - self.pad - block_h).max(min_top);
+        (self.cy - block_h / 2.0).clamp(min_top, max_top)
+    }
 }
 
 fn contour_for<'a>(
@@ -594,20 +603,39 @@ fn contour_for<'a>(
         return None;
     }
     let outline_i32 = item.outline?;
+    let outline = Rect::from_i32(outline_i32);
+    // When `outline` is much larger than `geo.inner` (e.g. a bubble wrapping around an
+    // interior chibi), `contour` spans can climb into the obstruction that `bubble` avoided.
+    let inner_area = geo.inner.width() * geo.inner.height();
+    let outline_area = outline.width() * outline.height();
+    if inner_area > 0.0
+        && outline_area > inner_area * 1.8
+        && outline.height() > geo.inner.height() * 1.3
+    {
+        return None;
+    }
     let shared = items.iter().enumerate().any(|(j, other)| {
         if j == idx {
             return false;
         }
-        let ob = other.outline.unwrap_or(other.bbox);
-        outline_i32[0] < ob[2]
-            && outline_i32[2] > ob[0]
-            && outline_i32[1] < ob[3]
-            && outline_i32[3] > ob[1]
+        if other.outline == Some(outline_i32) {
+            return true;
+        }
+        let ob = other.bubble.unwrap_or(other.bbox);
+        let ix0 = outline_i32[0].max(ob[0]);
+        let iy0 = outline_i32[1].max(ob[1]);
+        let ix1 = outline_i32[2].min(ob[2]);
+        let iy1 = outline_i32[3].min(ob[3]);
+        if ix1 <= ix0 || iy1 <= iy0 {
+            return false;
+        }
+        let inter = f64::from(ix1 - ix0) * f64::from(iy1 - iy0);
+        let ob_area = f64::from((ob[2] - ob[0]).max(1)) * f64::from((ob[3] - ob[1]).max(1));
+        inter > ob_area.min(f64::from(outline_area)) * 0.15
     });
     if shared {
         return None;
     }
-    let outline = Rect::from_i32(outline_i32);
     let pad = (geo.outer.width().min(geo.outer.height()) * tune.padding).max(MIN_BUBBLE_PAD);
     Some(Contour {
         outline,
@@ -1252,7 +1280,7 @@ fn best_partition(
                 }
                 let fits = |px_try: i32| -> bool {
                     let line_h = px_try as f32 * line_spacing;
-                    let top = c.cy - line_h * n as f32 / 2.0;
+                    let top = c.top_for(line_h * n as f32);
                     line_ws.iter().enumerate().all(|(k, &w_ref)| {
                         if w_ref <= 0.0 {
                             return true;
@@ -1542,7 +1570,8 @@ fn draw_item(
 
     let line_h = px * style.line_spacing;
     let (cx, cy) = p.geo.inner.centre();
-    let top = cy - line_h * p.fit.lines.len() as f32 / 2.0;
+    let block_h = line_h * p.fit.lines.len() as f32;
+    let top = p.contour.map_or(cy - block_h / 2.0, |c| c.top_for(block_h));
     let attrs = Attrs::new()
         .family(Family::Name(font.family))
         .weight(Weight(font.weight));

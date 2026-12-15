@@ -247,6 +247,7 @@ impl Inner {
         let mut memo = entry.memo.lock().await;
         if want.force {
             memo.texts = None;
+            memo.patches = None;
             memo.render = None;
         }
         let mut held = given;
@@ -313,12 +314,15 @@ impl Inner {
         };
 
         let dilate = self.cfg.inpaint_dilate.load(Ordering::Relaxed);
+        let skip_sfx = self.cfg.skip_sfx_inpaint.load(Ordering::Relaxed);
         let patches = match inpainter.as_ref().filter(|_| want.clean) {
             None => None,
             Some(inpainter) => {
                 if memo.patches.is_none() {
                     let patches = self
-                        .upload_patches(&entry.sha, &page, &mut held, inpainter, dilate)
+                        .upload_patches(
+                            &entry.sha, &page, &mut held, inpainter, dilate, skip_sfx, want.force,
+                        )
                         .await?;
                     memo.patches = Some(patches);
                 }
@@ -436,6 +440,7 @@ impl Inner {
     }
 
     /// Clean patches of every region of an upload (cached on disk).
+    #[expect(clippy::too_many_arguments, reason = "internal upload helper")]
     async fn upload_patches(
         &self,
         id: &str,
@@ -443,12 +448,18 @@ impl Inner {
         held: &mut Option<Arc<Vec<u8>>>,
         inpainter: &Arc<dyn crate::engine::inpaint::Inpainter>,
         dilate: usize,
+        skip_sfx: bool,
+        force: bool,
     ) -> Result<Vec<Patch>, RenderError> {
-        let (cache, key) = (Arc::clone(&self.cache), id.to_owned());
-        let cached = tokio::task::spawn_blocking(move || cache.get_upload_clean(&key, dilate))
-            .await
-            .ok()
-            .flatten();
+        let cached = if force {
+            None
+        } else {
+            let (cache, key) = (Arc::clone(&self.cache), id.to_owned());
+            tokio::task::spawn_blocking(move || cache.get_upload_clean(&key, dilate, skip_sfx))
+                .await
+                .ok()
+                .flatten()
+        };
         if let Some(patches) = cached {
             return Ok(patches);
         }
@@ -473,9 +484,10 @@ impl Inner {
             "upload cleaned"
         );
         let (cache, key, stored) = (Arc::clone(&self.cache), id.to_owned(), patches.clone());
-        let put =
-            tokio::task::spawn_blocking(move || cache.put_upload_clean(&key, dilate, &stored))
-                .await;
+        let put = tokio::task::spawn_blocking(move || {
+            cache.put_upload_clean(&key, dilate, skip_sfx, &stored)
+        })
+        .await;
         if let Ok(Err(e)) = put {
             warn!(error = %e, "cannot cache patches");
         }
