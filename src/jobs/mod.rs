@@ -136,7 +136,7 @@ impl Jobs {
             images: Mutex::new(uploads::ImageRegistry::default()),
             fonts: render.fonts,
             translate_client: render.client,
-            translate_gate: tokio::sync::Semaphore::new(2),
+            translate_gate: tokio::sync::Semaphore::new(cfg.translate_concurrency.max(1)),
             focus_requests: AtomicUsize::new(0),
             render_wake: Notify::new(),
             cache,

@@ -19,6 +19,7 @@ use crate::api::ApiError;
 use crate::cache::Cache;
 use crate::config::{Config, FileConfig, Overrides};
 use crate::engine::classify::{RegionRole, RegionStyle};
+use crate::engine::device::{OrtOptLevel, WebGpuValidation};
 use crate::jobs::Jobs;
 use crate::layout::SharedLayout;
 use crate::logging;
@@ -51,6 +52,7 @@ pub struct Settings {
     settings_allow_remote: AtomicBool,
     settings_allowed_ips: RwLock<Vec<String>>,
     inpaint_dilate: Arc<AtomicUsize>,
+    mocr_batch_size: Arc<AtomicUsize>,
     skip_sfx_inpaint: Arc<AtomicBool>,
     flat_bubble_cleanup: Arc<AtomicBool>,
     check_updates: AtomicBool,
@@ -99,6 +101,7 @@ impl Settings {
             settings_allow_remote: AtomicBool::new(config.settings_allow_remote),
             settings_allowed_ips: RwLock::new(config.settings_allowed_ips.clone()),
             inpaint_dilate: Arc::new(AtomicUsize::new(config.inpaint_dilate)),
+            mocr_batch_size: Arc::new(AtomicUsize::new(config.mocr_batch_size)),
             skip_sfx_inpaint: Arc::new(AtomicBool::new(config.skip_sfx_inpaint)),
             flat_bubble_cleanup: Arc::new(AtomicBool::new(config.flat_bubble_cleanup)),
             check_updates: AtomicBool::new(config.check_updates),
@@ -202,12 +205,54 @@ impl Settings {
         ) || pending(
             false,
             saved
+                .and_then(|f| f.translate_concurrency)
+                .unwrap_or(default.translate_concurrency)
+                != started.translate_concurrency,
+        ) || pending(
+            false,
+            saved
                 .and_then(|f| f.job_idle_minutes)
                 .unwrap_or(default.job_idle_minutes)
                 != started.job_idle_minutes,
         ) || pending(
             o.threads.is_some(),
             saved.and_then(|f| f.threads) != started.threads,
+        ) || pending(
+            false,
+            saved
+                .and_then(|f| f.ort_opt_level)
+                .unwrap_or(default.ort_opt_level)
+                != started.ort_opt_level,
+        ) || pending(
+            false,
+            saved
+                .and_then(|f| f.ort_cache_optimized)
+                .unwrap_or(default.ort_cache_optimized)
+                != started.ort_cache_optimized,
+        ) || pending(
+            false,
+            saved
+                .and_then(|f| f.ort_parallel_load)
+                .unwrap_or(default.ort_parallel_load)
+                != started.ort_parallel_load,
+        ) || pending(
+            false,
+            saved
+                .and_then(|f| f.ort_memory_pattern)
+                .unwrap_or(default.ort_memory_pattern)
+                != started.ort_memory_pattern,
+        ) || pending(
+            false,
+            saved
+                .and_then(|f| f.webgpu_graph_capture)
+                .unwrap_or(default.webgpu_graph_capture)
+                != started.webgpu_graph_capture,
+        ) || pending(
+            false,
+            saved
+                .and_then(|f| f.webgpu_validation)
+                .unwrap_or(default.webgpu_validation)
+                != started.webgpu_validation,
         ) || pending(
             o.classifier_model.is_some(),
             saved.and_then(|f| f.classifier_model.as_ref()) != started.classifier_model.as_ref(),
@@ -222,6 +267,11 @@ impl Settings {
     /// Shared live `inpaint_dilate` setting for the job worker.
     pub fn inpaint_dilate_shared(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.inpaint_dilate)
+    }
+
+    /// Shared live `mocr_batch_size` setting for the OCR recognizer.
+    pub fn mocr_batch_size_shared(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.mocr_batch_size)
     }
 
     /// Shared live `skip_sfx_inpaint` setting for the inpainter and render worker.
@@ -331,9 +381,16 @@ impl Settings {
         let cache_flag = o.cache_max_mb.map(|_| "--cache-max-mb");
         let public_flag = o.allow_public.then_some("--allow-public");
         let saved_fetch_concurrency = saved.and_then(|f| f.fetch_concurrency);
+        let saved_translate_concurrency = saved.and_then(|f| f.translate_concurrency);
         let saved_job_idle_minutes = saved.and_then(|f| f.job_idle_minutes);
         let threads_flag = o.threads.map(|_| "--threads");
         let saved_threads = saved.and_then(|f| f.threads);
+        let saved_ort_opt_level = saved.and_then(|f| f.ort_opt_level);
+        let saved_ort_cache_optimized = saved.and_then(|f| f.ort_cache_optimized);
+        let saved_ort_parallel_load = saved.and_then(|f| f.ort_parallel_load);
+        let saved_ort_memory_pattern = saved.and_then(|f| f.ort_memory_pattern);
+        let saved_webgpu_graph_capture = saved.and_then(|f| f.webgpu_graph_capture);
+        let saved_webgpu_validation = saved.and_then(|f| f.webgpu_validation);
         let inpaint_flag = if o.no_inpaint {
             Some("--no-inpaint")
         } else if o.inpaint {
@@ -510,6 +567,18 @@ impl Settings {
                         != started.fetch_concurrency,
                 ),
             },
+            translate_concurrency: FieldView {
+                value: started.translate_concurrency,
+                saved: saved_translate_concurrency,
+                default: default.translate_concurrency,
+                flag: None,
+                apply: RESTART,
+                restart_pending: pending(
+                    None,
+                    saved_translate_concurrency.unwrap_or(default.translate_concurrency)
+                        != started.translate_concurrency,
+                ),
+            },
             job_idle_minutes: FieldView {
                 value: started.job_idle_minutes,
                 saved: saved_job_idle_minutes,
@@ -530,6 +599,82 @@ impl Settings {
                 apply: RESTART,
                 restart_pending: pending(threads_flag, saved_threads != started.threads),
             },
+            ort_opt_level: FieldView {
+                value: started.ort_opt_level,
+                saved: saved_ort_opt_level,
+                default: default.ort_opt_level,
+                flag: None,
+                apply: RESTART,
+                restart_pending: pending(
+                    None,
+                    saved_ort_opt_level.unwrap_or(default.ort_opt_level) != started.ort_opt_level,
+                ),
+            },
+            ort_cache_optimized: FieldView {
+                value: started.ort_cache_optimized,
+                saved: saved_ort_cache_optimized,
+                default: default.ort_cache_optimized,
+                flag: None,
+                apply: RESTART,
+                restart_pending: pending(
+                    None,
+                    saved_ort_cache_optimized.unwrap_or(default.ort_cache_optimized)
+                        != started.ort_cache_optimized,
+                ),
+            },
+            ort_parallel_load: FieldView {
+                value: started.ort_parallel_load,
+                saved: saved_ort_parallel_load,
+                default: default.ort_parallel_load,
+                flag: None,
+                apply: RESTART,
+                restart_pending: pending(
+                    None,
+                    saved_ort_parallel_load.unwrap_or(default.ort_parallel_load)
+                        != started.ort_parallel_load,
+                ),
+            },
+            ort_memory_pattern: FieldView {
+                value: started.ort_memory_pattern,
+                saved: saved_ort_memory_pattern,
+                default: default.ort_memory_pattern,
+                flag: None,
+                apply: RESTART,
+                restart_pending: pending(
+                    None,
+                    saved_ort_memory_pattern.unwrap_or(default.ort_memory_pattern)
+                        != started.ort_memory_pattern,
+                ),
+            },
+            webgpu_graph_capture: FieldView {
+                value: started.webgpu_graph_capture,
+                saved: saved_webgpu_graph_capture,
+                default: default.webgpu_graph_capture,
+                flag: None,
+                apply: RESTART,
+                restart_pending: pending(
+                    None,
+                    saved_webgpu_graph_capture.unwrap_or(default.webgpu_graph_capture)
+                        != started.webgpu_graph_capture,
+                ),
+            },
+            webgpu_validation: FieldView {
+                value: started.webgpu_validation,
+                saved: saved_webgpu_validation,
+                default: default.webgpu_validation,
+                flag: None,
+                apply: RESTART,
+                restart_pending: pending(
+                    None,
+                    saved_webgpu_validation.unwrap_or(default.webgpu_validation)
+                        != started.webgpu_validation,
+                ),
+            },
+            mocr_batch_size: live_field(
+                self.mocr_batch_size.load(Ordering::Relaxed),
+                saved.and_then(|f| f.mocr_batch_size),
+                default.mocr_batch_size,
+            ),
             allowed_lrr_servers: FieldView {
                 value: allowed,
                 saved: saved.and_then(|f| f.allowed_lrr_servers.clone()),
@@ -696,8 +841,15 @@ impl Settings {
             || fields.cache_dir.restart_pending
             || fields.inpaint.restart_pending
             || fields.fetch_concurrency.restart_pending
+            || fields.translate_concurrency.restart_pending
             || fields.job_idle_minutes.restart_pending
             || fields.threads.restart_pending
+            || fields.ort_opt_level.restart_pending
+            || fields.ort_cache_optimized.restart_pending
+            || fields.ort_parallel_load.restart_pending
+            || fields.ort_memory_pattern.restart_pending
+            || fields.webgpu_graph_capture.restart_pending
+            || fields.webgpu_validation.restart_pending
             || fields.classifier_model.restart_pending;
         self.restart_pending.store(any_pending, Ordering::Relaxed);
 
@@ -806,6 +958,10 @@ impl Settings {
                 if self.overrides.inpaint_dilate.is_none() {
                     self.inpaint_dilate.store(dilate, Ordering::Relaxed);
                 }
+            }
+            if let Some(batch) = update.mocr_batch_size {
+                changed.push("mocr_batch_size");
+                self.mocr_batch_size.store(batch, Ordering::Relaxed);
             }
             if let Some(skip) = update.skip_sfx_inpaint {
                 changed.push("skip_sfx_inpaint");
@@ -963,8 +1119,21 @@ impl Settings {
                 (update.models_dir.is_some(), "models_dir"),
                 (update.cache_dir.is_some(), "cache_dir"),
                 (update.fetch_concurrency.is_some(), "fetch_concurrency"),
+                (
+                    update.translate_concurrency.is_some(),
+                    "translate_concurrency",
+                ),
                 (update.job_idle_minutes.is_some(), "job_idle_minutes"),
                 (update.threads.is_some(), "threads"),
+                (update.ort_opt_level.is_some(), "ort_opt_level"),
+                (update.ort_cache_optimized.is_some(), "ort_cache_optimized"),
+                (update.ort_parallel_load.is_some(), "ort_parallel_load"),
+                (update.ort_memory_pattern.is_some(), "ort_memory_pattern"),
+                (
+                    update.webgpu_graph_capture.is_some(),
+                    "webgpu_graph_capture",
+                ),
+                (update.webgpu_validation.is_some(), "webgpu_validation"),
                 (update.inpaint.is_some(), "inpaint"),
                 (update.classifier_model.is_some(), "classifier_model"),
             ] {
@@ -1036,8 +1205,16 @@ struct SettingsFields {
     settings_allow_remote: FieldView<bool>,
     settings_allowed_ips: FieldView<Vec<String>>,
     fetch_concurrency: FieldView<usize>,
+    translate_concurrency: FieldView<usize>,
     job_idle_minutes: FieldView<u64>,
     threads: FieldView<Option<usize>>,
+    ort_opt_level: FieldView<OrtOptLevel>,
+    ort_cache_optimized: FieldView<bool>,
+    ort_parallel_load: FieldView<bool>,
+    ort_memory_pattern: FieldView<bool>,
+    webgpu_graph_capture: FieldView<bool>,
+    webgpu_validation: FieldView<WebGpuValidation>,
+    mocr_batch_size: FieldView<usize>,
     allowed_lrr_servers: FieldView<Vec<String>>,
     check_updates: FieldView<bool>,
     render_cache: FieldView<bool>,
@@ -1189,6 +1366,7 @@ mod tests {
         assert_eq!(initial.status.pid, std::process::id());
         assert!(!initial.fields.cache_dir.restart_pending);
         assert!(!initial.fields.fetch_concurrency.restart_pending);
+        assert!(!initial.fields.translate_concurrency.restart_pending);
         assert!(!initial.fields.job_idle_minutes.restart_pending);
         assert!(!initial.fields.threads.restart_pending);
         assert_eq!(initial.fields.threads.value, None);
@@ -1197,6 +1375,7 @@ mod tests {
         let update: SettingsUpdate = serde_json::from_value(serde_json::json!({
             "cache_dir": new_cache,
             "fetch_concurrency": 6,
+            "translate_concurrency": 4,
             "job_idle_minutes": 45,
             "threads": 4
         }))
@@ -1209,6 +1388,7 @@ mod tests {
         assert!(s.has_restart_pending());
         assert!(after.fields.cache_dir.restart_pending);
         assert!(after.fields.fetch_concurrency.restart_pending);
+        assert!(after.fields.translate_concurrency.restart_pending);
         assert!(after.fields.job_idle_minutes.restart_pending);
         assert!(after.fields.threads.restart_pending);
         assert_eq!(after.fields.threads.saved, Some(Some(4)));
@@ -1226,6 +1406,7 @@ mod tests {
         let reset_rest: SettingsUpdate = serde_json::from_value(serde_json::json!({
             "cache_dir": Config::default().cache_dir,
             "fetch_concurrency": Config::default().fetch_concurrency,
+            "translate_concurrency": Config::default().translate_concurrency,
             "job_idle_minutes": Config::default().job_idle_minutes
         }))
         .unwrap();

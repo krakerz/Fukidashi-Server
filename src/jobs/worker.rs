@@ -358,7 +358,7 @@ impl Inner {
         self.with_page_image(source, url, move |img| {
             let start = Instant::now();
             let patches = work(img)?;
-            info!(
+            debug!(
                 page = index,
                 ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
                 patches = patches.len(),

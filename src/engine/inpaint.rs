@@ -146,12 +146,31 @@ impl LamaInpainter {
     /// # Errors
     /// `provider` is the CPU, or the model is missing or does not load.
     pub fn load(models_dir: &Path, provider: Provider, threads: usize) -> Result<Self> {
+        Self::load_with(models_dir, provider, threads, device::OrtTuning::default())
+    }
+
+    /// Opens the model on the GPU provider with explicit [`device::OrtTuning`].
+    ///
+    /// # Errors
+    /// `provider` is the CPU, or the model is missing or does not load.
+    pub fn load_with(
+        models_dir: &Path,
+        provider: Provider,
+        threads: usize,
+        tuning: device::OrtTuning,
+    ) -> Result<Self> {
         if !provider.is_gpu() {
             bail!("inpainting needs a GPU provider, not {provider}");
         }
         let env = device::environment()?;
-        let session = device::open(&env, provider, threads, &models_dir.join(models::LAMA))
-            .context("loading LaMa")?;
+        let session = device::open_with(
+            &env,
+            provider,
+            threads,
+            &models_dir.join(models::LAMA),
+            tuning,
+        )
+        .context("loading LaMa")?;
         Ok(Self {
             session: Mutex::new(session),
             skip_sfx_inpaint: Arc::new(AtomicBool::new(true)),
@@ -413,6 +432,14 @@ const HALO_LUMA_DELTA: f32 = 38.0;
 /// Gentler luma difference for flat light bubbles so faint anti-aliased fringes and specks
 /// are caught without eating into the flat background.
 const FLAT_HALO_LUMA_DELTA: f32 = 22.0;
+/// Largest enclosed unmasked pocket (px) inside thick white-filled SFX strokes to fill.
+const MAX_HOLE_AREA: usize = 4000;
+/// Maximum distance (px) solid-white highlight/halo expansion may grow beyond `core`.
+const WHITE_HALO_MAX_PX: usize = 10;
+/// Minimum luma for a pixel to count as part of a white highlight/halo.
+const WHITE_HALO_LUMA: f32 = 220.0;
+/// Minimum 3x3 neighborhood luma for solid-white halo expansion so screentone gaps are skipped.
+const WHITE_HALO_SOLID_MIN: f32 = 205.0;
 
 /// Expands `core` into connected high-contrast halo pixels (`|luma - bg_median| > HALO_LUMA_DELTA`)
 /// up to [`HALO_MAX_PX`] px outside `core`, using the `8..14 px` outer ring as background.
@@ -488,6 +515,154 @@ fn expand_halo_delta(
             }
         }
         frontier = next;
+    }
+    out
+}
+
+/// Fills enclosed `0` pockets in `mask` up to `max_area` px (e.g. unmasked interiors of
+/// thick white-filled SFX strokes). Pockets touching the crop border are left alone.
+fn fill_small_holes(mask: &GrayImage, max_area: usize) -> GrayImage {
+    let (w, h) = (mask.width(), mask.height());
+    let mut visited = vec![false; (w * h) as usize];
+    let mut out = mask.clone();
+    let mut queue = std::collections::VecDeque::new();
+    let mut comp = Vec::new();
+    for y0 in 0..h {
+        for x0 in 0..w {
+            let idx0 = (y0 * w + x0) as usize;
+            if mask.get_pixel(x0, y0)[0] > 0 || visited[idx0] {
+                continue;
+            }
+            visited[idx0] = true;
+            queue.clear();
+            comp.clear();
+            queue.push_back((x0, y0));
+            let mut touches_border = false;
+            while let Some((x, y)) = queue.pop_front() {
+                comp.push((x, y));
+                if x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                    touches_border = true;
+                }
+                for (nx, ny) in [
+                    (x.wrapping_sub(1), y),
+                    (x + 1, y),
+                    (x, y.wrapping_sub(1)),
+                    (x, y + 1),
+                ] {
+                    if nx >= w || ny >= h {
+                        continue;
+                    }
+                    let nidx = (ny * w + nx) as usize;
+                    if mask.get_pixel(nx, ny)[0] == 0 && !visited[nidx] {
+                        visited[nidx] = true;
+                        queue.push_back((nx, ny));
+                    }
+                }
+            }
+            if !touches_border && comp.len() <= max_area {
+                for &(cx, cy) in &comp {
+                    out.put_pixel(cx, cy, Luma([255]));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Expands `core` into connected solid-white highlights/halos on non-light backgrounds
+/// (dark, textured, or screentone), stopping before halftone dots.
+fn expand_solid_white_halo(crop: &RgbImage, core: &GrayImage, every: &GrayImage) -> GrayImage {
+    let (w, h) = (core.width(), core.height());
+    let outer = dilated(core, HALO_BG_RING.1);
+    let inner = dilated(core, HALO_BG_RING.0);
+    let blocked = dilated(every, 2);
+    let mut bg_lumas = Vec::new();
+    for (x, y, o) in outer.enumerate_pixels() {
+        if o[0] == 0 || inner.get_pixel(x, y)[0] != 0 || blocked.get_pixel(x, y)[0] != 0 {
+            continue;
+        }
+        bg_lumas.push(luma(crop.get_pixel(x, y)));
+    }
+    if bg_lumas.len() < MIN_RING_PIXELS {
+        return core.clone();
+    }
+    let mid = bg_lumas.len() / 2;
+    let (_, &mut bg_median, _) = bg_lumas.select_nth_unstable_by(mid, f32::total_cmp);
+    let light_count = bg_lumas.iter().filter(|&&l| l >= FLAT_LIGHT_MIN).count();
+    // Skip only when the ring is genuinely flat light (>= 90% bright); light screentone
+    // has a bright median too, but dark halftone dots keep the bright share below 90%.
+    if bg_median >= FLAT_LIGHT_MIN && light_count * 10 >= bg_lumas.len() * 9 {
+        return core.clone();
+    }
+
+    let is_solid_white = |x: u32, y: u32| -> bool {
+        if luma(crop.get_pixel(x, y)) < WHITE_HALO_LUMA {
+            return false;
+        }
+        let x0 = x.saturating_sub(1);
+        let y0 = y.saturating_sub(1);
+        let x1 = (x + 1).min(w.saturating_sub(1));
+        let y1 = (y + 1).min(h.saturating_sub(1));
+        for ny in y0..=y1 {
+            for nx in x0..=x1 {
+                if core.get_pixel(nx, ny)[0] == 0
+                    && luma(crop.get_pixel(nx, ny)) < WHITE_HALO_SOLID_MIN
+                {
+                    return false;
+                }
+            }
+        }
+        true
+    };
+
+    let mut out = core.clone();
+    let mut frontier: Vec<(u32, u32)> = core
+        .enumerate_pixels()
+        .filter(|(_, _, p)| p[0] > 0)
+        .map(|(x, y, _)| (x, y))
+        .collect();
+    for _step in 0..WHITE_HALO_MAX_PX {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for &(x, y) in &frontier {
+            let x0 = x.saturating_sub(1);
+            let y0 = y.saturating_sub(1);
+            let x1 = (x + 1).min(w.saturating_sub(1));
+            let y1 = (y + 1).min(h.saturating_sub(1));
+            for ny in y0..=y1 {
+                for nx in x0..=x1 {
+                    if out.get_pixel(nx, ny)[0] == 0 && is_solid_white(nx, ny) {
+                        out.put_pixel(nx, ny, Luma([255]));
+                        next.push((nx, ny));
+                    }
+                }
+            }
+        }
+        frontier = next;
+    }
+    // Catch the 1 px outer anti-aliased edge of the white highlight.
+    let mut fringe = Vec::new();
+    for (x, y, p) in out.enumerate_pixels() {
+        if p[0] == 0 {
+            continue;
+        }
+        let x0 = x.saturating_sub(1);
+        let y0 = y.saturating_sub(1);
+        let x1 = (x + 1).min(w.saturating_sub(1));
+        let y1 = (y + 1).min(h.saturating_sub(1));
+        for ny in y0..=y1 {
+            for nx in x0..=x1 {
+                if out.get_pixel(nx, ny)[0] == 0 && luma(crop.get_pixel(nx, ny)) >= WHITE_HALO_LUMA
+                {
+                    fringe.push((nx, ny));
+                }
+            }
+        }
+    }
+    for (fx, fy) in fringe {
+        out.put_pixel(fx, fy, Luma([255]));
     }
     out
 }
@@ -572,7 +747,9 @@ fn inpaint_region(
     let crop = imageops::crop_imm(page, win.x, win.y, win.s, win.s).to_image();
     let mut core = dilated_preserving_borders(&crop, &mine, extra_dilate);
     if needs_patch(page, own, all, extra_dilate) {
+        core = fill_small_holes(&core, MAX_HOLE_AREA);
         core = expand_halo(&crop, &core, &every);
+        core = expand_solid_white_halo(&crop, &core, &every);
     }
     let mut every_dilated = dilated_preserving_borders(&crop, &every, extra_dilate);
     for (x, y, p) in core.enumerate_pixels() {
@@ -1488,5 +1665,54 @@ mod tests {
         assert_eq!(page.get_pixel(25, 25), &Rgb([250, 250, 250]));
         // Region 2's stripes are untouched.
         assert_eq!(page.get_pixel(124, 30), &Rgb([40, 40, 40]));
+    }
+
+    #[test]
+    fn fill_small_holes_closes_enclosed_pocket_without_touching_border() {
+        let mut mask = GrayImage::new(30, 30);
+        // Hollow square 6..24 with a 4x4 interior hole at 13..17
+        for y in 6..24 {
+            for x in 6..24 {
+                if !(13..17).contains(&x) || !(13..17).contains(&y) {
+                    mask.put_pixel(x, y, Luma([255]));
+                }
+            }
+        }
+        let filled = fill_small_holes(&mask, MAX_HOLE_AREA);
+        assert_eq!(filled.get_pixel(15, 15)[0], 255);
+        assert_eq!(filled.get_pixel(0, 0)[0], 0);
+    }
+
+    #[test]
+    fn expand_solid_white_halo_masks_white_outline_on_screentone_without_leaking() {
+        let w = 80;
+        let h = 80;
+        // Screentone background: alternating dark dots every 4 px
+        let mut crop = RgbImage::from_pixel(w, h, Rgb([250, 250, 250]));
+        for y in 0..h {
+            for x in 0..w {
+                if (x + y) % 3 == 0 {
+                    crop.put_pixel(x, y, Rgb([40, 40, 40]));
+                }
+            }
+        }
+        // Solid white halo (25..55, 25..55) around black glyph core (33..47, 33..47)
+        for y in 27..53 {
+            for x in 27..53 {
+                crop.put_pixel(x, y, Rgb([255, 255, 255]));
+            }
+        }
+        let mut core = GrayImage::new(w, h);
+        for y in 33..47 {
+            for x in 33..47 {
+                crop.put_pixel(x, y, Rgb([10, 10, 10]));
+                core.put_pixel(x, y, Luma([255]));
+            }
+        }
+        let out = expand_solid_white_halo(&crop, &core, &core);
+        // White halo pixels (e.g. 29, 29) are masked
+        assert_eq!(out.get_pixel(29, 29)[0], 255);
+        // Screentone pixels outside the halo (e.g. 10, 10) are not leaked into
+        assert_eq!(out.get_pixel(10, 10)[0], 0);
     }
 }

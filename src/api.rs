@@ -13,7 +13,7 @@ use axum::{Json, Router, middleware};
 use serde::{Deserialize, Deserializer, Serialize};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::trace::{DefaultOnResponse, TraceLayer};
-use tracing::{Level, info_span};
+use tracing::{Level, debug_span};
 
 use crate::engine::inpaint::{INPAINT_VERSION, Patch};
 use crate::engine::mask::Mask;
@@ -196,9 +196,9 @@ pub fn router(state: AppState) -> Router {
     let trace = TraceLayer::new_for_http()
         // Method and path only: query strings are never logged.
         .make_span_with(|req: &axum::http::Request<_>| {
-            info_span!("http", method = %req.method(), path = %req.uri().path())
+            debug_span!("http", method = %req.method(), path = %req.uri().path())
         })
-        .on_response(DefaultOnResponse::new().level(Level::INFO));
+        .on_response(DefaultOnResponse::new().level(Level::DEBUG));
     let ocr_routes = Router::new()
         .route("/", get(landing))
         .route("/v1/health", get(health))

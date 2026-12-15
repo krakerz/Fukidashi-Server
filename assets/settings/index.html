@@ -278,6 +278,118 @@
                 <p class="hint">Optional path to region-classifier.onnx; blank uses auto-detect.</p>
                 <p class="note" id="note-classifier_model"></p>
               </div>
+
+              <div class="field" id="field-mocr_batch_size">
+                <div class="field-head">
+                  <label for="mocr_batch_size">OCR encoder batch size</label>
+                </div>
+                <input type="number" id="mocr_batch_size" min="1" max="16" step="1" inputmode="numeric">
+                <p class="hint">manga-ocr crops encoded per GPU batch (1–16).</p>
+                <p class="note" id="note-mocr_batch_size"></p>
+              </div>
+
+              <div class="field" id="field-ort_opt_level">
+                <div class="field-head">
+                  <label for="ort_opt_level">ORT graph optimization</label>
+                  <span class="badge restart" id="badge-ort_opt_level" hidden></span>
+                </div>
+                <div class="select-wrap">
+                  <select id="ort_opt_level">
+                    <option value="all">all</option>
+                    <option value="level3">level3</option>
+                    <option value="level2">level2</option>
+                    <option value="level1">level1</option>
+                    <option value="disable">disable</option>
+                  </select>
+                  <svg class="ico-sm select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </div>
+                <p class="note" id="note-ort_opt_level"></p>
+              </div>
+
+              <div class="field" id="field-webgpu_validation">
+                <div class="field-head">
+                  <label for="webgpu_validation">WebGPU validation mode</label>
+                  <span class="badge restart" id="badge-webgpu_validation" hidden></span>
+                </div>
+                <div class="select-wrap">
+                  <select id="webgpu_validation">
+                    <option value="disabled">disabled</option>
+                    <option value="wgpu_only">wgpu_only</option>
+                    <option value="basic">basic</option>
+                    <option value="full">full</option>
+                  </select>
+                  <svg class="ico-sm select-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+                </div>
+                <p class="note" id="note-webgpu_validation"></p>
+              </div>
+
+              <div class="field field-toggle" id="field-ort_cache_optimized">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="ort_cache_optimized">Cache optimized ONNX models</label>
+                      <span class="badge restart" id="badge-ort_cache_optimized" hidden></span>
+                    </div>
+                    <p class="hint">Store optimized graphs under models/.ort-cache for faster restarts.</p>
+                  </div>
+                  <label class="switch" aria-label="Cache optimized ONNX models">
+                    <input type="checkbox" id="ort_cache_optimized" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-ort_cache_optimized"></p>
+              </div>
+
+              <div class="field field-toggle" id="field-ort_parallel_load">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="ort_parallel_load">Parallel ONNX model loading</label>
+                      <span class="badge restart" id="badge-ort_parallel_load" hidden></span>
+                    </div>
+                    <p class="hint">Load independent ONNX sessions concurrently at startup.</p>
+                  </div>
+                  <label class="switch" aria-label="Parallel ONNX model loading">
+                    <input type="checkbox" id="ort_parallel_load" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-ort_parallel_load"></p>
+              </div>
+
+              <div class="field field-toggle" id="field-ort_memory_pattern">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="ort_memory_pattern">ORT memory pattern</label>
+                      <span class="badge restart" id="badge-ort_memory_pattern" hidden></span>
+                    </div>
+                    <p class="hint">Reuse planned tensor buffers across runs.</p>
+                  </div>
+                  <label class="switch" aria-label="ORT memory pattern">
+                    <input type="checkbox" id="ort_memory_pattern" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-ort_memory_pattern"></p>
+              </div>
+
+              <div class="field field-toggle" id="field-webgpu_graph_capture">
+                <div class="toggle-row">
+                  <div class="toggle-copy">
+                    <div class="field-head">
+                      <label for="webgpu_graph_capture">WebGPU graph capture</label>
+                      <span class="badge restart" id="badge-webgpu_graph_capture" hidden></span>
+                    </div>
+                    <p class="hint">Experimental WebGPU EP command graph capture.</p>
+                  </div>
+                  <label class="switch" aria-label="WebGPU graph capture">
+                    <input type="checkbox" id="webgpu_graph_capture" role="switch">
+                    <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+                  </label>
+                </div>
+                <p class="note" id="note-webgpu_graph_capture"></p>
+              </div>
             </div>
           </section>
 
@@ -452,6 +564,16 @@
                 <input type="number" id="render_ahead" min="0" max="10" step="1" inputmode="numeric">
                 <p class="hint">Pre-render next pages (0–10).</p>
                 <p class="note" id="note-render_ahead"></p>
+              </div>
+
+              <div class="field" id="field-translate_concurrency">
+                <div class="field-head">
+                  <label for="translate_concurrency">Translation concurrency</label>
+                  <span class="badge restart" id="badge-translate_concurrency" hidden></span>
+                </div>
+                <input type="number" id="translate_concurrency" min="1" max="32" step="1" inputmode="numeric">
+                <p class="hint">Concurrent page translations (1–32).</p>
+                <p class="note" id="note-translate_concurrency"></p>
               </div>
 
               <div class="field" id="field-translate_backend">

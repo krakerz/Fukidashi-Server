@@ -54,7 +54,10 @@ fn looks_untranslated_ja(source: &str, translated: &str) -> bool {
         return true;
     }
     let src = source.trim();
-    tr == src && !src.is_ascii()
+    let has_ja_letters = src
+        .chars()
+        .any(|c| ('\u{3040}'..='\u{30ff}').contains(&c) || ('\u{4e00}'..='\u{9fff}').contains(&c));
+    tr == src && has_ja_letters
 }
 
 impl OpenaiTranslator {

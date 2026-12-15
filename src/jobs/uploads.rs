@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use sha2::{Digest, Sha256};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use super::render::{FocusGuard, client_texts, compose_page_with_behavior, target_lang};
 use super::types::{
@@ -478,7 +478,7 @@ impl Inner {
                 })
         })
         .await?;
-        info!(
+        debug!(
             ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX),
             patches = patches.len(),
             "upload cleaned"

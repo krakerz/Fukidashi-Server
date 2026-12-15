@@ -158,9 +158,18 @@ impl OnnxRegionClassifier {
     /// # Errors
     /// The model file is missing or no execution provider can open it.
     pub fn load(path: &Path, device: Device) -> Result<Self> {
+        Self::load_with(path, device, device::OrtTuning::default())
+    }
+
+    /// Loads the ONNX classifier model from `path` on `device` with explicit [`device::OrtTuning`].
+    ///
+    /// # Errors
+    /// The model file is missing or no execution provider can open it.
+    pub fn load_with(path: &Path, device: Device, tuning: device::OrtTuning) -> Result<Self> {
         let env = device::environment()?;
-        let (session, _provider) = device::open_first(&env, device, default_threads(), path)
-            .with_context(|| format!("loading region classifier {}", path.display()))?;
+        let (session, _provider) =
+            device::open_first_with(&env, device, default_threads(), path, tuning)
+                .with_context(|| format!("loading region classifier {}", path.display()))?;
         Ok(Self {
             session: Mutex::new(session),
             min_conf: DEFAULT_MIN_CONF,
