@@ -11,6 +11,7 @@ use toml_edit::{Array, DocumentMut, Item, Table};
 use crate::api::ApiError;
 use crate::config::{Config, Device, FileConfig, normalize_lrr_list};
 use crate::engine::classify::{RegionRole, RegionStyle};
+use crate::engine::device::{OrtOptLevel, WebGpuValidation};
 use crate::engine::inpaint::MAX_EXTRA_DILATE;
 use crate::fs_util;
 use crate::jobs::MAX_RENDER_AHEAD;
@@ -24,8 +25,12 @@ use crate::translate::{BackendKind, PromptStyle, Secret, lang};
 const MAX_CACHE_MB: u64 = 1_048_576;
 /// Largest accepted `threads` override.
 const MAX_THREADS: usize = 256;
+/// Largest accepted `mocr_batch_size`.
+const MAX_MOCR_BATCH_SIZE: usize = 16;
 /// Largest accepted `fetch_concurrency`.
 const MAX_FETCH_CONCURRENCY: usize = 32;
+/// Largest accepted `translate_concurrency`.
+const MAX_TRANSLATE_CONCURRENCY: usize = 32;
 /// Largest accepted `job_idle_minutes` (24 hours).
 const MAX_JOB_IDLE_MINUTES: u64 = 1_440;
 
@@ -54,8 +59,16 @@ pub(super) struct SettingsUpdate {
     pub(super) settings_allow_remote: Option<bool>,
     pub(super) settings_allowed_ips: Option<Vec<String>>,
     pub(super) fetch_concurrency: Option<usize>,
+    pub(super) translate_concurrency: Option<usize>,
     pub(super) job_idle_minutes: Option<u64>,
     pub(super) threads: Option<usize>,
+    pub(super) ort_opt_level: Option<OrtOptLevel>,
+    pub(super) ort_cache_optimized: Option<bool>,
+    pub(super) ort_parallel_load: Option<bool>,
+    pub(super) ort_memory_pattern: Option<bool>,
+    pub(super) webgpu_graph_capture: Option<bool>,
+    pub(super) webgpu_validation: Option<WebGpuValidation>,
+    pub(super) mocr_batch_size: Option<usize>,
     pub(super) allowed_lrr_servers: Option<Vec<String>>,
     pub(super) inpaint: Option<bool>,
     pub(super) inpaint_dilate: Option<usize>,
@@ -178,6 +191,11 @@ impl SettingsUpdate {
         {
             bail!("fetch_concurrency must be between 1 and {MAX_FETCH_CONCURRENCY}");
         }
+        if let Some(concurrency) = self.translate_concurrency
+            && !(1..=MAX_TRANSLATE_CONCURRENCY).contains(&concurrency)
+        {
+            bail!("translate_concurrency must be between 1 and {MAX_TRANSLATE_CONCURRENCY}");
+        }
         if let Some(minutes) = self.job_idle_minutes
             && !(1..=MAX_JOB_IDLE_MINUTES).contains(&minutes)
         {
@@ -187,6 +205,11 @@ impl SettingsUpdate {
             && threads > MAX_THREADS
         {
             bail!("threads must be between 0 (auto) and {MAX_THREADS}");
+        }
+        if let Some(batch) = self.mocr_batch_size
+            && !(1..=MAX_MOCR_BATCH_SIZE).contains(&batch)
+        {
+            bail!("mocr_batch_size must be between 1 and {MAX_MOCR_BATCH_SIZE}");
         }
         if let Some(list) = &self.allowed_lrr_servers {
             self.allowed_lrr_servers = Some(normalize_lrr_list(list)?);
@@ -423,6 +446,9 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(v) = update.fetch_concurrency {
         doc["fetch_concurrency"] = toml_edit::value(i64::try_from(v)?);
     }
+    if let Some(v) = update.translate_concurrency {
+        doc["translate_concurrency"] = toml_edit::value(i64::try_from(v)?);
+    }
     if let Some(v) = update.job_idle_minutes {
         doc["job_idle_minutes"] = toml_edit::value(i64::try_from(v)?);
     }
@@ -432,6 +458,27 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
         } else {
             doc["threads"] = toml_edit::value(i64::try_from(v)?);
         }
+    }
+    if let Some(v) = update.ort_opt_level {
+        doc["ort_opt_level"] = toml_edit::value(v.as_str());
+    }
+    if let Some(v) = update.ort_cache_optimized {
+        doc["ort_cache_optimized"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.ort_parallel_load {
+        doc["ort_parallel_load"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.ort_memory_pattern {
+        doc["ort_memory_pattern"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.webgpu_graph_capture {
+        doc["webgpu_graph_capture"] = toml_edit::value(v);
+    }
+    if let Some(v) = update.webgpu_validation {
+        doc["webgpu_validation"] = toml_edit::value(v.as_str());
+    }
+    if let Some(v) = update.mocr_batch_size {
+        doc["mocr_batch_size"] = toml_edit::value(i64::try_from(v)?);
     }
     if let Some(v) = update.inpaint {
         doc["inpaint"] = toml_edit::value(v);
@@ -623,12 +670,22 @@ mod tests {
         u.fetch_concurrency = Some(MAX_FETCH_CONCURRENCY + 1);
         assert!(u.validate().is_err());
         let mut u = update();
+        u.translate_concurrency = Some(0);
+        assert!(u.validate().is_err());
+        u.translate_concurrency = Some(MAX_TRANSLATE_CONCURRENCY + 1);
+        assert!(u.validate().is_err());
+        let mut u = update();
         u.job_idle_minutes = Some(0);
         assert!(u.validate().is_err());
         u.job_idle_minutes = Some(MAX_JOB_IDLE_MINUTES + 1);
         assert!(u.validate().is_err());
         let mut u = update();
         u.threads = Some(MAX_THREADS + 1);
+        assert!(u.validate().is_err());
+        let mut u = update();
+        u.mocr_batch_size = Some(0);
+        assert!(u.validate().is_err());
+        u.mocr_batch_size = Some(MAX_MOCR_BATCH_SIZE + 1);
         assert!(u.validate().is_err());
         let mut u = update();
         u.split_waist_ratio = Some(0.1);

@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+## [0.18.0] — 2026-12-15
+
+### Added
+- `translate_concurrency` setting (`1–32`, default `2`) in `config.toml` and `/settings` to control concurrent page translations.
+- ONNX Runtime and WebGPU tuning settings (`ort_opt_level`, `ort_cache_optimized`, `ort_parallel_load`, `ort_memory_pattern`, `webgpu_graph_capture`, `webgpu_validation`, `mocr_batch_size`) in `config.toml` and `/settings`, with parallel session loading and batched `manga-ocr` encoding.
+
+### Changed
+- Routine HTTP request logs, per-session execution provider registration logs, and intermediate clean-patch logs now emit at `debug` level instead of `info`.
+
+### Fixed
+- Inpainting now closes enclosed pockets inside white-filled SFX strokes and expands into solid white text halos on dark or screentone backgrounds.
+- Numbered translation parsing now accepts unprefixed replies for single-segment requests, and punctuation-only segments are no longer rejected as untranslated Japanese.
+
 ## [0.17.2] — 2026-12-15
 
 ### Fixed

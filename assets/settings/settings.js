@@ -4,6 +4,13 @@ const BASE_KEYS = [
   'listen',
   'device',
   'threads',
+  'ort_opt_level',
+  'ort_cache_optimized',
+  'ort_parallel_load',
+  'ort_memory_pattern',
+  'webgpu_graph_capture',
+  'webgpu_validation',
+  'mocr_batch_size',
   'models_dir',
   'classifier_model',
   'cache_dir',
@@ -17,6 +24,7 @@ const BASE_KEYS = [
   'settings_allow_remote',
   'settings_allowed_ips',
   'fetch_concurrency',
+  'translate_concurrency',
   'allowed_lrr_servers',
   'check_updates',
   'render_cache',
@@ -121,6 +129,10 @@ function readInput(key) {
   switch (key) {
     case 'allow_public':
     case 'settings_allow_remote':
+    case 'ort_cache_optimized':
+    case 'ort_parallel_load':
+    case 'ort_memory_pattern':
+    case 'webgpu_graph_capture':
     case 'inpaint':
     case 'skip_sfx_inpaint':
     case 'flat_bubble_cleanup':
@@ -138,8 +150,10 @@ function readInput(key) {
     case 'inpaint_dilate':
     case 'cache_max_mb':
     case 'fetch_concurrency':
+    case 'translate_concurrency':
     case 'job_idle_minutes':
     case 'render_ahead':
+    case 'mocr_batch_size':
     case 'bubble_color_tolerance':
     case 'bubble_seal_gap':
     case 'bubble_border_inset':
@@ -168,6 +182,10 @@ function writeInput(key, value) {
   switch (key) {
     case 'allow_public':
     case 'settings_allow_remote':
+    case 'ort_cache_optimized':
+    case 'ort_parallel_load':
+    case 'ort_memory_pattern':
+    case 'webgpu_graph_capture':
     case 'inpaint':
     case 'skip_sfx_inpaint':
     case 'flat_bubble_cleanup':
@@ -925,6 +943,12 @@ function validateChanges(changes) {
   }
   if ('fetch_concurrency' in changes && (!Number.isInteger(changes.fetch_concurrency) || changes.fetch_concurrency < 1 || changes.fetch_concurrency > 32)) {
     return ['fetch_concurrency', 'Fetch concurrency must be a whole number from 1 to 32.'];
+  }
+  if ('translate_concurrency' in changes && (!Number.isInteger(changes.translate_concurrency) || changes.translate_concurrency < 1 || changes.translate_concurrency > 32)) {
+    return ['translate_concurrency', 'Translation concurrency must be a whole number from 1 to 32.'];
+  }
+  if ('mocr_batch_size' in changes && (!Number.isInteger(changes.mocr_batch_size) || changes.mocr_batch_size < 1 || changes.mocr_batch_size > 16)) {
+    return ['mocr_batch_size', 'OCR encoder batch size must be a whole number from 1 to 16.'];
   }
   if ('job_idle_minutes' in changes && (!Number.isInteger(changes.job_idle_minutes) || changes.job_idle_minutes < 1 || changes.job_idle_minutes > 1440)) {
     return ['job_idle_minutes', 'Job idle timeout must be a whole number from 1 to 1440 minutes.'];

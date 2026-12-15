@@ -168,7 +168,7 @@ Settings load in order: built-in defaults → `config.toml` → CLI flags. Defau
 - **Applied immediately:** `cache_max_mb`, `allow_public`, `allowed_lrr_servers`, `skip_sfx_inpaint`, translation defaults, and layout tuning keys.
 - **Require restart:** `listen`, `device`, `models_dir`, `inpaint`, `inpaint_dilate`, `classifier_model` (the page marks these and shows a **Restart server** banner button when saved).
 
-Core `config.toml` keys: `listen`, `device`, `models_dir`, `cache_dir`, `cache_max_mb`, `allow_public`, `fetch_concurrency`, `job_idle_minutes`, `threads`, `inpaint`, `inpaint_dilate`, `classifier_model`, `skip_sfx_inpaint`, `check_updates`, `allowed_lrr_servers` (list of allowed LANraragi base URLs; empty = any). See [Translated pages](#translated-pages) for translation and layout keys.
+Core `config.toml` keys: `listen`, `device`, `models_dir`, `cache_dir`, `cache_max_mb`, `allow_public`, `fetch_concurrency`, `translate_concurrency`, `job_idle_minutes`, `threads`, `ort_opt_level`, `ort_cache_optimized`, `ort_parallel_load`, `ort_memory_pattern`, `webgpu_graph_capture`, `webgpu_validation`, `mocr_batch_size`, `inpaint`, `inpaint_dilate`, `classifier_model`, `skip_sfx_inpaint`, `check_updates`, `allowed_lrr_servers` (list of allowed LANraragi base URLs; empty = any). See [Translated pages](#translated-pages) for translation and layout keys.
 
 ### Logs
 
@@ -198,6 +198,13 @@ Enable and start with `systemctl --user enable --now fukidashi-server`.
 `--device auto` tries, in order: WebGPU (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS), DirectML on Windows, then CPU. Providers that fail to initialize are skipped with a warning (passing `--device webgpu` explicitly fails instead). `GET /v1/health` reports the active provider.
 
 Measured on an AMD RX 9070 XT (Linux, Vulkan/RADV): ~0.4–0.9 s per page; CPU (16 threads): ~1.3 s per page.
+
+### Concurrency and parallelism
+
+- **Page fetching:** `fetch_concurrency` downloads up to `3` pages in parallel from LANraragi by default (`1–32` in `config.toml` or `/settings`).
+- **OCR & inpainting:** ONNX inference (`comic-text-detector`, `manga-ocr`, `detector-v4-s_int8`, and `lama-manga`) runs **1 page at a time** behind a lock so GPU sessions stay contention-free.
+- **Translation:** `translate_concurrency` translates up to `2` pages concurrently by default (`1–32` in `config.toml` or `/settings`); within an `openai` page translation, all bubbles are sent as one batch first, with up to **2 concurrent** per-segment fallback requests if any bubbles are missed.
+- **Render-ahead:** Up to `render_ahead` upcoming pages (`3` by default, max `10`, `0` = off) are cleaned, translated, and typeset **1 page at a time** in the background, pausing whenever a foreground reader request is waiting.
 
 ### Inpainting
 
@@ -305,12 +312,15 @@ Open a book with an optional `render` object (omitted fields fall back to `confi
 }
 ```
 
-- `kind` is `google_web`, `bing_web`, `deepl_web`, or `openai` (`prompt_style`: `plamo` or `chat_json`). Unknown fields inside `render` are rejected. Omitting `text_color` uses the original ink colour.
+- `kind` is `google_web`, `bing_web`, `deepl_web`, or `openai` (`prompt_style`: `plamo`, `gemma`, `index`, or `chat_json`; auto-detected from the model name when omitted). Unknown fields inside `render` are rejected. Omitting `text_color` uses the original ink colour.
 - Re-opening a book without `render` keeps its profile; an object replaces it; `"render": null` removes it.
 - Rendering requires inpainting (`404 render_unavailable` otherwise). Translated texts and rendered images are cached separately so style changes re-render without re-translating.
 - `render_ahead` (default `3`, max `10`, `0` = off) renders upcoming pages at low priority while no reader request is waiting.
 - Built-in fonts: Comic Neue (default) and Noto Sans (SIL OFL 1.1, licences in `assets/fonts/`). CJK and Thai targets download Noto Sans CJK / Thai on first use into `<models_dir>/fonts/` (returning `202` until ready, or `502 font_unavailable` on download failure).
-- **Translation config keys:** `render_cache` (`true`), `translate_backend` (`google_web`), `translate_target` (`en`), `openai_base_url`, `openai_model`, `openai_api_key`, `allow_client_translator` (`true`), `render_ahead` (`3`).
+- **Translation config keys:** `render_cache` (`true`), `translate_backend` (`google_web`), `translate_target` (`en`), `translate_concurrency` (`2`), `openai_base_url`, `openai_model`, `openai_prompt_style`, `openai_api_key`, `allow_client_translator` (`true`), `render_ahead` (`3`).
+- **Recommended local translation models** (for `kind = "openai"` via LM Studio, `llama.cpp`, etc.):
+  - [`pfnet/plamo-3-translate-2b-GGUF`](https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF) — uses `prompt_style = "plamo"` (auto-detected when the model name contains `plamo`).
+  - [`17slever17/translate-gemma-4-sub-e2b-GGUF`](https://huggingface.co/17slever17/translate-gemma-4-sub-e2b-GGUF) — uses `prompt_style = "gemma"` (auto-detected when the model name contains `gemma`).
 - **Layout tuning keys (floats unless noted):** `split_bubbles` (`true`), `split_waist_ratio` (`0.75`, `0.40–0.90`), `split_min_lobe` (`0.25`, `0.10–0.45`), `bubble_color_tolerance` (`26`, `8–60`, int), `bubble_seal_gap` (`1`, `0–3`, int), `bubble_border_inset` (`4`, `0–16`, int), `bubble_leak_area_max` (`14.0`, `4.0–40.0`), `bubble_outside_min` (`0.15`, `0.0–1.0`), `room_max_aspect` (`0.75`, `0.30–1.50`), `room_clean` (`0.97`, `0.80–1.00`), `text_padding` (`0.06`, `0.0–0.20`), `text_vertical_min_aspect` (`0.75`, `0.30–1.50`), `text_art_grow` (`0.10`, `0.0–0.50`), `text_bubble_grow_limit` (`1.3`, `1.0–2.0`), `text_art_max_factor` (`1.6`, `1.0–3.0`).
 
 ### Single images

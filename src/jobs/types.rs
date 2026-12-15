@@ -25,6 +25,8 @@ pub const MAX_RENDER_AHEAD: usize = 10;
 pub struct JobsConfig {
     /// Pages downloaded ahead of the one being read.
     pub fetch_concurrency: usize,
+    /// Pages translated at the same time.
+    pub translate_concurrency: usize,
     /// A job nobody touched for this long is dropped.
     pub idle: std::time::Duration,
     /// Live jobs; the least recently touched one is evicted beyond this.
@@ -47,6 +49,7 @@ impl Default for JobsConfig {
     fn default() -> Self {
         Self {
             fetch_concurrency: 3,
+            translate_concurrency: 2,
             idle: std::time::Duration::from_secs(30 * 60),
             max_jobs: 4,
             inpaint_dilate: Arc::new(AtomicUsize::new(DEFAULT_EXTRA_DILATE)),

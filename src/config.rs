@@ -11,6 +11,7 @@ use directories::ProjectDirs;
 use serde::Deserialize;
 
 use crate::engine::classify::{RegionRole, RegionStyle};
+use crate::engine::device::{OrtOptLevel, OrtTuning, WebGpuValidation};
 use crate::engine::inpaint::{DEFAULT_EXTRA_DILATE, MAX_EXTRA_DILATE};
 use crate::jobs::{DEFAULT_RENDER_AHEAD, MAX_RENDER_AHEAD};
 use crate::layout::LayoutTuning;
@@ -87,10 +88,26 @@ pub struct Config {
     pub settings_allowed_ips: Vec<String>,
     /// Pages downloaded from LANraragi at the same time.
     pub fetch_concurrency: usize,
+    /// Pages translated at the same time.
+    pub translate_concurrency: usize,
     /// Minutes without a request before a book job is dropped.
     pub job_idle_minutes: u64,
     /// Intra-op threads of the CPU EP; `None` = half the logical CPUs.
     pub threads: Option<usize>,
+    /// ONNX Runtime graph optimization level.
+    pub ort_opt_level: OrtOptLevel,
+    /// Cache ORT-optimized ONNX graphs on disk for faster restarts.
+    pub ort_cache_optimized: bool,
+    /// Load independent ONNX sessions concurrently at startup.
+    pub ort_parallel_load: bool,
+    /// Enable ORT memory pattern optimization.
+    pub ort_memory_pattern: bool,
+    /// Enable WebGPU EP graph capture (experimental; best with static-shape models).
+    pub webgpu_graph_capture: bool,
+    /// WebGPU EP validation mode.
+    pub webgpu_validation: WebGpuValidation,
+    /// Batch size for `manga-ocr` encoder crops (1–16).
+    pub mocr_batch_size: usize,
     /// Normalised LANraragi base URLs books may come from; empty = any.
     pub allowed_lrr_servers: Vec<String>,
     /// Erase text over textured backgrounds (LaMa model, GPU only).
@@ -147,8 +164,16 @@ impl Default for Config {
             settings_allow_remote: false,
             settings_allowed_ips: Vec::new(),
             fetch_concurrency: 3,
+            translate_concurrency: 2,
             job_idle_minutes: 30,
             threads: None,
+            ort_opt_level: OrtOptLevel::All,
+            ort_cache_optimized: true,
+            ort_parallel_load: true,
+            ort_memory_pattern: true,
+            webgpu_graph_capture: false,
+            webgpu_validation: WebGpuValidation::Disabled,
+            mocr_batch_size: 4,
             allowed_lrr_servers: Vec::new(),
             inpaint: true,
             inpaint_dilate: DEFAULT_EXTRA_DILATE,
@@ -185,8 +210,16 @@ pub struct FileConfig {
     pub(crate) settings_allow_remote: Option<bool>,
     pub(crate) settings_allowed_ips: Option<Vec<String>>,
     pub(crate) fetch_concurrency: Option<usize>,
+    pub(crate) translate_concurrency: Option<usize>,
     pub(crate) job_idle_minutes: Option<u64>,
     pub(crate) threads: Option<usize>,
+    pub(crate) ort_opt_level: Option<OrtOptLevel>,
+    pub(crate) ort_cache_optimized: Option<bool>,
+    pub(crate) ort_parallel_load: Option<bool>,
+    pub(crate) ort_memory_pattern: Option<bool>,
+    pub(crate) webgpu_graph_capture: Option<bool>,
+    pub(crate) webgpu_validation: Option<WebGpuValidation>,
+    pub(crate) mocr_batch_size: Option<usize>,
     pub(crate) allowed_lrr_servers: Option<Vec<String>>,
     pub(crate) inpaint: Option<bool>,
     pub(crate) inpaint_dilate: Option<usize>,
@@ -354,6 +387,19 @@ pub struct Overrides {
 }
 
 impl Config {
+    /// Returns the ONNX Runtime session/provider tuning from this config.
+    #[must_use]
+    pub fn ort_tuning(&self) -> OrtTuning {
+        OrtTuning {
+            opt_level: self.ort_opt_level,
+            cache_optimized: self.ort_cache_optimized,
+            parallel_load: self.ort_parallel_load,
+            memory_pattern: self.ort_memory_pattern,
+            webgpu_graph_capture: self.webgpu_graph_capture,
+            webgpu_validation: self.webgpu_validation,
+        }
+    }
+
     /// Default location of `config.toml`.
     pub fn default_file() -> Option<PathBuf> {
         ProjectDirs::from("", "", "fukidashi-server").map(|d| d.config_dir().join("config.toml"))
@@ -374,6 +420,8 @@ impl Config {
         }
         config.apply_overrides(overrides);
         config.fetch_concurrency = config.fetch_concurrency.max(1);
+        config.translate_concurrency = config.translate_concurrency.max(1);
+        config.mocr_batch_size = config.mocr_batch_size.clamp(1, 16);
         config.inpaint_dilate = config.inpaint_dilate.min(MAX_EXTRA_DILATE);
         config.render_ahead = config.render_ahead.min(MAX_RENDER_AHEAD);
         Ok(config)
@@ -401,8 +449,18 @@ impl Config {
             self.settings_allowed_ips = normalize_ip_whitelist(&list)?;
         }
         self.fetch_concurrency = f.fetch_concurrency.unwrap_or(self.fetch_concurrency);
+        self.translate_concurrency = f
+            .translate_concurrency
+            .unwrap_or(self.translate_concurrency);
         self.job_idle_minutes = f.job_idle_minutes.unwrap_or(self.job_idle_minutes);
         self.threads = f.threads.or(self.threads);
+        self.ort_opt_level = f.ort_opt_level.unwrap_or(self.ort_opt_level);
+        self.ort_cache_optimized = f.ort_cache_optimized.unwrap_or(self.ort_cache_optimized);
+        self.ort_parallel_load = f.ort_parallel_load.unwrap_or(self.ort_parallel_load);
+        self.ort_memory_pattern = f.ort_memory_pattern.unwrap_or(self.ort_memory_pattern);
+        self.webgpu_graph_capture = f.webgpu_graph_capture.unwrap_or(self.webgpu_graph_capture);
+        self.webgpu_validation = f.webgpu_validation.unwrap_or(self.webgpu_validation);
+        self.mocr_batch_size = f.mocr_batch_size.unwrap_or(self.mocr_batch_size);
         self.inpaint = f.inpaint.unwrap_or(self.inpaint);
         self.inpaint_dilate = f.inpaint_dilate.unwrap_or(self.inpaint_dilate);
         self.classifier_model = f.classifier_model.or_else(|| self.classifier_model.take());

@@ -13,6 +13,7 @@ pub mod recognizer;
 pub mod text;
 
 use std::path::Path;
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -177,16 +178,37 @@ impl Pipeline {
         threads: usize,
         beams: usize,
     ) -> Result<(Self, Provider)> {
+        Self::load_with(
+            models_dir,
+            device,
+            threads,
+            beams,
+            device::OrtTuning::default(),
+            Arc::new(AtomicUsize::new(1)),
+        )
+    }
+
+    /// Loads the models with explicit [`device::OrtTuning`] and `manga-ocr` encoder batch size.
+    ///
+    /// # Errors
+    /// A model file is missing or no execution provider works.
+    pub fn load_with(
+        models_dir: &Path,
+        device: Device,
+        threads: usize,
+        beams: usize,
+        tuning: device::OrtTuning,
+        mocr_batch_size: Arc<AtomicUsize>,
+    ) -> Result<(Self, Provider)> {
         let env = device::environment()?;
         let (det_session, provider) =
-            device::open_first(&env, device, threads, &models_dir.join(models::CTD))?;
-        let encoder = device::open(&env, provider, threads, &models_dir.join(models::ENCODER))?;
-        let decoder = device::open(&env, provider, threads, &models_dir.join(models::DECODER))?;
-        let recognizer = Recognizer::new(encoder, decoder, &models_dir.join(models::VOCAB), beams)
-            .context("loading manga-ocr")?;
+            device::open_first_with(&env, device, threads, &models_dir.join(models::CTD), tuning)?;
         let bubble_path = models_dir.join(models::BUBBLE_DET);
-        let bubble_detector = if bubble_path.is_file() {
-            match device::open_first(&env, device, threads, &bubble_path) {
+        let load_bubble = || {
+            if !bubble_path.is_file() {
+                return None;
+            }
+            match device::open_first_with(&env, device, threads, &bubble_path, tuning) {
                 Ok((sess, _)) => Some(BubbleDetector::new(sess)),
                 Err(e) => {
                     tracing::warn!(
@@ -197,9 +219,59 @@ impl Pipeline {
                     None
                 }
             }
-        } else {
-            None
         };
+        let (encoder, decoder, bubble_detector) = if tuning.parallel_load {
+            std::thread::scope(|s| {
+                let enc_h = s.spawn(|| {
+                    device::open_with(
+                        &env,
+                        provider,
+                        threads,
+                        &models_dir.join(models::ENCODER),
+                        tuning,
+                    )
+                });
+                let dec_h = s.spawn(|| {
+                    device::open_with(
+                        &env,
+                        provider,
+                        threads,
+                        &models_dir.join(models::DECODER),
+                        tuning,
+                    )
+                });
+                let bub_h = s.spawn(load_bubble);
+                let encoder = enc_h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("encoder loader thread panicked"))??;
+                let decoder = dec_h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("decoder loader thread panicked"))??;
+                let bubble_detector = bub_h
+                    .join()
+                    .map_err(|_| anyhow::anyhow!("bubble detector loader thread panicked"))?;
+                Ok::<_, anyhow::Error>((encoder, decoder, bubble_detector))
+            })?
+        } else {
+            let encoder = device::open_with(
+                &env,
+                provider,
+                threads,
+                &models_dir.join(models::ENCODER),
+                tuning,
+            )?;
+            let decoder = device::open_with(
+                &env,
+                provider,
+                threads,
+                &models_dir.join(models::DECODER),
+                tuning,
+            )?;
+            (encoder, decoder, load_bubble())
+        };
+        let recognizer = Recognizer::new(encoder, decoder, &models_dir.join(models::VOCAB), beams)
+            .context("loading manga-ocr")?
+            .with_encoder_batch_size(mocr_batch_size);
         Ok((
             Self {
                 detector: Detector::new(det_session),
@@ -310,13 +382,16 @@ impl Pipeline {
 
         let order = reading_order(&detection, img.height() as f32);
         let rec_start = Instant::now();
+        let crops: Vec<RgbImage> = order
+            .iter()
+            .map(|&bi| crop_block(img, &detection.blocks[bi].bbox))
+            .collect();
+        let recs = self.recognizer.recognise_batch(&crops)?;
         let mut regions = Vec::new();
-        for (k, &bi) in order.iter().enumerate() {
+        for (k, ((&bi, crop), rec)) in order.iter().zip(crops.iter()).zip(recs).enumerate() {
             let block = &detection.blocks[bi];
-            let crop = crop_block(img, &block.bbox);
-            let rec = self.recognizer.recognise(&crop)?;
             if let Some(hook) = on_crop.as_mut() {
-                hook(k, &crop, &rec.text)?;
+                hook(k, crop, &rec.text)?;
             }
             if rec.text.is_empty() {
                 continue;
@@ -598,8 +673,31 @@ impl Engine {
         threads: Option<usize>,
         layout: SharedLayout,
     ) -> Result<Self> {
+        Self::load_with(
+            models_dir,
+            device,
+            threads,
+            layout,
+            device::OrtTuning::default(),
+            Arc::new(AtomicUsize::new(1)),
+        )
+    }
+
+    /// Loads the models with explicit [`device::OrtTuning`] and `manga-ocr` encoder batch size.
+    ///
+    /// # Errors
+    /// See [`Pipeline::load_with`].
+    pub fn load_with(
+        models_dir: &Path,
+        device: Device,
+        threads: Option<usize>,
+        layout: SharedLayout,
+        tuning: device::OrtTuning,
+        mocr_batch_size: Arc<AtomicUsize>,
+    ) -> Result<Self> {
         let threads = threads.unwrap_or_else(default_threads);
-        let (pipeline, provider) = Pipeline::load(models_dir, device, threads, BEAMS)?;
+        let (pipeline, provider) =
+            Pipeline::load_with(models_dir, device, threads, BEAMS, tuning, mocr_batch_size)?;
         Ok(Self {
             pipeline: Mutex::new(pipeline),
             provider,

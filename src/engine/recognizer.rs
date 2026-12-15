@@ -2,6 +2,8 @@
 
 use std::fs;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Context, Result, bail};
 use image::{GrayImage, RgbImage, imageops};
@@ -23,12 +25,13 @@ const MAX_TOKENS: usize = 300;
 /// manga-ocr's generation config forbids repeating any 3-gram.
 const NO_REPEAT_NGRAM: usize = 3;
 
-/// Recognises one text block crop at a time.
+/// Recognises one text block crop at a time (with optional encoder batching).
 pub struct Recognizer {
     encoder: Session,
     decoder: Session,
     vocab: Vec<String>,
     beams: usize,
+    encoder_batch_size: Arc<AtomicUsize>,
 }
 
 /// Score used to push a candidate out of every top-k (`-1e9` in Hugging Face).
@@ -86,7 +89,90 @@ impl Recognizer {
             decoder,
             vocab,
             beams: beams.max(1),
+            encoder_batch_size: Arc::new(AtomicUsize::new(1)),
         })
+    }
+
+    #[must_use]
+    pub fn with_encoder_batch_size(mut self, batch_size: Arc<AtomicUsize>) -> Self {
+        self.encoder_batch_size = batch_size;
+        self
+    }
+
+    pub fn recognise_batch(&mut self, crops: &[RgbImage]) -> Result<Vec<Recognised>> {
+        if crops.is_empty() {
+            return Ok(Vec::new());
+        }
+        let batch_size = self.encoder_batch_size.load(Ordering::Relaxed).max(1);
+        if batch_size <= 1 || crops.len() == 1 {
+            return crops.iter().map(|c| self.recognise(c)).collect();
+        }
+        let mut out = Vec::with_capacity(crops.len());
+        for chunk in crops.chunks(batch_size) {
+            if chunk.len() == 1 {
+                out.push(self.recognise(&chunk[0])?);
+                continue;
+            }
+            match self.recognise_chunk(chunk) {
+                Ok(recs) => out.extend(recs),
+                Err(e) => {
+                    tracing::warn!(
+                        batch = chunk.len(),
+                        error = %format!("{e:#}"),
+                        "batched manga-ocr encoder failed; falling back to single-crop recognition"
+                    );
+                    self.encoder_batch_size.store(1, Ordering::Relaxed);
+                    for crop in chunk {
+                        out.push(self.recognise(crop)?);
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn recognise_chunk(&mut self, crops: &[RgbImage]) -> Result<Vec<Recognised>> {
+        let n = crops.len();
+        let plane = 3 * SIDE * SIDE;
+        let mut pixels = Vec::with_capacity(n * plane);
+        for crop in crops {
+            pixels.extend(preprocess(crop));
+        }
+        let enc_out = self.encoder.run(
+            ort::inputs!["pixel_values" => Tensor::from_array(([n, 3, SIDE, SIDE], pixels))?],
+        )?;
+        let (shape, hidden) = enc_out["last_hidden_state"].try_extract_tensor::<f32>()?;
+        if shape.len() < 3 || shape[0] != n as i64 || shape[1] < 0 || shape[2] < 0 {
+            bail!("unexpected batched encoder hidden state shape {shape:?}");
+        }
+        let seq_len = shape[1] as usize;
+        let hidden_dim = shape[2] as usize;
+        let stride = seq_len.saturating_mul(hidden_dim);
+        let expected = n.saturating_mul(stride);
+        if hidden.len() < expected {
+            bail!(
+                "unexpected batched encoder hidden state length {}, expected at least {expected}",
+                hidden.len()
+            );
+        }
+        let hidden = hidden.to_vec();
+        drop(enc_out);
+
+        let hidden_shape = [1usize, seq_len, hidden_dim];
+        let mut results = Vec::with_capacity(n);
+        for i in 0..n {
+            let slice = &hidden[i * stride..(i + 1) * stride];
+            let (ids, conf) = if self.beams > 1 {
+                self.beam_search(slice, hidden_shape)?
+            } else {
+                self.greedy(slice, hidden_shape)?
+            };
+            results.push(Recognised {
+                text: post_process(&self.decode(&ids)),
+                conf,
+            });
+        }
+        Ok(results)
     }
 
     pub fn recognise(&mut self, crop: &RgbImage) -> Result<Recognised> {

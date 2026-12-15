@@ -324,6 +324,14 @@ pub fn parse_numbered_lines(out: &str, ids: Option<&[usize]>) -> BTreeMap<usize,
             }
         }
     }
+    if result.is_empty()
+        && let Some(&[only_id]) = ids
+    {
+        let fallback = text.trim();
+        if !fallback.is_empty() {
+            result.insert(only_id, fallback.to_owned());
+        }
+    }
     finish(result, ids)
 }
 
@@ -545,6 +553,8 @@ mod tests {
         assert!(!all.contains_key(&4), "text after a tag is cut");
         let some = parse_numbered_lines(out, Some(&[1, 2]));
         assert_eq!(some.len(), 2);
+        let single = parse_numbered_lines("I won't look!!", Some(&[7]));
+        assert_eq!(single.get(&7).map(String::as_str), Some("I won't look!!"));
     }
 
     #[test]

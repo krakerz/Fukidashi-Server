@@ -170,12 +170,14 @@ async fn load_inpainter(
         warn!(%provider, "inpaint needs a GPU device; it stays disabled");
         return None;
     }
-    let (dir, threads) = (
+    let (dir, threads, tuning) = (
         config.models_dir.clone(),
         config.threads.unwrap_or_else(default_threads),
+        config.ort_tuning(),
     );
     let loaded = tokio::task::spawn_blocking(move || {
-        LamaInpainter::load(&dir, provider, threads).map(|lama| lama.with_skip_sfx_shared(skip_sfx))
+        LamaInpainter::load_with(&dir, provider, threads, tuning)
+            .map(|lama| lama.with_skip_sfx_shared(skip_sfx))
     })
     .await
     .map_err(anyhow::Error::from)
@@ -213,11 +215,13 @@ fn resolve_classifier_path(config: &Config) -> Option<PathBuf> {
 async fn load_classifier(config: &Config) -> Option<Arc<dyn RegionClassifier>> {
     let path = resolve_classifier_path(config)?;
     let device = config.device;
+    let tuning = config.ort_tuning();
     let log_path = path.display().to_string();
-    let loaded = tokio::task::spawn_blocking(move || OnnxRegionClassifier::load(&path, device))
-        .await
-        .map_err(anyhow::Error::from)
-        .and_then(|r| r);
+    let loaded =
+        tokio::task::spawn_blocking(move || OnnxRegionClassifier::load_with(&path, device, tuning))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
     match loaded {
         Ok(classifier) => {
             info!(path = %log_path, "region classifier ready");
@@ -270,25 +274,51 @@ async fn serve(
     ));
     let layout = settings.layout_shared();
     let engine = {
-        let (dir, device, threads) = (config.models_dir.clone(), config.device, config.threads);
+        let (dir, device, threads, tuning) = (
+            config.models_dir.clone(),
+            config.device,
+            config.threads,
+            config.ort_tuning(),
+        );
         let layout = Arc::clone(&layout);
-        tokio::task::spawn_blocking(move || Engine::load(&dir, device, threads, layout))
-            .await?
-            .context("loading models")?
+        let mocr_batch_size = settings.mocr_batch_size_shared();
+        tokio::task::spawn_blocking(move || {
+            Engine::load_with(&dir, device, threads, layout, tuning, mocr_batch_size)
+        })
+        .await?
+        .context("loading models")?
     };
     info!(device = engine.device(), "engine ready");
-    let classifier = load_classifier(&config).await;
-    let engine = engine.with_classifier(classifier);
-    let inpainter = if config.inpaint {
-        load_inpainter(
-            &config,
-            engine.provider(),
-            settings.skip_sfx_inpaint_shared(),
-        )
-        .await
+    let (classifier, inpainter) = if config.ort_parallel_load {
+        let cls_fut = load_classifier(&config);
+        let inp_fut = async {
+            if config.inpaint {
+                load_inpainter(
+                    &config,
+                    engine.provider(),
+                    settings.skip_sfx_inpaint_shared(),
+                )
+                .await
+            } else {
+                None
+            }
+        };
+        tokio::join!(cls_fut, inp_fut)
     } else {
-        None
+        let classifier = load_classifier(&config).await;
+        let inpainter = if config.inpaint {
+            load_inpainter(
+                &config,
+                engine.provider(),
+                settings.skip_sfx_inpaint_shared(),
+            )
+            .await
+        } else {
+            None
+        };
+        (classifier, inpainter)
     };
+    let engine = engine.with_classifier(classifier);
     let engine: Arc<dyn PageRecognizer> = Arc::new(engine);
 
     {
@@ -310,6 +340,7 @@ async fn serve(
         cache,
         JobsConfig {
             fetch_concurrency: config.fetch_concurrency,
+            translate_concurrency: config.translate_concurrency,
             idle: Duration::from_secs(config.job_idle_minutes.max(1).saturating_mul(60)),
             inpaint_dilate: settings.inpaint_dilate_shared(),
             skip_sfx_inpaint: settings.skip_sfx_inpaint_shared(),
