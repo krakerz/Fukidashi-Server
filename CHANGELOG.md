@@ -2,15 +2,22 @@
 
 ## [Unreleased]
 
+## [0.19.0] — 2026-12-15
+
+### Added
+- `translate_ttl` setting (`0–86400` s) in `config.toml` and `/settings`, plus a filtered model dropdown in `/settings` backed by `/v1/settings/models`.
+
+### Changed
+- Noisy `ort::logging` startup warnings are suppressed by default.
+
 ## [0.18.0] — 2026-12-15
 
 ### Added
 - `translate_concurrency` setting (`1–32`, default `2`) in `config.toml` and `/settings` to control concurrent page translations.
-- `translate_ttl` setting (`0–86400` s) in `config.toml` and `/settings`, plus a filtered model dropdown in `/settings` backed by `/v1/settings/models`.
 - ONNX Runtime and WebGPU tuning settings (`ort_opt_level`, `ort_cache_optimized`, `ort_parallel_load`, `ort_memory_pattern`, `webgpu_graph_capture`, `webgpu_validation`, `mocr_batch_size`) in `config.toml` and `/settings`, with parallel session loading and batched `manga-ocr` encoding.
 
 ### Changed
-- Routine HTTP request logs, per-session execution provider registration logs, and intermediate clean-patch logs now emit at `debug` level instead of `info`, and noisy `ort::logging` startup warnings are suppressed by default.
+- Routine HTTP request logs, per-session execution provider registration logs, and intermediate clean-patch logs now emit at `debug` level instead of `info`.
 
 ### Fixed
 - Inpainting now closes enclosed pockets inside white-filled SFX strokes and expands into solid white text halos on dark or screentone backgrounds.
