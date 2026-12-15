@@ -304,6 +304,10 @@ impl Settings {
         Arc::clone(&self.region_behavior)
     }
 
+    pub(super) fn translate_defaults(&self) -> TranslateDefaults {
+        self.translate.read().expect("lock poisoned").clone()
+    }
+
     /// Builds the render profile of a book from the `render` object of its open request and
     /// the current translation defaults.
     ///
@@ -821,6 +825,11 @@ impl Settings {
                 saved: saved.is_some_and(|f| f.openai_api_key.is_some()),
                 apply: LIVE,
             },
+            translate_ttl: live_field(
+                tr.translate_ttl,
+                saved.and_then(|f| f.translate_ttl),
+                default.translate_ttl,
+            ),
             allow_client_translator: live_field(
                 tr.allow_client_translator,
                 saved.and_then(|f| f.allow_client_translator),
@@ -1076,6 +1085,10 @@ impl Settings {
                     changed.push("openai_api_key");
                     tr.openai_api_key = key;
                 }
+                if let Some(v) = update.translate_ttl {
+                    changed.push("translate_ttl");
+                    tr.translate_ttl = v;
+                }
                 if let Some(v) = update.allow_client_translator {
                     changed.push("allow_client_translator");
                     tr.allow_client_translator = v;
@@ -1243,6 +1256,7 @@ struct SettingsFields {
     openai_prompt_style: FieldView<&'static str>,
     /// Write-only: the key itself is never sent.
     openai_api_key: SecretView,
+    translate_ttl: FieldView<u64>,
     allow_client_translator: FieldView<bool>,
     region_roles: FieldView<BTreeMap<RegionRole, RolePolicy>>,
     region_styles: FieldView<BTreeMap<RegionStyle, StyleOverride>>,

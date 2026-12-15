@@ -135,6 +135,8 @@ pub struct Config {
     pub openai_prompt_style: Option<PromptStyle>,
     /// Stored in plain text in the config file.
     pub openai_api_key: Option<Secret>,
+    /// Idle unload TTL in seconds sent to OpenAI-compatible servers (0 = omit).
+    pub translate_ttl: u64,
     /// Let clients bring their own translator (and API key).
     pub allow_client_translator: bool,
     /// Pages rendered ahead of the reader, 0 = off.
@@ -188,6 +190,7 @@ impl Default for Config {
             openai_model: String::new(),
             openai_prompt_style: None,
             openai_api_key: None,
+            translate_ttl: 0,
             allow_client_translator: true,
             render_ahead: DEFAULT_RENDER_AHEAD,
             layout: LayoutTuning::default(),
@@ -234,6 +237,7 @@ pub struct FileConfig {
     pub(crate) openai_model: Option<String>,
     pub(crate) openai_prompt_style: Option<String>,
     pub(crate) openai_api_key: Option<Secret>,
+    pub(crate) translate_ttl: Option<u64>,
     pub(crate) allow_client_translator: Option<bool>,
     pub(crate) render_ahead: Option<usize>,
     pub(crate) split_bubbles: Option<bool>,
@@ -486,6 +490,7 @@ impl Config {
             .openai_api_key
             .filter(|k| !k.is_empty())
             .or(self.openai_api_key.take());
+        self.translate_ttl = f.translate_ttl.unwrap_or(self.translate_ttl).min(86_400);
         self.allow_client_translator = f
             .allow_client_translator
             .unwrap_or(self.allow_client_translator);

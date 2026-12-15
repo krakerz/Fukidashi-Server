@@ -197,8 +197,8 @@ fn open_file(dir: &Path) -> Result<RollingFileAppender, String> {
 /// With `to_file`, events also go to the rolling log file; keep the returned guard
 /// alive until exit so the last lines are flushed.
 pub fn init(to_file: bool) -> Option<WorkerGuard> {
-    let filter =
-        EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,ort=warn"));
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new("info,ort=warn,ort::logging=error"));
     let stderr = tracing_subscriber::fmt::layer()
         .with_ansi(std::io::stderr().is_terminal())
         .with_writer(std::io::stderr);

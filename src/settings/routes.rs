@@ -31,6 +31,7 @@ pub fn routes(settings: Arc<Settings>) -> Router<AppState> {
         .route("/v1/settings/restart", post(restart))
         .route("/v1/settings/update", get(get_update).post(post_update))
         .route("/v1/settings/logs", get(get_logs))
+        .route("/v1/settings/models", get(get_models))
         .route_layer(middleware::from_fn_with_state(settings, local_only))
 }
 
@@ -210,4 +211,218 @@ async fn restart(State(state): State<AppState>) -> Result<Json<RestartResponse>,
         .restart()
         .map_err(|e| ApiError::BadRequest(format!("{e:#}")))?;
     Ok(Json(RestartResponse { restarting: true }))
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelsQuery {
+    base_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+struct TranslateModelItem {
+    id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    state: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ModelsResponse {
+    models: Vec<TranslateModelItem>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawModelsPayload {
+    #[serde(default)]
+    data: Vec<RawModelEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawModelEntry {
+    id: String,
+    #[serde(default, rename = "type")]
+    kind: Option<String>,
+    #[serde(default)]
+    state: Option<String>,
+}
+
+fn is_excluded_model(id: &str, kind: Option<&str>) -> bool {
+    if kind.is_some_and(|k| {
+        k.eq_ignore_ascii_case("embeddings") || k.eq_ignore_ascii_case("embedding")
+    }) {
+        return true;
+    }
+    if id.contains("@?") {
+        return true;
+    }
+    let lower = id.to_ascii_lowercase();
+    if lower.contains("embed") {
+        return true;
+    }
+    lower
+        .split(['-', '_', '/', '.', '@'])
+        .any(|part| part == "mtp")
+}
+
+fn filter_models_payload(payload: RawModelsPayload) -> Vec<TranslateModelItem> {
+    let mut out: Vec<TranslateModelItem> = payload
+        .data
+        .into_iter()
+        .filter(|m| !m.id.trim().is_empty() && !is_excluded_model(&m.id, m.kind.as_deref()))
+        .map(|m| TranslateModelItem {
+            id: m.id,
+            state: m.state,
+        })
+        .collect();
+    // Loaded models first, preserving server order within each group.
+    out.sort_by_key(|m| usize::from(m.state.as_deref() != Some("loaded")));
+    out
+}
+
+async fn fetch_models_json(
+    client: &reqwest::Client,
+    url: &str,
+    api_key: Option<&str>,
+) -> Result<RawModelsPayload, String> {
+    let mut req = client.get(url);
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        req = req.bearer_auth(key);
+    }
+    let resp = req.send().await.map_err(|e| format!("{e}"))?;
+    if !resp.status().is_success() {
+        return Err(format!("HTTP {}", resp.status()));
+    }
+    resp.json::<RawModelsPayload>()
+        .await
+        .map_err(|e| format!("invalid JSON: {e}"))
+}
+
+async fn get_models(
+    State(state): State<AppState>,
+    Query(q): Query<ModelsQuery>,
+) -> Json<ModelsResponse> {
+    let defaults = state.settings.translate_defaults();
+    let raw_base = q
+        .base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&defaults.openai_base_url);
+    let trimmed = raw_base.trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Json(ModelsResponse {
+            models: Vec::new(),
+            error: Some("openai_base_url is not set".into()),
+        });
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return Json(ModelsResponse {
+            models: Vec::new(),
+            error: Some("invalid openai_base_url".into()),
+        });
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Json(ModelsResponse {
+            models: Vec::new(),
+            error: Some("openai_base_url must be http(s)".into()),
+        });
+    }
+    // Only send the stored API key when querying the configured host.
+    let same_host = reqwest::Url::parse(defaults.openai_base_url.trim())
+        .ok()
+        .is_some_and(|cfg_url| {
+            cfg_url.scheme() == parsed.scheme()
+                && cfg_url.host_str() == parsed.host_str()
+                && cfg_url.port_or_known_default() == parsed.port_or_known_default()
+        });
+    let api_key = same_host
+        .then(|| defaults.openai_api_key.as_ref().map(|k| k.expose()))
+        .flatten();
+
+    let host_root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
+    let v0_url = format!("{host_root}/api/v0/models");
+    let v1_url = format!("{host_root}/v1/models");
+
+    let client = match reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+    {
+        Ok(c) => c,
+        Err(e) => {
+            return Json(ModelsResponse {
+                models: Vec::new(),
+                error: Some(format!("HTTP client error: {e}")),
+            });
+        }
+    };
+
+    match fetch_models_json(&client, &v0_url, api_key).await {
+        Ok(payload) => Json(ModelsResponse {
+            models: filter_models_payload(payload),
+            error: None,
+        }),
+        Err(_) => match fetch_models_json(&client, &v1_url, api_key).await {
+            Ok(payload) => Json(ModelsResponse {
+                models: filter_models_payload(payload),
+                error: None,
+            }),
+            Err(e) => Json(ModelsResponse {
+                models: Vec::new(),
+                error: Some(e),
+            }),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_models_excludes_mtp_embeddings_and_unknown_quant() {
+        let payload = RawModelsPayload {
+            data: vec![
+                RawModelEntry {
+                    id: "translate-gemma-4-sub-e4b@?".into(),
+                    kind: Some("llm".into()),
+                    state: Some("not-loaded".into()),
+                },
+                RawModelEntry {
+                    id: "qwen4-35b-a3b-uncensored-mtp".into(),
+                    kind: Some("vlm".into()),
+                    state: Some("not-loaded".into()),
+                },
+                RawModelEntry {
+                    id: "text-embedding-nomic-embed-text-v2-moe".into(),
+                    kind: Some("embeddings".into()),
+                    state: Some("not-loaded".into()),
+                },
+                RawModelEntry {
+                    id: "translate-gemma-4-sub-e4b@q4_k_xl".into(),
+                    kind: Some("llm".into()),
+                    state: Some("not-loaded".into()),
+                },
+                RawModelEntry {
+                    id: "plamo-3-translate-8b".into(),
+                    kind: Some("llm".into()),
+                    state: Some("loaded".into()),
+                },
+            ],
+        };
+        let filtered = filter_models_payload(payload);
+        assert_eq!(
+            filtered,
+            vec![
+                TranslateModelItem {
+                    id: "plamo-3-translate-8b".into(),
+                    state: Some("loaded".into()),
+                },
+                TranslateModelItem {
+                    id: "translate-gemma-4-sub-e4b@q4_k_xl".into(),
+                    state: Some("not-loaded".into()),
+                },
+            ]
+        );
+    }
 }
