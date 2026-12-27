@@ -14,6 +14,7 @@ import rie_zel.komakit.fukidashi.api.Health
 import rie_zel.komakit.fukidashi.api.ImageTranslateResult
 import rie_zel.komakit.fukidashi.api.PageResult
 import rie_zel.komakit.fukidashi.api.Region
+import rie_zel.komakit.plugin.api.ProvisionalPluginApi
 import rie_zel.komakit.plugin.api.model.ContentType
 import rie_zel.komakit.plugin.api.model.OverlayResult
 import rie_zel.komakit.plugin.api.model.PageContext
@@ -87,6 +88,7 @@ class FukidashiOverlayTest {
     private val memory = SourceTextMemory(64)
     private var now = 1_000_000L
 
+    @OptIn(ProvisionalPluginApi::class)
     private fun overlay() = FukidashiOverlay(config, paused, api, ResultCache(dir), memory, MaskEncoder { null }) { now }
 
     private fun ctx(index: Int, chapter: Long = 5) = PageContext(ContentType.MANGA, 1, chapter, 3, index)

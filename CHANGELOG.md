@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+## [0.20.0] — 2026-12-27
+
+### Added
+- KomaKit plugin desktop platform support (`android,desktop`), updated to `komakit-plugin-api` v0.4.0 using `PluginContext` and `PluginImages`.
+
 ## [0.19.0] — 2026-12-15
 
 ### Added

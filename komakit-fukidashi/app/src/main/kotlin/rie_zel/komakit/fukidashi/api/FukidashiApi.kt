@@ -1,7 +1,5 @@
 package rie_zel.komakit.fukidashi.api
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.serialization.SerializationException
@@ -16,7 +14,9 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
-import java.io.ByteArrayOutputStream
+import rie_zel.komakit.plugin.api.PluginImageFormat
+import rie_zel.komakit.plugin.api.PluginImages
+import rie_zel.komakit.plugin.api.ProvisionalPluginApi
 import java.io.IOException
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
@@ -33,32 +33,23 @@ fun interface RenderedCropper {
 }
 
 /** Decodes the page once and cuts a PNG per box, scaling the boxes if the decoded size differs from `w` x `h`. */
-class AndroidRenderedCropper : RenderedCropper {
-    override fun crop(page: ByteArray, boxes: List<Pair<Int, List<Int>>>, w: Int, h: Int): List<ImageCrop> {
-        val source = BitmapFactory.decodeByteArray(page, 0, page.size) ?: return emptyList()
-        try {
-            val sx = if (w > 0) source.width.toDouble() / w else 1.0
-            val sy = if (h > 0) source.height.toDouble() / h else 1.0
-            return boxes.mapNotNull { (id, box) ->
-                if (box.size < 4) return@mapNotNull null
-                val l = (box[0] * sx).toInt().coerceIn(0, source.width)
-                val t = (box[1] * sy).toInt().coerceIn(0, source.height)
-                val r = (box[2] * sx).toInt().coerceIn(0, source.width)
-                val b = (box[3] * sy).toInt().coerceIn(0, source.height)
-                if (r <= l || b <= t) return@mapNotNull null
-                val piece = Bitmap.createBitmap(source, l, t, r - l, b - t)
-                try {
-                    val out = ByteArrayOutputStream()
-                    if (!piece.compress(Bitmap.CompressFormat.PNG, 100, out)) return@mapNotNull null
-                    ImageCrop(id, box, Base64.getEncoder().encodeToString(out.toByteArray()))
-                } finally {
-                    piece.recycle()
-                }
+@OptIn(ProvisionalPluginApi::class)
+class PluginRenderedCropper(private val images: PluginImages) : RenderedCropper {
+    override fun crop(page: ByteArray, boxes: List<Pair<Int, List<Int>>>, w: Int, h: Int): List<ImageCrop> = images.decode(page)?.use { source ->
+        val sx = if (w > 0) source.width.toDouble() / w else 1.0
+        val sy = if (h > 0) source.height.toDouble() / h else 1.0
+        boxes.mapNotNull { (id, box) ->
+            if (box.size < 4) return@mapNotNull null
+            val l = (box[0] * sx).toInt().coerceIn(0, source.width)
+            val t = (box[1] * sy).toInt().coerceIn(0, source.height)
+            val r = (box[2] * sx).toInt().coerceIn(0, source.width)
+            val b = (box[3] * sy).toInt().coerceIn(0, source.height)
+            if (r <= l || b <= t) return@mapNotNull null
+            source.crop(l, t, r - l, b - t).use { piece ->
+                ImageCrop(id, box, Base64.getEncoder().encodeToString(piece.encode(PluginImageFormat.PNG, 100)))
             }
-        } finally {
-            source.recycle()
         }
-    }
+    }.orEmpty()
 }
 
 /** What the overlay needs from a server; [FukidashiClient] is the real one. */

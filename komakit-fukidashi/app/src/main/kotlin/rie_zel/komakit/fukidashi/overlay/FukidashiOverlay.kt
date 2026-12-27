@@ -1,7 +1,5 @@
 package rie_zel.komakit.fukidashi.overlay
 
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import rie_zel.komakit.fukidashi.ChapterSessionTracker
 import rie_zel.komakit.fukidashi.FukidashiConfig
 import rie_zel.komakit.fukidashi.Look
@@ -9,16 +7,19 @@ import rie_zel.komakit.fukidashi.api.FukidashiApi
 import rie_zel.komakit.fukidashi.api.FukidashiException
 import rie_zel.komakit.fukidashi.api.Health
 import rie_zel.komakit.fukidashi.api.ImageTranslateResult
+import rie_zel.komakit.plugin.api.PluginImageFormat
+import rie_zel.komakit.plugin.api.PluginImages
+import rie_zel.komakit.plugin.api.ProvisionalPluginApi
 import rie_zel.komakit.plugin.api.capability.ReaderOverlayPlugin
 import rie_zel.komakit.plugin.api.model.OverlayResult
 import rie_zel.komakit.plugin.api.model.PageContext
 import rie_zel.komakit.plugin.api.model.PageImage
-import java.io.ByteArrayOutputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /** Sends each page to the server and returns the boxes; results are cached by image bytes and settings. */
+@OptIn(ProvisionalPluginApi::class)
 class FukidashiOverlay(
     private val configRef: AtomicReference<FukidashiConfig>,
     private val paused: AtomicBoolean,
@@ -27,6 +28,7 @@ class FukidashiOverlay(
     private val sourceTexts: SourceTextMemory,
     private val masks: MaskEncoder,
     private val sessionTracker: ChapterSessionTracker? = null,
+    private val images: PluginImages? = null,
     private val clock: () -> Long = System::currentTimeMillis,
 ) : ReaderOverlayPlugin {
 
@@ -156,18 +158,13 @@ class FukidashiOverlay(
 
     /** Re-encodes as JPEG q90, halving the size until it fits the server's upload limit. */
     private fun shrink(bytes: ByteArray): ByteArray {
+        val decoder = images ?: throw FukidashiException("The page image cannot be decoded")
         var sample = 2
         while (sample <= MAX_SAMPLE) {
-            val options = BitmapFactory.Options().apply { inSampleSize = sample }
-            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+            val bitmap = decoder.decode(bytes, sampleSize = sample)
                 ?: throw FukidashiException("The page image cannot be decoded")
-            try {
-                val out = ByteArrayOutputStream()
-                bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)
-                if (out.size() <= MAX_UPLOAD_BYTES) return out.toByteArray()
-            } finally {
-                bitmap.recycle()
-            }
+            val encoded = bitmap.use { it.encode(PluginImageFormat.JPEG, JPEG_QUALITY) }
+            if (encoded.size <= MAX_UPLOAD_BYTES) return encoded
             sample *= 2
         }
         throw FukidashiException("The page image is too large to send")
