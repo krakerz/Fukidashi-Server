@@ -28,6 +28,9 @@
                 android:name="rie_zel.komakit.plugin.CONTENT_TYPES"
                 android:value="manga,webtoon" />
             <meta-data
+                android:name="rie_zel.komakit.plugin.PLATFORMS"
+                android:value="android,desktop" />
+            <meta-data
                 android:name="rie_zel.komakit.plugin.DESCRIPTION"
                 android:value="Live translation of manga pages through your Fukidashi Server." />
         </service>

@@ -23,5 +23,7 @@ dependencyResolutionManagement {
 rootProject.name = "komakit-fukidashi"
 
 include(":app")
+include(":plugin-contract")
+project(":plugin-contract").projectDir = file("../komakit-plugin-api/contract")
 include(":plugin-api")
 project(":plugin-api").projectDir = file("../komakit-plugin-api/library")
