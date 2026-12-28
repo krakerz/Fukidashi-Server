@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -6,10 +6,14 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Deserializer};
-use toml_edit::{Array, DocumentMut, Item, Table};
+use toml_edit::{Array, ArrayOfTables, DocumentMut, Item, Table};
 
 use crate::api::ApiError;
-use crate::config::{Config, Device, FileConfig, normalize_lrr_list};
+use crate::config::{
+    Config, Device, FileConfig, MAX_FALLBACK_PRIORITY, MAX_TRANSLATE_COOLDOWN_MINUTES,
+    MAX_TRANSLATE_FAIL_THRESHOLD, MAX_TRANSLATE_FALLBACKS, MAX_TRANSLATE_TTL,
+    MIN_FALLBACK_PRIORITY, MIN_TRANSLATE_FAIL_THRESHOLD, assign_fallback_id, normalize_lrr_list,
+};
 use crate::engine::classify::{RegionRole, RegionStyle};
 use crate::engine::device::{OrtOptLevel, WebGpuValidation};
 use crate::engine::inpaint::MAX_EXTRA_DILATE;
@@ -44,6 +48,27 @@ where
     T: Deserialize<'de>,
 {
     Option::<T>::deserialize(d).map(Some)
+}
+
+/// One fallback translator entry sent in `PUT /v1/settings`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct FallbackUpdate {
+    #[serde(default)]
+    pub(super) id: Option<String>,
+    pub(super) priority: u32,
+    pub(super) backend: BackendKind,
+    #[serde(default)]
+    pub(super) openai_base_url: String,
+    #[serde(default)]
+    pub(super) openai_model: String,
+    #[serde(default)]
+    pub(super) openai_prompt_style: Option<String>,
+    /// Absent or `""`: keep the stored key for this `id`; `null`: remove it; string: replace.
+    #[serde(default, deserialize_with = "present")]
+    pub(super) openai_api_key: Option<Option<Secret>>,
+    #[serde(default)]
+    pub(super) translate_ttl: u64,
 }
 
 /// Body of `PUT /v1/settings`: only the fields to change.
@@ -86,6 +111,9 @@ pub(super) struct SettingsUpdate {
     #[serde(default, deserialize_with = "present")]
     pub(super) openai_api_key: Option<Option<Secret>>,
     pub(super) translate_ttl: Option<u64>,
+    pub(super) translate_fallbacks: Option<Vec<FallbackUpdate>>,
+    pub(super) translate_fail_threshold: Option<u32>,
+    pub(super) translate_cooldown_minutes: Option<u64>,
     pub(super) allow_client_translator: Option<bool>,
     pub(super) render_ahead: Option<usize>,
     pub(super) split_bubbles: Option<bool>,
@@ -267,6 +295,67 @@ impl SettingsUpdate {
             }
             // An empty string keeps the stored key.
             self.openai_api_key = (!trimmed.is_empty()).then(|| Some(Secret::new(trimmed)));
+        }
+        if let Some(v) = self.translate_fail_threshold
+            && !(MIN_TRANSLATE_FAIL_THRESHOLD..=MAX_TRANSLATE_FAIL_THRESHOLD).contains(&v)
+        {
+            bail!(
+                "translate_fail_threshold must be between {MIN_TRANSLATE_FAIL_THRESHOLD} and {MAX_TRANSLATE_FAIL_THRESHOLD}"
+            );
+        }
+        if let Some(v) = self.translate_cooldown_minutes
+            && v > MAX_TRANSLATE_COOLDOWN_MINUTES
+        {
+            bail!(
+                "translate_cooldown_minutes must be between 0 and {MAX_TRANSLATE_COOLDOWN_MINUTES}"
+            );
+        }
+        if let Some(fallbacks) = &mut self.translate_fallbacks {
+            if fallbacks.len() > MAX_TRANSLATE_FALLBACKS {
+                bail!("translate_fallbacks: at most {MAX_TRANSLATE_FALLBACKS} entries allowed");
+            }
+            let mut used = HashSet::new();
+            for (idx, fb) in fallbacks.iter_mut().enumerate() {
+                let label = format!("translate_fallbacks[{idx}]");
+                if !(MIN_FALLBACK_PRIORITY..=MAX_FALLBACK_PRIORITY).contains(&fb.priority) {
+                    bail!(
+                        "{label}.priority must be between {MIN_FALLBACK_PRIORITY} and {MAX_FALLBACK_PRIORITY}"
+                    );
+                }
+                if fb.translate_ttl > MAX_TRANSLATE_TTL {
+                    bail!("{label}.translate_ttl must be at most {MAX_TRANSLATE_TTL}");
+                }
+                fb.id = Some(assign_fallback_id(
+                    fb.id.as_deref().unwrap_or(""),
+                    &mut used,
+                ));
+                fb.openai_base_url = fb.openai_base_url.trim().to_owned();
+                fb.openai_model = fb.openai_model.trim().to_owned();
+                if fb.openai_base_url.len() > MAX_TEXT {
+                    bail!("{label}.openai_base_url is too long");
+                }
+                if fb.openai_model.len() > MAX_TEXT {
+                    bail!("{label}.openai_model is too long");
+                }
+                if let Some(style) = &fb.openai_prompt_style {
+                    PromptStyle::parse_opt(style).with_context(|| label.clone())?;
+                }
+                if fb.backend == BackendKind::Openai {
+                    if fb.openai_base_url.is_empty() {
+                        bail!("{label}.openai_base_url is required for the openai backend");
+                    }
+                    lrr::normalize_base(&fb.openai_base_url).with_context(|| {
+                        format!("{label}.openai_base_url must be an http(s) URL")
+                    })?;
+                }
+                if let Some(Some(key)) = &fb.openai_api_key {
+                    let trimmed = key.expose().trim().to_owned();
+                    if trimmed.len() > MAX_TEXT {
+                        bail!("{label}.openai_api_key is too long");
+                    }
+                    fb.openai_api_key = (!trimmed.is_empty()).then(|| Some(Secret::new(trimmed)));
+                }
+            }
         }
         Ok(())
     }
@@ -545,6 +634,44 @@ fn apply_update(text: &str, update: &SettingsUpdate) -> Result<String> {
     if let Some(v) = update.translate_ttl {
         doc["translate_ttl"] = toml_edit::value(i64::try_from(v)?);
     }
+    if let Some(v) = update.translate_fail_threshold {
+        doc["translate_fail_threshold"] = toml_edit::value(i64::from(v));
+    }
+    if let Some(v) = update.translate_cooldown_minutes {
+        doc["translate_cooldown_minutes"] = toml_edit::value(i64::try_from(v)?);
+    }
+    if let Some(fallbacks) = &update.translate_fallbacks {
+        if fallbacks.is_empty() {
+            doc.remove("translate_fallbacks");
+        } else {
+            let mut arr = ArrayOfTables::new();
+            for fb in fallbacks {
+                let mut t = Table::new();
+                t["id"] = toml_edit::value(fb.id.as_deref().unwrap_or(""));
+                t["priority"] = toml_edit::value(i64::from(fb.priority));
+                t["backend"] = toml_edit::value(fb.backend.as_str());
+                if !fb.openai_base_url.is_empty() {
+                    t["openai_base_url"] = toml_edit::value(fb.openai_base_url.as_str());
+                }
+                if !fb.openai_model.is_empty() {
+                    t["openai_model"] = toml_edit::value(fb.openai_model.as_str());
+                }
+                if let Some(style) = &fb.openai_prompt_style
+                    && let Some(parsed) = PromptStyle::parse_opt(style)?
+                {
+                    t["openai_prompt_style"] = toml_edit::value(parsed.as_str());
+                }
+                if let Some(Some(key)) = &fb.openai_api_key {
+                    t["openai_api_key"] = toml_edit::value(key.expose());
+                }
+                if fb.translate_ttl > 0 {
+                    t["translate_ttl"] = toml_edit::value(i64::try_from(fb.translate_ttl)?);
+                }
+                arr.push(t);
+            }
+            doc["translate_fallbacks"] = Item::ArrayOfTables(arr);
+        }
+    }
     if let Some(v) = update.allow_client_translator {
         doc["allow_client_translator"] = toml_edit::value(v);
     }
@@ -815,5 +942,80 @@ mod tests {
         let file = FileConfig::parse(&cleared).unwrap();
         assert_eq!(file.classifier_model, None);
         assert_eq!(file.skip_sfx_inpaint, Some(false));
+    }
+
+    #[test]
+    fn translate_fallbacks_validate_and_round_trip() {
+        let body = |v: serde_json::Value| serde_json::from_value::<SettingsUpdate>(v).unwrap();
+        let mut bad = body(serde_json::json!({
+            "translate_fallbacks": [{ "priority": 0, "backend": "google_web" }]
+        }));
+        assert!(bad.validate().is_err());
+
+        let mut bad = body(serde_json::json!({
+            "translate_fallbacks": [{ "priority": 1, "backend": "openai", "openai_base_url": "" }]
+        }));
+        assert!(bad.validate().is_err());
+
+        let mut u = body(serde_json::json!({
+            "translate_fallbacks": [
+                {
+                    "id": "fb-a",
+                    "priority": 10,
+                    "backend": "openai",
+                    "openai_base_url": " https://example.com/v1 ",
+                    "openai_model": " gpt-4o-mini ",
+                    "openai_prompt_style": "gemma",
+                    "openai_api_key": " sk-1 ",
+                    "translate_ttl": 300
+                },
+                {
+                    "priority": 2,
+                    "backend": "google_web"
+                }
+            ]
+        }));
+        u.validate().unwrap();
+        let out = apply_update("", &u).unwrap();
+        let file = FileConfig::parse(&out).unwrap();
+        let fbs = file.translate_fallbacks.unwrap();
+        assert_eq!(fbs.len(), 2);
+        assert_eq!(fbs[0].id, "fb-a");
+        assert_eq!(fbs[0].openai_base_url, "https://example.com/v1");
+        assert_eq!(fbs[0].openai_model, "gpt-4o-mini");
+        assert_eq!(
+            fbs[0].openai_api_key.as_ref().map(Secret::expose),
+            Some("sk-1")
+        );
+        assert_eq!(fbs[0].translate_ttl, 300);
+        assert_eq!(fbs[1].id, "fb-1");
+
+        let mut clear = body(serde_json::json!({ "translate_fallbacks": [] }));
+        clear.validate().unwrap();
+        let cleared = apply_update(&out, &clear).unwrap();
+        assert!(!cleared.contains("translate_fallbacks"));
+    }
+
+    #[test]
+    fn translate_circuit_breaker_validates_and_persists() {
+        let body = |v: serde_json::Value| serde_json::from_value::<SettingsUpdate>(v).unwrap();
+        let mut bad_low = body(serde_json::json!({ "translate_fail_threshold": 0 }));
+        assert!(bad_low.validate().is_err());
+
+        let mut bad_high = body(serde_json::json!({ "translate_fail_threshold": 21 }));
+        assert!(bad_high.validate().is_err());
+
+        let mut bad_cd = body(serde_json::json!({ "translate_cooldown_minutes": 1441 }));
+        assert!(bad_cd.validate().is_err());
+
+        let mut u = body(serde_json::json!({
+            "translate_fail_threshold": 7,
+            "translate_cooldown_minutes": 15
+        }));
+        u.validate().unwrap();
+        let out = apply_update("", &u).unwrap();
+        let file = FileConfig::parse(&out).unwrap();
+        assert_eq!(file.translate_fail_threshold, Some(7));
+        assert_eq!(file.translate_cooldown_minutes, Some(15));
     }
 }

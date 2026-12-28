@@ -17,7 +17,9 @@ use tracing::{info, warn};
 
 use crate::api::ApiError;
 use crate::cache::Cache;
-use crate::config::{Config, FileConfig, Overrides};
+use crate::config::{
+    Config, FileConfig, Overrides, TranslateFallback, validate_translate_fallbacks,
+};
 use crate::engine::classify::{RegionRole, RegionStyle};
 use crate::engine::device::{OrtOptLevel, WebGpuValidation};
 use crate::jobs::Jobs;
@@ -31,7 +33,7 @@ use crate::translate::{BackendKind, PromptStyle, lang};
 use crate::update::Updater;
 
 pub use routes::routes;
-use store::SettingsUpdate;
+use store::{FallbackUpdate, SettingsUpdate};
 
 const LIVE: &str = "live";
 const RESTART: &str = "restart";
@@ -830,6 +832,24 @@ impl Settings {
                 saved.and_then(|f| f.translate_ttl),
                 default.translate_ttl,
             ),
+            translate_fallbacks: live_field(
+                tr.fallbacks.iter().map(fallback_view).collect(),
+                saved
+                    .and_then(|f| f.translate_fallbacks.clone())
+                    .and_then(|list| validate_translate_fallbacks(list).ok())
+                    .map(|list| list.iter().map(fallback_view).collect()),
+                Vec::new(),
+            ),
+            translate_fail_threshold: live_field(
+                tr.translate_fail_threshold,
+                saved.and_then(|f| f.translate_fail_threshold),
+                default.translate_fail_threshold,
+            ),
+            translate_cooldown_minutes: live_field(
+                tr.translate_cooldown_minutes,
+                saved.and_then(|f| f.translate_cooldown_minutes),
+                default.translate_cooldown_minutes,
+            ),
             allow_client_translator: live_field(
                 tr.allow_client_translator,
                 saved.and_then(|f| f.allow_client_translator),
@@ -927,6 +947,15 @@ impl Settings {
         {
             // Keep disk write and in-memory updates in one transaction so concurrent PUTs cannot reorder them.
             let _guard = self.apply_lock.lock().await;
+            if let Some(fallbacks) = &mut update.translate_fallbacks {
+                let existing = self
+                    .translate
+                    .read()
+                    .expect("lock poisoned")
+                    .fallbacks
+                    .clone();
+                resolve_fallback_keys(fallbacks, &existing);
+            }
             let written = update.clone();
             let file_for_read = file.clone();
             let saved = spawn_blocking(move || {
@@ -1061,9 +1090,11 @@ impl Settings {
             }
             {
                 let mut tr = self.translate.write().expect("lock poisoned");
+                let mut reset_health = false;
                 if let Some(v) = update.translate_backend {
                     changed.push("translate_backend");
                     tr.backend = v;
+                    reset_health = true;
                 }
                 if let Some(v) = &update.translate_target {
                     changed.push("translate_target");
@@ -1072,26 +1103,64 @@ impl Settings {
                 if let Some(v) = &update.openai_base_url {
                     changed.push("openai_base_url");
                     tr.openai_base_url.clone_from(v);
+                    reset_health = true;
                 }
                 if let Some(v) = &update.openai_model {
                     changed.push("openai_model");
                     tr.openai_model.clone_from(v);
+                    reset_health = true;
                 }
                 if let Some(v) = &update.openai_prompt_style {
                     changed.push("openai_prompt_style");
                     tr.openai_prompt_style = PromptStyle::parse_opt(v).unwrap_or(None);
+                    reset_health = true;
                 }
                 if let Some(key) = update.openai_api_key {
                     changed.push("openai_api_key");
                     tr.openai_api_key = key;
+                    reset_health = true;
                 }
                 if let Some(v) = update.translate_ttl {
                     changed.push("translate_ttl");
                     tr.translate_ttl = v;
                 }
+                if let Some(fallbacks) = update.translate_fallbacks {
+                    changed.push("translate_fallbacks");
+                    tr.fallbacks = fallbacks
+                        .into_iter()
+                        .map(|fb| TranslateFallback {
+                            id: fb.id.unwrap_or_default(),
+                            priority: fb.priority,
+                            backend: fb.backend,
+                            openai_base_url: fb.openai_base_url,
+                            openai_model: fb.openai_model,
+                            openai_prompt_style: fb
+                                .openai_prompt_style
+                                .as_deref()
+                                .and_then(|s| PromptStyle::parse_opt(s).ok())
+                                .flatten(),
+                            openai_api_key: fb.openai_api_key.flatten(),
+                            translate_ttl: fb.translate_ttl,
+                        })
+                        .collect();
+                    reset_health = true;
+                }
+                if let Some(v) = update.translate_fail_threshold {
+                    changed.push("translate_fail_threshold");
+                    tr.translate_fail_threshold = v;
+                    reset_health = true;
+                }
+                if let Some(v) = update.translate_cooldown_minutes {
+                    changed.push("translate_cooldown_minutes");
+                    tr.translate_cooldown_minutes = v;
+                    reset_health = true;
+                }
                 if let Some(v) = update.allow_client_translator {
                     changed.push("allow_client_translator");
                     tr.allow_client_translator = v;
+                }
+                if reset_health {
+                    tr.health.clear();
                 }
             }
             if let Some(list) = update.allowed_lrr_servers {
@@ -1257,10 +1326,54 @@ struct SettingsFields {
     /// Write-only: the key itself is never sent.
     openai_api_key: SecretView,
     translate_ttl: FieldView<u64>,
+    translate_fallbacks: FieldView<Vec<FallbackView>>,
+    translate_fail_threshold: FieldView<u32>,
+    translate_cooldown_minutes: FieldView<u64>,
     allow_client_translator: FieldView<bool>,
     region_roles: FieldView<BTreeMap<RegionRole, RolePolicy>>,
     region_styles: FieldView<BTreeMap<RegionStyle, StyleOverride>>,
     role_styles: FieldView<BTreeMap<RegionRole, StyleOverride>>,
+}
+
+/// A fallback translator entry in `SettingsView`; never includes the API key.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+struct FallbackView {
+    id: String,
+    priority: u32,
+    backend: &'static str,
+    openai_base_url: String,
+    openai_model: String,
+    openai_prompt_style: &'static str,
+    openai_api_key_set: bool,
+    translate_ttl: u64,
+}
+
+fn fallback_view(fb: &TranslateFallback) -> FallbackView {
+    FallbackView {
+        id: fb.id.clone(),
+        priority: fb.priority,
+        backend: fb.backend.as_str(),
+        openai_base_url: fb.openai_base_url.clone(),
+        openai_model: fb.openai_model.clone(),
+        openai_prompt_style: fb.openai_prompt_style.map_or("auto", PromptStyle::as_str),
+        openai_api_key_set: fb.openai_api_key.is_some(),
+        translate_ttl: fb.translate_ttl,
+    }
+}
+
+/// Preserves saved fallback API keys when the update omits them (or sends `""`).
+fn resolve_fallback_keys(updates: &mut [FallbackUpdate], existing: &[TranslateFallback]) {
+    for fb in updates {
+        if fb.openai_api_key.is_none()
+            && let Some(prev) = fb
+                .id
+                .as_deref()
+                .and_then(|id| existing.iter().find(|e| e.id == id))
+            && let Some(key) = &prev.openai_api_key
+        {
+            fb.openai_api_key = Some(Some(key.clone()));
+        }
+    }
 }
 
 /// A secret setting: only whether it is set.
@@ -1608,5 +1721,148 @@ mod tests {
         }))
         .unwrap();
         assert!(Arc::clone(&s).apply(bad).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn translate_fallbacks_persist_live_and_preserve_or_clear_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path(), 1, 1));
+        let jobs = Jobs::new(
+            Arc::new(DummyRecognizer),
+            Arc::clone(&cache),
+            crate::jobs::JobsConfig::default(),
+            reqwest::Client::new(),
+        );
+        let config_path = dir.path().join("config.toml");
+        let s = Arc::new(Settings::new(
+            &Config::default(),
+            Some(config_path.clone()),
+            Overrides::default(),
+            cache,
+        ));
+
+        let update: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "translate_fallbacks": [{
+                "id": "fb-1",
+                "priority": 10,
+                "backend": "openai",
+                "openai_base_url": "http://127.0.0.1:1234/v1",
+                "openai_model": "m1",
+                "openai_api_key": "sk-fb-1",
+                "translate_ttl": 60
+            }]
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(update).await.unwrap();
+        assert!(!s.has_restart_pending());
+        let (saved, err) = s.read_saved();
+        assert!(err.is_none());
+        let view = s.view(&jobs, saved.as_ref(), err, 0);
+        let json = serde_json::to_string(&view).unwrap();
+        assert!(!json.contains("sk-fb-1"));
+        assert!(view.fields.translate_fallbacks.value[0].openai_api_key_set);
+
+        // Omit key on edit -> key is preserved.
+        let keep: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "translate_fallbacks": [{
+                "id": "fb-1",
+                "priority": 5,
+                "backend": "openai",
+                "openai_base_url": "http://127.0.0.1:1234/v1",
+                "openai_model": "m2"
+            }]
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(keep).await.unwrap();
+        let td = s.translate_defaults();
+        assert_eq!(td.fallbacks[0].priority, 5);
+        assert_eq!(td.fallbacks[0].openai_model, "m2");
+        assert_eq!(
+            td.fallbacks[0].openai_api_key.as_ref().map(|k| k.expose()),
+            Some("sk-fb-1")
+        );
+
+        // Explicit null clears key.
+        let clear: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "translate_fallbacks": [{
+                "id": "fb-1",
+                "priority": 5,
+                "backend": "openai",
+                "openai_base_url": "http://127.0.0.1:1234/v1",
+                "openai_model": "m2",
+                "openai_api_key": null
+            }]
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(clear).await.unwrap();
+        assert!(s.translate_defaults().fallbacks[0].openai_api_key.is_none());
+        let raw = std::fs::read_to_string(&config_path).unwrap();
+        assert!(!raw.contains("sk-fb-1"));
+    }
+
+    #[tokio::test]
+    async fn translate_circuit_breaker_live_update_and_health_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Arc::new(Cache::new(dir.path(), 1, 1));
+        let jobs = Jobs::new(
+            Arc::new(DummyRecognizer),
+            Arc::clone(&cache),
+            crate::jobs::JobsConfig::default(),
+            reqwest::Client::new(),
+        );
+        let config_path = dir.path().join("config.toml");
+        let s = Arc::new(Settings::new(
+            &Config::default(),
+            Some(config_path),
+            Overrides::default(),
+            cache,
+        ));
+
+        // Mark an endpoint down.
+        let now = std::time::Instant::now();
+        s.translate_defaults().health.record_failure(
+            "openai|http://a:1|m|chat_json|p3",
+            1,
+            std::time::Duration::from_secs(300),
+            now,
+        );
+        assert!(
+            s.translate_defaults()
+                .health
+                .is_down("openai|http://a:1|m|chat_json|p3", now)
+        );
+
+        // Save new threshold/cooldown -> updates live and clears health.
+        let update: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "translate_fail_threshold": 5,
+            "translate_cooldown_minutes": 10
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(update).await.unwrap();
+        assert!(!s.has_restart_pending());
+        let td = s.translate_defaults();
+        assert_eq!(td.translate_fail_threshold, 5);
+        assert_eq!(td.translate_cooldown_minutes, 10);
+        assert!(!td.health.is_down("openai|http://a:1|m|chat_json|p3", now));
+
+        let (saved, err) = s.read_saved();
+        assert!(err.is_none());
+        let view = s.view(&jobs, saved.as_ref(), err, 0);
+        assert_eq!(view.fields.translate_fail_threshold.value, 5);
+        assert_eq!(view.fields.translate_cooldown_minutes.value, 10);
+
+        // Changing a translator field also clears health.
+        td.health.record_failure(
+            "openai|http://b:1|m|chat_json|p3",
+            1,
+            std::time::Duration::from_secs(300),
+            now,
+        );
+        let model_update: SettingsUpdate = serde_json::from_value(serde_json::json!({
+            "openai_model": "new-model"
+        }))
+        .unwrap();
+        Arc::clone(&s).apply(model_update).await.unwrap();
+        assert!(!td.health.is_down("openai|http://b:1|m|chat_json|p3", now));
     }
 }
