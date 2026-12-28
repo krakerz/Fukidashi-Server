@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [0.21.0] — 2026-12-27
+
+### Added
+- Auto-fetching OpenAI-compatible model dropdown in `/settings` (with always-visible refresh, connection status, and `POST /v1/settings/models` support for unsaved URLs/keys and custom prefixes).
+- Configurable priority-ordered translation fallbacks (`[[translate_fallbacks]]`) in `config.toml` and `/settings` with add/delete controls and per-fallback OpenAI model pickers.
+- Per-API translator circuit breaker with independent cooldown timers (`translate_fail_threshold`, `translate_cooldown_minutes`) in `config.toml` and `/settings` so down endpoints are skipped during cooldown instead of spamming errors.
+
+### Changed
+- Redesigned `/settings` into a dark-only warm sumi-charcoal interface with a full-height sidebar, constant-height Stage header with a live pipeline panel, equal-height multi-hue Status cards, and flat standalone settings rows.
+
 ## [0.20.0] — 2026-12-27
 
 ### Added

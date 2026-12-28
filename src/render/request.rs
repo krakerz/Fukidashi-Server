@@ -7,9 +7,11 @@ use serde::Deserialize;
 use url::Url;
 
 use super::{RenderProfile, RenderStyle, TranslatorSource, parse_hex_color};
-use crate::config::Config;
+use crate::config::{Config, TranslateFallback};
 use crate::translate::lang::{self, AUTO};
-use crate::translate::{BackendKind, Glossary, PromptStyle, Secret, Translator, TranslatorSpec};
+use crate::translate::{
+    BackendKind, Glossary, PromptStyle, Secret, Translator, TranslatorHealth, TranslatorSpec,
+};
 
 /// Most glossary entries a profile may carry.
 const MAX_GLOSSARY: usize = 500;
@@ -17,7 +19,7 @@ const MAX_GLOSSARY: usize = 500;
 const MAX_GLOSSARY_TERM: usize = 200;
 
 /// Server-side translation defaults (config keys `translate_*`, `openai_*`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct TranslateDefaults {
     pub backend: BackendKind,
     pub target: String,
@@ -27,6 +29,14 @@ pub struct TranslateDefaults {
     pub openai_api_key: Option<Secret>,
     /// Idle unload TTL in seconds sent to OpenAI-compatible servers (0 = omit).
     pub translate_ttl: u64,
+    /// Fallback translators tried in ascending priority order when the primary fails.
+    pub fallbacks: Vec<TranslateFallback>,
+    /// Consecutive failures before marking a translator down for cooldown.
+    pub translate_fail_threshold: u32,
+    /// Minutes to skip a down translator before retrying it (0 = disabled).
+    pub translate_cooldown_minutes: u64,
+    /// Shared per-API circuit breaker state across requests built from these defaults.
+    pub health: Arc<TranslatorHealth>,
     /// Whether a client may bring its own translator (and key).
     pub allow_client_translator: bool,
 }
@@ -41,6 +51,10 @@ impl TranslateDefaults {
             openai_prompt_style: config.openai_prompt_style,
             openai_api_key: config.openai_api_key.clone(),
             translate_ttl: config.translate_ttl,
+            fallbacks: config.translate_fallbacks.clone(),
+            translate_fail_threshold: config.translate_fail_threshold,
+            translate_cooldown_minutes: config.translate_cooldown_minutes,
+            health: Arc::new(TranslatorHealth::new()),
             allow_client_translator: config.allow_client_translator,
         }
     }
@@ -182,15 +196,28 @@ impl RenderRequest {
                 "glossary: at most {MAX_GLOSSARY} entries of {MAX_GLOSSARY_TERM} characters"
             ));
         }
-        let (spec, translator_source) =
+        let (translator, translator_source) =
             match self.translator.filter(|_| defaults.allow_client_translator) {
-                Some(t) => (client_spec(t, defaults)?, TranslatorSource::Client),
-                None => (server_spec(defaults)?, TranslatorSource::Server),
+                Some(t) => (
+                    Translator::new(client_spec(t, defaults)?, client.clone()),
+                    TranslatorSource::Client,
+                ),
+                None => (
+                    Translator::with_fallbacks(
+                        server_spec(defaults)?,
+                        fallback_specs(&defaults.fallbacks),
+                        client.clone(),
+                        Arc::clone(&defaults.health),
+                        defaults.translate_fail_threshold,
+                        Duration::from_secs(defaults.translate_cooldown_minutes.saturating_mul(60)),
+                    ),
+                    TranslatorSource::Server,
+                ),
             };
         Ok(RenderProfile {
             source_lang,
             target_lang,
-            translator: Arc::new(Translator::new(spec, client.clone())),
+            translator: Arc::new(translator),
             translator_source,
             style,
             skip_outside_bubbles: self.skip_outside_bubbles.unwrap_or(false),
@@ -200,6 +227,41 @@ impl RenderRequest {
             split_parts: true,
         })
     }
+}
+
+fn fallback_specs(fallbacks: &[TranslateFallback]) -> Vec<TranslatorSpec> {
+    let mut ordered: Vec<(u32, usize, &TranslateFallback)> = fallbacks
+        .iter()
+        .enumerate()
+        .map(|(idx, fb)| (fb.priority, idx, fb))
+        .collect();
+    ordered.sort_by_key(|(priority, idx, _)| (*priority, *idx));
+
+    let mut specs = Vec::with_capacity(ordered.len());
+    for (_, _, fb) in ordered {
+        let spec = match fb.backend {
+            BackendKind::Openai => match openai_spec(
+                &fb.openai_base_url,
+                fb.openai_model.clone(),
+                fb.openai_api_key.clone(),
+            ) {
+                Ok(mut spec) => {
+                    if let Some(style) = fb.openai_prompt_style {
+                        spec.prompt_style = style;
+                    }
+                    spec.ttl = (fb.translate_ttl > 0).then_some(fb.translate_ttl);
+                    spec
+                }
+                Err(error) => {
+                    tracing::warn!(id = %fb.id, %error, "skipping invalid openai fallback");
+                    continue;
+                }
+            },
+            kind => TranslatorSpec::new(kind),
+        };
+        specs.push(spec);
+    }
+    specs
 }
 
 fn server_spec(d: &TranslateDefaults) -> Result<TranslatorSpec, String> {
@@ -367,5 +429,48 @@ mod tests {
         .unwrap();
         assert_eq!(shared.api_key, Some(Secret::new("sk-server")));
         assert_eq!(shared.base_url, "http://server.lan:1234");
+    }
+
+    #[test]
+    fn fallback_specs_sort_by_priority_then_original_order() {
+        let fallbacks = vec![
+            TranslateFallback {
+                id: "high-num".into(),
+                priority: 20,
+                backend: BackendKind::BingWeb,
+                openai_base_url: String::new(),
+                openai_model: String::new(),
+                openai_prompt_style: None,
+                openai_api_key: None,
+                translate_ttl: 0,
+            },
+            TranslateFallback {
+                id: "low-a".into(),
+                priority: 5,
+                backend: BackendKind::DeeplWeb,
+                openai_base_url: String::new(),
+                openai_model: String::new(),
+                openai_prompt_style: None,
+                openai_api_key: None,
+                translate_ttl: 0,
+            },
+            TranslateFallback {
+                id: "low-b".into(),
+                priority: 5,
+                backend: BackendKind::Openai,
+                openai_base_url: "http://127.0.0.1:9999/v1".into(),
+                openai_model: "m".into(),
+                openai_prompt_style: Some(PromptStyle::Index),
+                openai_api_key: Some(Secret::new("sk-fb")),
+                translate_ttl: 60,
+            },
+        ];
+        let specs = fallback_specs(&fallbacks);
+        assert_eq!(specs.len(), 3);
+        assert_eq!(specs[0].kind, BackendKind::DeeplWeb);
+        assert_eq!(specs[1].kind, BackendKind::Openai);
+        assert_eq!(specs[1].prompt_style, PromptStyle::Index);
+        assert_eq!(specs[1].ttl, Some(60));
+        assert_eq!(specs[2].kind, BackendKind::BingWeb);
     }
 }

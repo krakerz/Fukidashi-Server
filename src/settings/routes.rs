@@ -31,7 +31,7 @@ pub fn routes(settings: Arc<Settings>) -> Router<AppState> {
         .route("/v1/settings/restart", post(restart))
         .route("/v1/settings/update", get(get_update).post(post_update))
         .route("/v1/settings/logs", get(get_logs))
-        .route("/v1/settings/models", get(get_models))
+        .route("/v1/settings/models", get(get_models).post(post_models))
         .route_layer(middleware::from_fn_with_state(settings, local_only))
 }
 
@@ -218,6 +218,13 @@ struct ModelsQuery {
     base_url: Option<String>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ModelsRequest {
+    base_url: Option<String>,
+    api_key: Option<String>,
+    fallback_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 struct TranslateModelItem {
     id: String,
@@ -298,12 +305,69 @@ async fn fetch_models_json(
         .map_err(|e| format!("invalid JSON: {e}"))
 }
 
-async fn get_models(
-    State(state): State<AppState>,
-    Query(q): Query<ModelsQuery>,
-) -> Json<ModelsResponse> {
+fn same_origin(a: &reqwest::Url, b: &reqwest::Url) -> bool {
+    a.scheme() == b.scheme()
+        && a.host_str() == b.host_str()
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
+fn model_probe_urls(base_url: &str) -> Vec<String> {
+    let trimmed = base_url.trim_end_matches('/');
+    let host_root = match reqwest::Url::parse(trimmed) {
+        Ok(parsed) => {
+            let mut root = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap_or(""));
+            if let Some(port) = parsed.port() {
+                root.push(':');
+                root.push_str(&port.to_string());
+            }
+            root
+        }
+        Err(_) => trimmed.strip_suffix("/v1").unwrap_or(trimmed).to_owned(),
+    };
+    let mut urls = Vec::with_capacity(3);
+    for candidate in [
+        format!("{host_root}/api/v0/models"),
+        format!("{trimmed}/models"),
+        format!("{host_root}/v1/models"),
+    ] {
+        if !urls.contains(&candidate) {
+            urls.push(candidate);
+        }
+    }
+    urls
+}
+
+fn resolve_models_api_key<'a>(
+    defaults: &'a crate::render::request::TranslateDefaults,
+    target_url: &reqwest::Url,
+    req_api_key: Option<&'a str>,
+    fallback_id: Option<&str>,
+) -> Option<&'a str> {
+    if let Some(key) = req_api_key.map(str::trim).filter(|k| !k.is_empty()) {
+        return Some(key);
+    }
+    if let Some(id) = fallback_id.map(str::trim).filter(|s| !s.is_empty())
+        && let Some(fb) = defaults.fallbacks.iter().find(|f| f.id == id)
+    {
+        let matches_host = reqwest::Url::parse(fb.openai_base_url.trim())
+            .ok()
+            .is_some_and(|cfg_url| same_origin(&cfg_url, target_url));
+        if matches_host {
+            return fb.openai_api_key.as_ref().map(|k| k.expose());
+        }
+        return None;
+    }
+    let same_host = reqwest::Url::parse(defaults.openai_base_url.trim())
+        .ok()
+        .is_some_and(|cfg_url| same_origin(&cfg_url, target_url));
+    same_host
+        .then(|| defaults.openai_api_key.as_ref().map(|k| k.expose()))
+        .flatten()
+}
+
+async fn resolve_models(state: AppState, req: ModelsRequest) -> Json<ModelsResponse> {
     let defaults = state.settings.translate_defaults();
-    let raw_base = q
+    let raw_base = req
         .base_url
         .as_deref()
         .map(str::trim)
@@ -328,21 +392,13 @@ async fn get_models(
             error: Some("openai_base_url must be http(s)".into()),
         });
     }
-    // Only send the stored API key when querying the configured host.
-    let same_host = reqwest::Url::parse(defaults.openai_base_url.trim())
-        .ok()
-        .is_some_and(|cfg_url| {
-            cfg_url.scheme() == parsed.scheme()
-                && cfg_url.host_str() == parsed.host_str()
-                && cfg_url.port_or_known_default() == parsed.port_or_known_default()
-        });
-    let api_key = same_host
-        .then(|| defaults.openai_api_key.as_ref().map(|k| k.expose()))
-        .flatten();
-
-    let host_root = trimmed.strip_suffix("/v1").unwrap_or(trimmed);
-    let v0_url = format!("{host_root}/api/v0/models");
-    let v1_url = format!("{host_root}/v1/models");
+    let api_key = resolve_models_api_key(
+        &defaults,
+        &parsed,
+        req.api_key.as_deref(),
+        req.fallback_id.as_deref(),
+    );
+    let urls = model_probe_urls(trimmed);
 
     let client = match reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(5))
@@ -357,22 +413,52 @@ async fn get_models(
         }
     };
 
-    match fetch_models_json(&client, &v0_url, api_key).await {
-        Ok(payload) => Json(ModelsResponse {
-            models: filter_models_payload(payload),
-            error: None,
-        }),
-        Err(_) => match fetch_models_json(&client, &v1_url, api_key).await {
-            Ok(payload) => Json(ModelsResponse {
-                models: filter_models_payload(payload),
-                error: None,
-            }),
-            Err(e) => Json(ModelsResponse {
-                models: Vec::new(),
-                error: Some(e),
-            }),
-        },
+    let mut last_error = None;
+    for url in urls {
+        match fetch_models_json(&client, &url, api_key).await {
+            Ok(payload) => {
+                return Json(ModelsResponse {
+                    models: filter_models_payload(payload),
+                    error: None,
+                });
+            }
+            Err(e) => last_error = Some(e),
+        }
     }
+    Json(ModelsResponse {
+        models: Vec::new(),
+        error: last_error,
+    })
+}
+
+async fn get_models(
+    State(state): State<AppState>,
+    Query(q): Query<ModelsQuery>,
+) -> Json<ModelsResponse> {
+    resolve_models(
+        state,
+        ModelsRequest {
+            base_url: q.base_url,
+            ..ModelsRequest::default()
+        },
+    )
+    .await
+}
+
+async fn post_models(
+    State(state): State<AppState>,
+    body: Result<Json<ModelsRequest>, JsonRejection>,
+) -> Json<ModelsResponse> {
+    let req = match body {
+        Ok(Json(req)) => req,
+        Err(r) => {
+            return Json(ModelsResponse {
+                models: Vec::new(),
+                error: Some(r.body_text()),
+            });
+        }
+    };
+    resolve_models(state, req).await
 }
 
 #[cfg(test)]
@@ -423,6 +509,84 @@ mod tests {
                     state: Some("not-loaded".into()),
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn model_probe_urls_preserve_custom_prefixes() {
+        assert_eq!(
+            model_probe_urls("http://localhost:1234/v1"),
+            vec![
+                "http://localhost:1234/api/v0/models",
+                "http://localhost:1234/v1/models",
+            ]
+        );
+        assert_eq!(
+            model_probe_urls("https://generativelanguage.googleapis.com/v1beta/openai/"),
+            vec![
+                "https://generativelanguage.googleapis.com/api/v0/models",
+                "https://generativelanguage.googleapis.com/v1beta/openai/models",
+                "https://generativelanguage.googleapis.com/v1/models",
+            ]
+        );
+        assert_eq!(
+            model_probe_urls("http://localhost:1234"),
+            vec![
+                "http://localhost:1234/api/v0/models",
+                "http://localhost:1234/models",
+                "http://localhost:1234/v1/models",
+            ]
+        );
+    }
+
+    #[test]
+    fn resolve_models_api_key_prefers_request_then_matching_host() {
+        let defaults = crate::render::request::TranslateDefaults {
+            backend: crate::translate::BackendKind::Openai,
+            target: "en".into(),
+            openai_base_url: "http://primary.local:1234/v1".into(),
+            openai_model: "m1".into(),
+            openai_prompt_style: None,
+            openai_api_key: Some(crate::translate::Secret::new("sk-primary")),
+            translate_ttl: 0,
+            fallbacks: vec![crate::config::TranslateFallback {
+                id: "fb-1".into(),
+                priority: 1,
+                backend: crate::translate::BackendKind::Openai,
+                openai_base_url: "http://fb.local:8080/v1".into(),
+                openai_model: "m2".into(),
+                openai_prompt_style: None,
+                openai_api_key: Some(crate::translate::Secret::new("sk-fb")),
+                translate_ttl: 0,
+            }],
+            translate_fail_threshold: crate::config::DEFAULT_TRANSLATE_FAIL_THRESHOLD,
+            translate_cooldown_minutes: crate::config::DEFAULT_TRANSLATE_COOLDOWN_MINUTES,
+            health: Arc::new(crate::translate::TranslatorHealth::new()),
+            allow_client_translator: true,
+        };
+        let fb_url = reqwest::Url::parse("http://fb.local:8080/v1").unwrap();
+        let other_url = reqwest::Url::parse("http://evil.example/v1").unwrap();
+        let primary_url = reqwest::Url::parse("http://primary.local:1234/v1").unwrap();
+
+        assert_eq!(
+            resolve_models_api_key(&defaults, &fb_url, Some(" sk-typed "), Some("fb-1")),
+            Some("sk-typed")
+        );
+        assert_eq!(
+            resolve_models_api_key(&defaults, &fb_url, None, Some("fb-1")),
+            Some("sk-fb")
+        );
+        assert_eq!(
+            resolve_models_api_key(&defaults, &other_url, None, Some("fb-1")),
+            None
+        );
+        assert_eq!(
+            resolve_models_api_key(&defaults, &primary_url, None, None),
+            Some("sk-primary")
+        );
+        assert_eq!(
+            resolve_models_api_key(&defaults, &other_url, None, None),
+            None
         );
     }
 }

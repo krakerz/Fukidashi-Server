@@ -1,6 +1,6 @@
 //! Server settings: defaults, then `config.toml`, then command-line flags.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
@@ -22,6 +22,33 @@ use crate::translate::{BackendKind, PromptStyle, Secret};
 
 /// Port the server listens on unless told otherwise.
 pub const DEFAULT_PORT: u16 = 8790;
+/// Maximum number of configured fallback translators.
+pub const MAX_TRANSLATE_FALLBACKS: usize = 16;
+/// Allowed priority range for fallback translators (lower runs first).
+pub const MIN_FALLBACK_PRIORITY: u32 = 1;
+pub const MAX_FALLBACK_PRIORITY: u32 = 999;
+/// Maximum idle unload TTL in seconds sent to OpenAI-compatible servers.
+pub const MAX_TRANSLATE_TTL: u64 = 86_400;
+/// Default consecutive failures before a translator is marked down for cooldown.
+pub const DEFAULT_TRANSLATE_FAIL_THRESHOLD: u32 = 3;
+pub const MIN_TRANSLATE_FAIL_THRESHOLD: u32 = 1;
+pub const MAX_TRANSLATE_FAIL_THRESHOLD: u32 = 20;
+/// Default cooldown duration in minutes after a translator hits the failure threshold.
+pub const DEFAULT_TRANSLATE_COOLDOWN_MINUTES: u64 = 5;
+pub const MAX_TRANSLATE_COOLDOWN_MINUTES: u64 = 1440;
+
+/// One configured fallback translator tried in ascending `priority` order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TranslateFallback {
+    pub id: String,
+    pub priority: u32,
+    pub backend: BackendKind,
+    pub openai_base_url: String,
+    pub openai_model: String,
+    pub openai_prompt_style: Option<PromptStyle>,
+    pub openai_api_key: Option<Secret>,
+    pub translate_ttl: u64,
+}
 
 /// Which execution provider runs the models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
@@ -137,6 +164,12 @@ pub struct Config {
     pub openai_api_key: Option<Secret>,
     /// Idle unload TTL in seconds sent to OpenAI-compatible servers (0 = omit).
     pub translate_ttl: u64,
+    /// Fallback translators tried in ascending `priority` order when the primary fails.
+    pub translate_fallbacks: Vec<TranslateFallback>,
+    /// Consecutive failures before marking a translator down for cooldown.
+    pub translate_fail_threshold: u32,
+    /// Minutes to skip a down translator before retrying it (0 = disabled).
+    pub translate_cooldown_minutes: u64,
     /// Let clients bring their own translator (and API key).
     pub allow_client_translator: bool,
     /// Pages rendered ahead of the reader, 0 = off.
@@ -191,12 +224,38 @@ impl Default for Config {
             openai_prompt_style: None,
             openai_api_key: None,
             translate_ttl: 0,
+            translate_fallbacks: Vec::new(),
+            translate_fail_threshold: DEFAULT_TRANSLATE_FAIL_THRESHOLD,
+            translate_cooldown_minutes: DEFAULT_TRANSLATE_COOLDOWN_MINUTES,
             allow_client_translator: true,
             render_ahead: DEFAULT_RENDER_AHEAD,
             layout: LayoutTuning::default(),
             region_behavior: RegionBehavior::default(),
         }
     }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct FileTranslateFallback {
+    #[serde(default)]
+    pub(crate) id: String,
+    #[serde(default = "default_fallback_priority")]
+    pub(crate) priority: u32,
+    pub(crate) backend: BackendKind,
+    #[serde(default)]
+    pub(crate) openai_base_url: String,
+    #[serde(default)]
+    pub(crate) openai_model: String,
+    #[serde(default)]
+    pub(crate) openai_prompt_style: Option<String>,
+    #[serde(default)]
+    pub(crate) openai_api_key: Option<Secret>,
+    #[serde(default)]
+    pub(crate) translate_ttl: u64,
+}
+
+fn default_fallback_priority() -> u32 {
+    MIN_FALLBACK_PRIORITY
 }
 
 /// Every key of `config.toml`; all optional.
@@ -238,6 +297,9 @@ pub struct FileConfig {
     pub(crate) openai_prompt_style: Option<String>,
     pub(crate) openai_api_key: Option<Secret>,
     pub(crate) translate_ttl: Option<u64>,
+    pub(crate) translate_fallbacks: Option<Vec<FileTranslateFallback>>,
+    pub(crate) translate_fail_threshold: Option<u32>,
+    pub(crate) translate_cooldown_minutes: Option<u64>,
     pub(crate) allow_client_translator: Option<bool>,
     pub(crate) render_ahead: Option<usize>,
     pub(crate) split_bubbles: Option<bool>,
@@ -281,6 +343,72 @@ impl FileConfig {
     pub(crate) fn parse(text: &str) -> Result<Self> {
         Ok(toml::from_str(text)?)
     }
+}
+
+/// Assigns a unique fallback id, reusing `raw` when non-empty and unused.
+pub(crate) fn assign_fallback_id(raw: &str, used: &mut HashSet<String>) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty() && used.insert(trimmed.to_owned()) {
+        return trimmed.to_owned();
+    }
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("fb-{n}");
+        if used.insert(candidate.clone()) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Validates and normalises `[[translate_fallbacks]]` entries from `config.toml`.
+///
+/// # Errors
+/// Too many entries, priority/TTL out of range, invalid prompt style, or missing/invalid URL for
+/// an `openai` fallback.
+pub(crate) fn validate_translate_fallbacks(
+    entries: Vec<FileTranslateFallback>,
+) -> Result<Vec<TranslateFallback>> {
+    if entries.len() > MAX_TRANSLATE_FALLBACKS {
+        bail!("translate_fallbacks: at most {MAX_TRANSLATE_FALLBACKS} entries allowed");
+    }
+    let mut used = HashSet::new();
+    let mut out = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.into_iter().enumerate() {
+        let label = format!("translate_fallbacks[{idx}]");
+        if !(MIN_FALLBACK_PRIORITY..=MAX_FALLBACK_PRIORITY).contains(&entry.priority) {
+            bail!(
+                "{label}.priority must be between {MIN_FALLBACK_PRIORITY} and {MAX_FALLBACK_PRIORITY}"
+            );
+        }
+        if entry.translate_ttl > MAX_TRANSLATE_TTL {
+            bail!("{label}.translate_ttl must be at most {MAX_TRANSLATE_TTL}");
+        }
+        let id = assign_fallback_id(&entry.id, &mut used);
+        let openai_base_url = entry.openai_base_url.trim().to_owned();
+        if entry.backend == BackendKind::Openai {
+            if openai_base_url.is_empty() {
+                bail!("{label}.openai_base_url is required for the openai backend");
+            }
+            lrr::normalize_base(&openai_base_url)
+                .with_context(|| format!("{label}.openai_base_url must be an http(s) URL"))?;
+        }
+        let openai_prompt_style = match entry.openai_prompt_style.as_deref() {
+            Some(style) => PromptStyle::parse_opt(style).with_context(|| label.clone())?,
+            None => None,
+        };
+        out.push(TranslateFallback {
+            id,
+            priority: entry.priority,
+            backend: entry.backend,
+            openai_base_url,
+            openai_model: entry.openai_model.trim().to_owned(),
+            openai_prompt_style,
+            openai_api_key: entry.openai_api_key.filter(|k| !k.is_empty()),
+            translate_ttl: entry.translate_ttl,
+        });
+    }
+    Ok(out)
 }
 
 /// Normalises and de-duplicates `allowed_lrr_servers` entries (order kept).
@@ -490,7 +618,29 @@ impl Config {
             .openai_api_key
             .filter(|k| !k.is_empty())
             .or(self.openai_api_key.take());
-        self.translate_ttl = f.translate_ttl.unwrap_or(self.translate_ttl).min(86_400);
+        self.translate_ttl = f
+            .translate_ttl
+            .unwrap_or(self.translate_ttl)
+            .min(MAX_TRANSLATE_TTL);
+        if let Some(fallbacks) = f.translate_fallbacks {
+            self.translate_fallbacks = validate_translate_fallbacks(fallbacks)?;
+        }
+        if let Some(v) = f.translate_fail_threshold {
+            if !(MIN_TRANSLATE_FAIL_THRESHOLD..=MAX_TRANSLATE_FAIL_THRESHOLD).contains(&v) {
+                bail!(
+                    "translate_fail_threshold: must be between {MIN_TRANSLATE_FAIL_THRESHOLD} and {MAX_TRANSLATE_FAIL_THRESHOLD}"
+                );
+            }
+            self.translate_fail_threshold = v;
+        }
+        if let Some(v) = f.translate_cooldown_minutes {
+            if v > MAX_TRANSLATE_COOLDOWN_MINUTES {
+                bail!(
+                    "translate_cooldown_minutes: must be between 0 and {MAX_TRANSLATE_COOLDOWN_MINUTES}"
+                );
+            }
+            self.translate_cooldown_minutes = v;
+        }
         self.allow_client_translator = f
             .allow_client_translator
             .unwrap_or(self.allow_client_translator);
@@ -676,5 +826,118 @@ mod tests {
         assert_eq!(c.allowed_lrr_servers, ["http://lrr.local:3000"]);
         std::fs::write(&path, "allowed_lrr_servers = [\"ftp://x\"]\n").unwrap();
         assert!(Config::load(Some(&path), Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn translate_fallbacks_load_validate_and_redact_keys() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+[[translate_fallbacks]]
+priority = 20
+backend = "openai"
+openai_base_url = "https://example.com/v1"
+openai_model = "gpt-4o-mini"
+openai_prompt_style = "gemma"
+openai_api_key = "sk-fb-secret"
+translate_ttl = 120
+
+[[translate_fallbacks]]
+priority = 5
+backend = "google_web"
+"#,
+        )
+        .unwrap();
+        let c = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert_eq!(c.translate_fallbacks.len(), 2);
+        assert_eq!(c.translate_fallbacks[0].id, "fb-1");
+        assert_eq!(c.translate_fallbacks[0].priority, 20);
+        assert_eq!(
+            c.translate_fallbacks[0].openai_prompt_style,
+            Some(PromptStyle::Gemma)
+        );
+        assert_eq!(c.translate_fallbacks[0].translate_ttl, 120);
+        assert_eq!(
+            c.translate_fallbacks[0]
+                .openai_api_key
+                .as_ref()
+                .map(Secret::expose),
+            Some("sk-fb-secret")
+        );
+        assert_eq!(c.translate_fallbacks[1].id, "fb-2");
+        assert_eq!(c.translate_fallbacks[1].backend, BackendKind::GoogleWeb);
+        assert!(!format!("{c:?}").contains("sk-fb-secret"));
+
+        // Invalid priority
+        std::fs::write(
+            &path,
+            "[[translate_fallbacks]]\npriority = 0\nbackend = \"google_web\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(Some(&path), Overrides::default()).is_err());
+
+        // Missing base_url for openai
+        std::fs::write(
+            &path,
+            "[[translate_fallbacks]]\npriority = 1\nbackend = \"openai\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(Some(&path), Overrides::default()).is_err());
+
+        // Invalid base_url scheme
+        std::fs::write(
+            &path,
+            "[[translate_fallbacks]]\npriority = 1\nbackend = \"openai\"\nopenai_base_url = \"ftp://bad\"\n",
+        )
+        .unwrap();
+        assert!(Config::load(Some(&path), Overrides::default()).is_err());
+    }
+
+    #[test]
+    fn translate_circuit_breaker_defaults_and_validation() {
+        let defaults = Config::default();
+        assert_eq!(
+            defaults.translate_fail_threshold,
+            DEFAULT_TRANSLATE_FAIL_THRESHOLD
+        );
+        assert_eq!(
+            defaults.translate_cooldown_minutes,
+            DEFAULT_TRANSLATE_COOLDOWN_MINUTES
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+
+        std::fs::write(
+            &path,
+            "translate_fail_threshold = 5\ntranslate_cooldown_minutes = 0\n",
+        )
+        .unwrap();
+        let c = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert_eq!(c.translate_fail_threshold, 5);
+        assert_eq!(c.translate_cooldown_minutes, 0);
+
+        std::fs::write(
+            &path,
+            "translate_fail_threshold = 20\ntranslate_cooldown_minutes = 1440\n",
+        )
+        .unwrap();
+        let c = Config::load(Some(&path), Overrides::default()).unwrap();
+        assert_eq!(c.translate_fail_threshold, 20);
+        assert_eq!(c.translate_cooldown_minutes, 1440);
+
+        for bad in [
+            "translate_fail_threshold = 0\n",
+            "translate_fail_threshold = 21\n",
+            "translate_cooldown_minutes = 1441\n",
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(
+                Config::load(Some(&path), Overrides::default()).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

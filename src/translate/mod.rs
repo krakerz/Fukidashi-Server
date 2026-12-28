@@ -1,10 +1,11 @@
 //! Translation backends: free public web endpoints (Google, Bing, DeepL) and
 //! OpenAI-compatible servers, ported from the BunkoRead app.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::error::Error as _;
 use std::fmt;
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use reqwest::header::HeaderMap;
 use serde::{Deserialize, Serialize};
@@ -381,12 +382,97 @@ impl TranslatorSpec {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+struct EndpointHealth {
+    consecutive_failures: u32,
+    down_until: Option<Instant>,
+}
+
+/// Shared per-API circuit breaker state keyed by translator `engine_key`.
+#[derive(Debug, Default)]
+pub struct TranslatorHealth {
+    entries: Mutex<HashMap<String, EndpointHealth>>,
+}
+
+impl TranslatorHealth {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clears all failure counters and cooldown timers.
+    pub fn clear(&self) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+    }
+
+    /// Returns `true` when `key` is currently inside its cooldown window.
+    #[must_use]
+    pub fn is_down(&self, key: &str, now: Instant) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .and_then(|e| e.down_until)
+            .is_some_and(|until| now < until)
+    }
+
+    #[must_use]
+    pub fn down_until(&self, key: &str) -> Option<Instant> {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .and_then(|e| e.down_until)
+    }
+
+    /// Clears health state for `key`. Returns `true` if it previously had failures or a cooldown.
+    pub fn record_success(&self, key: &str) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
+            .is_some_and(|e| e.down_until.is_some() || e.consecutive_failures > 0)
+    }
+
+    /// Records a failure for `key`. Returns `Some(cooldown)` when it is marked down.
+    pub fn record_failure(
+        &self,
+        key: &str,
+        threshold: u32,
+        cooldown: Duration,
+        now: Instant,
+    ) -> Option<Duration> {
+        if cooldown.is_zero() {
+            return None;
+        }
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(key.to_owned()).or_default();
+        let was_probing = entry.down_until.is_some();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.consecutive_failures >= threshold.max(1) || was_probing {
+            entry.down_until = Some(now + cooldown);
+            Some(cooldown)
+        } else {
+            None
+        }
+    }
+}
+
 /// A ready translator. Build once per job profile and keep it: the web engines'
 /// session tokens and the OpenAI "reasoning rejected" flag live in the instance.
 #[derive(Debug)]
 pub enum Translator {
     Web(WebTranslator),
     Openai(OpenaiTranslator),
+    Chain {
+        translators: Vec<Translator>,
+        engine_key: String,
+        health: Arc<TranslatorHealth>,
+        fail_threshold: u32,
+        cooldown: Duration,
+    },
 }
 
 impl Translator {
@@ -396,6 +482,33 @@ impl Translator {
         match web::WebKind::of(spec.kind) {
             Some(kind) => Self::Web(WebTranslator::new(kind, client, &spec)),
             None => Self::Openai(OpenaiTranslator::new(client, spec)),
+        }
+    }
+
+    /// Builds a translator that tries `primary` first, then each fallback in order.
+    pub fn with_fallbacks(
+        primary: TranslatorSpec,
+        fallbacks: Vec<TranslatorSpec>,
+        client: reqwest::Client,
+        health: Arc<TranslatorHealth>,
+        fail_threshold: u32,
+        cooldown: Duration,
+    ) -> Self {
+        if fallbacks.is_empty() {
+            return Self::new(primary, client);
+        }
+        let mut translators = Vec::with_capacity(1 + fallbacks.len());
+        translators.push(Self::new(primary, client.clone()));
+        for spec in fallbacks {
+            translators.push(Self::new(spec, client.clone()));
+        }
+        let engine_key = translators[0].engine_key().to_owned();
+        Self::Chain {
+            translators,
+            engine_key,
+            health,
+            fail_threshold,
+            cooldown,
         }
     }
 
@@ -411,6 +524,96 @@ impl Translator {
         match self {
             Self::Web(w) => w.translate(req).await,
             Self::Openai(o) => o.translate(req).await,
+            Self::Chain {
+                translators,
+                health,
+                fail_threshold,
+                cooldown,
+                ..
+            } => {
+                if translators.is_empty() {
+                    return Err(TranslateError::BadResponse(
+                        "no translators configured".into(),
+                    ));
+                }
+                let candidates: Vec<usize> = if cooldown.is_zero() {
+                    (0..translators.len()).collect()
+                } else {
+                    let now = Instant::now();
+                    let healthy: Vec<usize> = (0..translators.len())
+                        .filter(|&i| !health.is_down(translators[i].engine_key(), now))
+                        .collect();
+                    if healthy.is_empty() {
+                        let mut all: Vec<usize> = (0..translators.len()).collect();
+                        all.sort_by_key(|&i| health.down_until(translators[i].engine_key()));
+                        all
+                    } else {
+                        if !healthy.contains(&0) {
+                            tracing::debug!(
+                                kind = translators[0].kind().as_str(),
+                                "primary translator is in cooldown, skipping"
+                            );
+                        }
+                        healthy
+                    }
+                };
+                let last_pos = candidates.len().saturating_sub(1);
+                for (pos, &idx) in candidates.iter().enumerate() {
+                    let translator = &translators[idx];
+                    let result = match translator {
+                        Self::Web(w) => w.translate(req).await,
+                        Self::Openai(o) => o.translate(req).await,
+                        Self::Chain { .. } => {
+                            return Err(TranslateError::BadResponse(
+                                "nested translator chain is not supported".into(),
+                            ));
+                        }
+                    };
+                    match result {
+                        Ok(map) => {
+                            if health.record_success(translator.engine_key()) {
+                                tracing::info!(
+                                    attempt = idx,
+                                    kind = translator.kind().as_str(),
+                                    "translator recovered"
+                                );
+                            }
+                            return Ok(map);
+                        }
+                        Err(err) => {
+                            let is_last = pos == last_pos;
+                            if let Some(cd) = health.record_failure(
+                                translator.engine_key(),
+                                *fail_threshold,
+                                *cooldown,
+                                Instant::now(),
+                            ) {
+                                tracing::warn!(
+                                    attempt = idx,
+                                    kind = translator.kind().as_str(),
+                                    cooldown_minutes = cd.as_secs() / 60,
+                                    cooldown_secs = cd.as_secs(),
+                                    error = %err,
+                                    "translator marked down for cooldown, failing over"
+                                );
+                            } else if !is_last {
+                                tracing::warn!(
+                                    attempt = idx,
+                                    kind = translator.kind().as_str(),
+                                    error = %err,
+                                    "translator failed, trying fallback"
+                                );
+                            }
+                            if is_last {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                Err(TranslateError::BadResponse(
+                    "no translators configured".into(),
+                ))
+            }
         }
     }
 
@@ -418,6 +621,7 @@ impl Translator {
         match self {
             Self::Web(w) => w.engine_key(),
             Self::Openai(o) => o.engine_key(),
+            Self::Chain { engine_key, .. } => engine_key,
         }
     }
 
@@ -425,6 +629,9 @@ impl Translator {
         match self {
             Self::Web(w) => w.kind(),
             Self::Openai(_) => BackendKind::Openai,
+            Self::Chain { translators, .. } => translators
+                .first()
+                .map_or(BackendKind::GoogleWeb, Self::kind),
         }
     }
 }
@@ -512,5 +719,364 @@ mod tests {
             PromptStyle::parse_opt("index").unwrap(),
             Some(PromptStyle::Index)
         );
+    }
+
+    async fn mock_openai_server(
+        reply_text: Option<&'static str>,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let (status, body) = match reply_text {
+                    Some(text) => (
+                        "200 OK",
+                        format!(
+                            r#"{{"choices":[{{"message":{{"content":"{{\"translations\":[{{\"id\":0,\"text\":\"{text}\"}}]}}"}}}}]}}"#
+                        ),
+                    ),
+                    None => ("400 Bad Request", r#"{"error":"boom"}"#.to_owned()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/v1"), hits)
+    }
+
+    #[tokio::test]
+    async fn chain_falls_back_in_order() {
+        use std::sync::atomic::Ordering;
+
+        let segs = [Segment {
+            id: 0,
+            text: "こんにちは".into(),
+        }];
+        let req = TranslateRequest {
+            segments: &segs,
+            src: "ja",
+            tgt: "en",
+            context: None,
+            glossary: &[],
+        };
+        let client = reqwest::Client::new();
+
+        let health = Arc::new(TranslatorHealth::new());
+
+        // 1. Primary succeeds -> fallback untouched.
+        let (ok1, hits_ok1) = mock_openai_server(Some("hello1")).await;
+        let (ok2, hits_ok2) = mock_openai_server(Some("hello2")).await;
+        let t = Translator::with_fallbacks(
+            TranslatorSpec::openai(ok1, "m1"),
+            vec![TranslatorSpec::openai(ok2, "m2")],
+            client.clone(),
+            Arc::clone(&health),
+            3,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            t.translate(req).await.unwrap().get(&0).map(String::as_str),
+            Some("hello1")
+        );
+        assert_eq!(hits_ok1.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_ok2.load(Ordering::SeqCst), 0);
+
+        // 2. Primary fails -> fallback 1 succeeds.
+        let (bad1, hits_bad1) = mock_openai_server(None).await;
+        let (ok_fb1, hits_fb1) = mock_openai_server(Some("from-fb1")).await;
+        let (ok_fb2, hits_fb2) = mock_openai_server(Some("from-fb2")).await;
+        let t = Translator::with_fallbacks(
+            TranslatorSpec::openai(bad1, "m1"),
+            vec![
+                TranslatorSpec::openai(ok_fb1, "m2"),
+                TranslatorSpec::openai(ok_fb2, "m3"),
+            ],
+            client.clone(),
+            Arc::clone(&health),
+            3,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            t.translate(req).await.unwrap().get(&0).map(String::as_str),
+            Some("from-fb1")
+        );
+        assert!(hits_bad1.load(Ordering::SeqCst) >= 1);
+        assert_eq!(hits_fb1.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_fb2.load(Ordering::SeqCst), 0);
+
+        // 3. Primary + fallback 1 fail -> fallback 2 succeeds.
+        let (bad2, _) = mock_openai_server(None).await;
+        let (bad3, _) = mock_openai_server(None).await;
+        let (ok_fb3, hits_fb3) = mock_openai_server(Some("from-fb2")).await;
+        let t = Translator::with_fallbacks(
+            TranslatorSpec::openai(bad2, "m1"),
+            vec![
+                TranslatorSpec::openai(bad3, "m2"),
+                TranslatorSpec::openai(ok_fb3, "m3"),
+            ],
+            client.clone(),
+            Arc::clone(&health),
+            3,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            t.translate(req).await.unwrap().get(&0).map(String::as_str),
+            Some("from-fb2")
+        );
+        assert_eq!(hits_fb3.load(Ordering::SeqCst), 1);
+
+        // 4. All fail -> returns error.
+        let (bad4, _) = mock_openai_server(None).await;
+        let (bad5, _) = mock_openai_server(None).await;
+        let t = Translator::with_fallbacks(
+            TranslatorSpec::openai(bad4, "m1"),
+            vec![TranslatorSpec::openai(bad5, "m2")],
+            client,
+            health,
+            3,
+            Duration::from_secs(60),
+        );
+        assert!(t.translate(req).await.is_err());
+    }
+
+    async fn mock_openai_switchable(
+        reply: Arc<Mutex<Option<&'static str>>>,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                let text = *reply.lock().unwrap();
+                let (status, body) = match text {
+                    Some(t) => (
+                        "200 OK",
+                        format!(
+                            r#"{{"choices":[{{"message":{{"content":"{{\"translations\":[{{\"id\":0,\"text\":\"{t}\"}}]}}"}}}}]}}"#
+                        ),
+                    ),
+                    None => ("400 Bad Request", r#"{"error":"boom"}"#.to_owned()),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            }
+        });
+        (format!("http://{addr}/v1"), hits)
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_skips_down_apis_and_recovers_after_cooldown() {
+        use std::sync::atomic::Ordering;
+
+        let segs = [Segment {
+            id: 0,
+            text: "こんにちは".into(),
+        }];
+        let req = TranslateRequest {
+            segments: &segs,
+            src: "ja",
+            tgt: "en",
+            context: None,
+            glossary: &[],
+        };
+        let client = reqwest::Client::new();
+        let health = Arc::new(TranslatorHealth::new());
+
+        let (bad_primary, hits_primary) = mock_openai_server(None).await;
+        let (bad_fb1, hits_fb1) = mock_openai_server(None).await;
+        let (ok_fb2, hits_fb2) = mock_openai_server(Some("from-fb2")).await;
+        let t = Translator::with_fallbacks(
+            TranslatorSpec::openai(bad_primary, "m1"),
+            vec![
+                TranslatorSpec::openai(bad_fb1, "m2"),
+                TranslatorSpec::openai(ok_fb2, "m3"),
+            ],
+            client.clone(),
+            Arc::clone(&health),
+            2,
+            Duration::from_secs(60),
+        );
+
+        // Two consecutive failures mark both primary and fallback 1 down independently.
+        assert_eq!(
+            t.translate(req).await.unwrap().get(&0).map(String::as_str),
+            Some("from-fb2")
+        );
+        assert_eq!(
+            t.translate(req).await.unwrap().get(&0).map(String::as_str),
+            Some("from-fb2")
+        );
+        let p_hits_after_trip = hits_primary.load(Ordering::SeqCst);
+        let fb1_hits_after_trip = hits_fb1.load(Ordering::SeqCst);
+        assert_eq!(hits_fb2.load(Ordering::SeqCst), 2);
+
+        // Subsequent request skips both primary and fallback 1 completely.
+        assert_eq!(
+            t.translate(req).await.unwrap().get(&0).map(String::as_str),
+            Some("from-fb2")
+        );
+        assert_eq!(hits_primary.load(Ordering::SeqCst), p_hits_after_trip);
+        assert_eq!(hits_fb1.load(Ordering::SeqCst), fb1_hits_after_trip);
+        assert_eq!(hits_fb2.load(Ordering::SeqCst), 3);
+
+        // Cooldown expiry recovery with short duration.
+        let recovery_health = Arc::new(TranslatorHealth::new());
+        let primary_reply = Arc::new(Mutex::new(None));
+        let (switchable, hits_switch) = mock_openai_switchable(Arc::clone(&primary_reply)).await;
+        let (ok_backup, hits_backup) = mock_openai_server(Some("backup")).await;
+        let t_recover = Translator::with_fallbacks(
+            TranslatorSpec::openai(switchable, "m1"),
+            vec![TranslatorSpec::openai(ok_backup, "m2")],
+            client.clone(),
+            Arc::clone(&recovery_health),
+            1,
+            Duration::from_millis(50),
+        );
+
+        // Trip primary.
+        assert_eq!(
+            t_recover
+                .translate(req)
+                .await
+                .unwrap()
+                .get(&0)
+                .map(String::as_str),
+            Some("backup")
+        );
+        let before_skip = hits_switch.load(Ordering::SeqCst);
+        // Immediate retry skips primary.
+        assert_eq!(
+            t_recover
+                .translate(req)
+                .await
+                .unwrap()
+                .get(&0)
+                .map(String::as_str),
+            Some("backup")
+        );
+        assert_eq!(hits_switch.load(Ordering::SeqCst), before_skip);
+        assert_eq!(hits_backup.load(Ordering::SeqCst), 2);
+
+        // Fix primary and wait for cooldown to expire.
+        *primary_reply.lock().unwrap() = Some("recovered");
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        assert_eq!(
+            t_recover
+                .translate(req)
+                .await
+                .unwrap()
+                .get(&0)
+                .map(String::as_str),
+            Some("recovered")
+        );
+        assert!(hits_switch.load(Ordering::SeqCst) > before_skip);
+    }
+
+    #[tokio::test]
+    async fn circuit_breaker_all_down_probes_earliest_and_zero_disables() {
+        use std::sync::atomic::Ordering;
+
+        let segs = [Segment {
+            id: 0,
+            text: "こんにちは".into(),
+        }];
+        let req = TranslateRequest {
+            segments: &segs,
+            src: "ja",
+            tgt: "en",
+            context: None,
+            glossary: &[],
+        };
+        let client = reqwest::Client::new();
+
+        // All-down: probes earliest down_until first.
+        let health = Arc::new(TranslatorHealth::new());
+        let (ok_first, hits_first) = mock_openai_server(Some("first")).await;
+        let (ok_second, hits_second) = mock_openai_server(Some("second")).await;
+        let spec1 = TranslatorSpec::openai(ok_first, "m1");
+        let spec2 = TranslatorSpec::openai(ok_second, "m2");
+        let now = Instant::now();
+        health.record_failure(&spec1.engine_key(), 1, Duration::from_secs(120), now);
+        health.record_failure(&spec2.engine_key(), 1, Duration::from_secs(10), now);
+
+        let t = Translator::with_fallbacks(
+            spec1,
+            vec![spec2],
+            client.clone(),
+            health,
+            1,
+            Duration::from_secs(60),
+        );
+        assert_eq!(
+            t.translate(req).await.unwrap().get(&0).map(String::as_str),
+            Some("second")
+        );
+        assert_eq!(hits_first.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_second.load(Ordering::SeqCst), 1);
+
+        // Zero cooldown disables circuit breaking: primary is hit every time.
+        let zero_health = Arc::new(TranslatorHealth::new());
+        let (bad_primary, hits_bad) = mock_openai_server(None).await;
+        let (ok_fb, hits_fb) = mock_openai_server(Some("fb")).await;
+        let t_zero = Translator::with_fallbacks(
+            TranslatorSpec::openai(bad_primary, "m1"),
+            vec![TranslatorSpec::openai(ok_fb, "m2")],
+            client,
+            zero_health,
+            1,
+            Duration::ZERO,
+        );
+        assert_eq!(
+            t_zero
+                .translate(req)
+                .await
+                .unwrap()
+                .get(&0)
+                .map(String::as_str),
+            Some("fb")
+        );
+        let after_first = hits_bad.load(Ordering::SeqCst);
+        assert!(after_first >= 1);
+        assert_eq!(
+            t_zero
+                .translate(req)
+                .await
+                .unwrap()
+                .get(&0)
+                .map(String::as_str),
+            Some("fb")
+        );
+        assert!(hits_bad.load(Ordering::SeqCst) > after_first);
+        assert_eq!(hits_fb.load(Ordering::SeqCst), 2);
     }
 }
