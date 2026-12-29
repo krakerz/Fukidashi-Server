@@ -8,7 +8,7 @@
 
 [![Latest Release](https://img.shields.io/github/v/release/krakerz/Fukidashi-Server?style=for-the-badge&logo=github&label=Release&color=7EC8E3)](https://github.com/krakerz/Fukidashi-Server/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/krakerz/Fukidashi-Server/total?style=for-the-badge&logo=rust&logoColor=white&label=Downloads&color=4A5A6A)](https://github.com/krakerz/Fukidashi-Server/releases)
-[![Platforms](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows-3DDC84?style=for-the-badge)](https://github.com/krakerz/Fukidashi-Server/releases/latest)
+[![Platforms](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-3DDC84?style=for-the-badge)](https://github.com/krakerz/Fukidashi-Server/releases/latest)
 [![License](https://img.shields.io/github/license/krakerz/Fukidashi-Server?style=for-the-badge&label=License&color=5C7CFA)](LICENSE)
 
 [Description](#description) • [Features](#features) • [Installation](#installation) • [Building](#building-from-source) • [Usage](#usage) • [FAQ](#faq)
@@ -23,12 +23,12 @@ For [BunkoRead](https://github.com/krakerz/BunkoRead) and [LANraragi](https://gi
 
 ## Features
 
-- **Cross-vendor GPU acceleration with CPU fallback:** Runs via WebGPU/Dawn (Vulkan on Linux for AMD, Intel, and NVIDIA; Direct3D 12 on Windows; Metal on macOS), DirectML on Windows, optional CUDA, or multi-threaded CPU.
+- **Cross-vendor GPU acceleration with CPU fallback:** Runs via WebGPU/Dawn (Vulkan on Linux for AMD, Intel, and NVIDIA; Direct3D 12 on Windows; Metal on macOS), DirectML on Windows, CoreML on macOS, optional CUDA, or multi-threaded CPU.
 - **LANraragi book read-ahead & single-image endpoints:** Prefetches and caches upcoming pages in the background while prioritizing the page currently being read, or processes standalone image uploads.
 - **Optional LaMa inpainting & server-side typesetting:** Erases text on textured backgrounds with LaMa (`lama-manga`), traces bubble interiors, splits joined multi-lobe bubbles, classifies regions (bubble, narration, SFX, shout) with `region-classifier.onnx` (auto-detected), and fits translated text with built-in or on-demand Noto/Comic Neue fonts (including SFX art styling, shout cap, and optional `skip_sfx_inpaint` to preserve hand-drawn SFX).
 - **Multiple translation backends:** Supports OpenAI-compatible LLM servers (including local models) as well as unofficial `google_web`, `bing_web`, and `deepl_web` endpoints.
 - **Local `/settings` web UI:** Live status, cache management, OCR pause/resume, `config.toml` editing (distinguishing live vs. restart-required settings with a restart banner button), and self-update controls—restricted to the host machine.
-- **Linux & Windows system tray:** Status, Open settings, Pause/Resume OCR, Start with system, Check for updates / install updates, Restart server, Open log folder, and Quit.
+- **Linux, Windows & macOS system tray:** Status, Open settings, Pause/Resume OCR, Start with system, Check for updates / install updates, Restart server, Open log folder, and Quit.
 - **KomaKit Android plugin APK:** Companion plugin shipped alongside server releases for live translation in KomaKit (KomaKit text overlay or server-rendered typeset).
 
 ## Dependencies
@@ -38,12 +38,13 @@ For [BunkoRead](https://github.com/krakerz/BunkoRead) and [LANraragi](https://gi
 - **Linux (GPU):** System Vulkan loader (`libvulkan` and a Vulkan driver such as Mesa RADV/ANV or proprietary NVIDIA). `libwebgpu_dawn.so` is shipped next to the binary.
 - **Linux (tray, optional):** A StatusNotifierItem host (e.g., waybar `tray` module, KDE, or GNOME with the AppIndicator extension) and `xdg-open`. If none is present, the server still runs without the tray icon.
 - **Windows:** DirectML (`DirectML.dll`, bundled in the release archive) or Direct3D 12. No extra runtime installs needed.
+- **macOS (Apple Silicon, arm64):** Metal via bundled `libwebgpu_dawn.dylib` and built-in CoreML fallback. No extra runtime installs needed.
 - **CPU-only / headless:** No GPU or display dependencies.
 - **Models (downloaded on first start):** ~555 MB for `comic-text-detector` and `manga-ocr` (+ 109 MB for `lama-manga` when inpainting is enabled), SHA-256 verified.
 
 ### Build
 
-- **Server:** Rust >= 1.92 and Cargo. Default Linux/Windows builds require no extra system dev libraries (`pkg-config` is used on Linux if needed by `-sys` crates).
+- **Server:** Rust >= 1.92 and Cargo. Default Linux, Windows, and macOS builds require no extra system dev libraries (`pkg-config` is used on Linux if needed by `-sys` crates).
 - **KomaKit plugin APK (optional, in `komakit-fukidashi/`):** JDK 25 (Temurin), Android SDK (`platforms;android-37.2`, `build-tools;36.0.0`), and Git submodules (`komakit-plugin-api`).
 
 ## Installation
@@ -67,6 +68,21 @@ For [BunkoRead](https://github.com/krakerz/BunkoRead) and [LANraragi](https://gi
 1. Download `fukidashi-server-v<version>-windows-x86_64.zip` from [GitHub Releases](https://github.com/krakerz/Fukidashi-Server/releases) and extract it.
 2. Double-click `fukidashi-tray.exe` to run with a system tray icon and no console window, or run `.\fukidashi-server.exe` in PowerShell. Keep the bundled `.dll` files in the same folder as the `.exe`.
 3. Allow the program or TCP port `8790` through Windows Firewall for **Private** networks only.
+
+### macOS
+
+1. Download `fukidashi-server-v<version>-macos-arm64.tar.gz` (Apple Silicon, macOS 14+) from [GitHub Releases](https://github.com/krakerz/Fukidashi-Server/releases) and unpack it:
+   ```sh
+   tar xzf fukidashi-server-v*-macos-arm64.tar.gz
+   cd fukidashi-server
+   xattr -dr com.apple.quarantine .
+   ```
+2. Install for your user (puts binaries and `libwebgpu_dawn.dylib` in `~/Library/Application Support/fukidashi-server/app` and symlinks in `~/.local/bin`):
+   ```sh
+   ./install.sh
+   ```
+   Or run directly from the unpacked folder with `./fukidashi-server` (keep `libwebgpu_dawn.dylib` next to the binary).
+3. To reach it from other devices on your LAN, allow incoming connections for `fukidashi-server` / TCP port `8790` in **System Settings → Network → Firewall** if enabled.
 
 ### KomaKit plugin (Android)
 
@@ -97,6 +113,10 @@ cargo build --release --no-default-features
 
 # Windows (DirectML + system tray; ort does not bundle WebGPU + DirectML together on Windows)
 cargo build --release --no-default-features --features tray
+
+# macOS (Apple Silicon: WebGPU/Metal + CoreML + menu-bar tray)
+cargo build --release
+cp -L target/release/libwebgpu_dawn.dylib /path/to/install/
 
 # Optional NVIDIA CUDA provider (not picked by `--device auto`)
 cargo build --release --features cuda
@@ -132,7 +152,7 @@ fukidashi-tray [OPTIONS]        Same as `fukidashi-server tray`, no console wind
 ```
 
 Options:
-- `--device auto|webgpu|directml|cpu|cuda` — Execution provider (default `auto`).
+- `--device auto|webgpu|directml|coreml|cpu|cuda` — Execution provider (default `auto`).
 - `--listen ADDR` — Listen address (default `0.0.0.0:8790`).
 - `--models-dir DIR` — Model storage directory.
 - `--cache-dir DIR` — Result cache directory.
@@ -152,7 +172,7 @@ In tray mode (`fukidashi-server tray` or `fukidashi-tray`), the menu provides:
 - Status summary (queued pages / pages read)
 - **Open settings** (opens `http://127.0.0.1:8790/settings`)
 - **Pause OCR** / **Resume OCR**
-- **Start with system** (writes `~/.config/autostart/fukidashi-server.desktop` on Linux or a Windows `Run` registry entry)
+- **Start with system** (writes `~/.config/autostart/fukidashi-server.desktop` on Linux, a Windows `Run` registry entry, or a `~/Library/LaunchAgents/rie_zel.fukidashi-server.plist` LaunchAgent on macOS)
 - **Check for updates** (and **Update to `<version>`** / **Restart to `<version>`** when an update is available on installed release builds)
 - **Restart server** (shows `(settings pending)` when restart-required settings were saved)
 - **Open log folder**
@@ -163,6 +183,7 @@ In tray mode (`fukidashi-server tray` or `fukidashi-tray`), the menu provides:
 Settings load in order: built-in defaults → `config.toml` → CLI flags. Default `config.toml` locations:
 - Linux: `~/.config/fukidashi-server/config.toml` (or `$XDG_CONFIG_HOME/fukidashi-server/config.toml`)
 - Windows: `%APPDATA%\fukidashi-server\config\config.toml`
+- macOS: `~/Library/Application Support/fukidashi-server/config.toml`
 
 `http://127.0.0.1:8790/settings` is served only to the local machine (other peers receive `403`). It shows queue status, pages read, and cache usage; lets you pause OCR, clear the cache, check/install updates, and edit `config.toml` while preserving comments.
 - **Applied immediately:** `cache_max_mb`, `allow_public`, `allowed_lrr_servers`, `skip_sfx_inpaint`, translation defaults, and layout tuning keys.
@@ -173,7 +194,7 @@ Core `config.toml` keys: `listen`, `device`, `models_dir`, `cache_dir`, `cache_m
 ### Logs
 
 - **`serve` / `--headless`:** Logs to stderr (`RUST_LOG=fukidashi_server=debug` for verbose logs).
-- **`tray`:** Also writes daily-rotated log files (`fukidashi-server.YYYY-MM-DD.log`, 7 days kept, panics included) to `~/.local/share/fukidashi-server/logs` (Linux) or `%LOCALAPPDATA%\fukidashi-server\data\logs` (Windows).
+- **`tray`:** Also writes daily-rotated log files (`fukidashi-server.YYYY-MM-DD.log`, 7 days kept, panics included) to `~/.local/share/fukidashi-server/logs` (Linux), `%LOCALAPPDATA%\fukidashi-server\data\logs` (Windows), or `~/Library/Application Support/fukidashi-server/logs` (macOS).
 
 ### Systemd user service (Linux)
 
@@ -195,7 +216,7 @@ Enable and start with `systemctl --user enable --now fukidashi-server`.
 
 ### GPU and benchmarks
 
-`--device auto` tries, in order: WebGPU (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS), DirectML on Windows, then CPU. Providers that fail to initialize are skipped with a warning (passing `--device webgpu` explicitly fails instead). `GET /v1/health` reports the active provider.
+`--device auto` tries, in order: WebGPU (Vulkan on Linux, Direct3D 12 on Windows, Metal on macOS), DirectML on Windows or CoreML on macOS, then CPU. Providers that fail to initialize are skipped with a warning (passing `--device webgpu` explicitly fails instead). `GET /v1/health` reports the active provider.
 
 Measured on an AMD RX 9070 XT (Linux, Vulkan/RADV): ~0.4–0.9 s per page; CPU (16 threads): ~1.3 s per page.
 
@@ -208,7 +229,7 @@ Measured on an AMD RX 9070 XT (Linux, Vulkan/RADV): ~0.4–0.9 s per page; CPU (
 
 ### Inpainting
 
-Opt-in (`inpaint = true` in `config.toml`, `--inpaint`, or `/settings`; requires a restart). Downloads `lama-manga` (fp16, 109 MB, SHA-256 pinned) into `models_dir` and runs only on a GPU (`webgpu`, `directml`, `cuda`). On CPU, the server logs a warning and leaves inpainting disabled. Regions on textured backgrounds get an on-demand clean patch (~0.2 s per region on WebGPU), cached alongside OCR results; plain bubbles are left for the client or typesetter to fill flat. Set `skip_sfx_inpaint = true` to preserve hand-drawn SFX when inpainting.
+Opt-in (`inpaint = true` in `config.toml`, `--inpaint`, or `/settings`; requires a restart). Downloads `lama-manga` (fp16, 109 MB, SHA-256 pinned) into `models_dir` and runs only on a GPU (`webgpu`, `directml`, `coreml`, `cuda`). On CPU, the server logs a warning and leaves inpainting disabled. Regions on textured backgrounds get an on-demand clean patch (~0.2 s per region on WebGPU), cached alongside OCR results; plain bubbles are left for the client or typesetter to fill flat. Set `skip_sfx_inpaint = true` to preserve hand-drawn SFX when inpainting.
 
 ### Region classifier
 
@@ -346,7 +367,7 @@ For clients without LANraragi (e.g., the KomaKit plugin): `POST /v1/images/trans
 ## FAQ
 
 **Which GPUs are supported?**
-AMD, Intel, and NVIDIA GPUs all work out of the box via WebGPU/Vulkan on Linux and DirectML on Windows. An optional CUDA build (`--features cuda`) is also available for NVIDIA.
+AMD, Intel, and NVIDIA GPUs work out of the box via WebGPU/Vulkan on Linux and DirectML on Windows, and Apple Silicon Macs run via WebGPU/Metal and CoreML. An optional CUDA build (`--features cuda`) is also available for NVIDIA.
 
 **Can I expose Fukidashi Server to the internet?**
 No—the server has no authentication. By default it only accepts loopback, private LAN (`192.168/16`, `10/8`, `172.16/12`), link-local, CGNAT (`100.64/10`), and IPv6 ULA/link-local peers. On untrusted LANs, set `allow_client_translator = false` and keep any `openai_api_key` in `config.toml` on the server.

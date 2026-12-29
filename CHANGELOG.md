@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.23.0] — 2026-12-29
+
+### Added
+- macOS Apple Silicon (`aarch64-apple-darwin`) server release bundle (`fukidashi-server-v*-macos-arm64.tar.gz`) with WebGPU (Metal) and CoreML GPU acceleration (`--device coreml`), menu-bar tray icon, LaunchAgent autostart, and signed in-app self-update.
+
 ## [0.22.0] — 2026-12-29
 
 ### Added

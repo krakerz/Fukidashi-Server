@@ -5,8 +5,7 @@ use clap::Parser;
 use fukidashi_server::app::{self, Cli, Command};
 use fukidashi_server::logging;
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
     let cli = Cli::parse();
     let command = cli
         .command
@@ -17,7 +16,7 @@ async fn main() -> Result<()> {
         });
     // Held until exit so the log file is flushed.
     let _log = logging::init(true);
-    if let Err(e) = app::run(cli.options, command).await {
+    if let Err(e) = app::run_cli(cli.options, command) {
         tracing::error!(error = %format!("{e:#}"), "startup failed");
         drop(_log);
         return Err(e);

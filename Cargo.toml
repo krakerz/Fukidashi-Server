@@ -1,6 +1,6 @@
 [package]
 name = "fukidashi-server"
-version = "0.22.0"
+version = "0.23.0"
 edition = "2024"
 rust-version = "1.92"
 description = "Manga OCR server (comic text detection + manga-ocr)"
@@ -52,15 +52,21 @@ default = ["webgpu", "tray"]
 webgpu = ["ort/webgpu"]
 # NVIDIA CUDA EP. Off by default and never picked by `--device auto`.
 cuda = ["ort/cuda"]
-# System tray (`fukidashi-server tray`): StatusNotifierItem on Linux, Win32 tray on Windows.
+# System tray (`fukidashi-server tray`): StatusNotifierItem on Linux, Win32 tray on Windows, NSStatusItem on macOS.
 tray = ["dep:ksni", "dep:open", "dep:tray-icon", "dep:winit", "dep:winreg"]
 
 # DirectML (Windows, any GPU vendor) is part of every Windows build.
 [target.'cfg(windows)'.dependencies]
 ort = { version = "=2.0.0-rc.15", features = ["directml"] }
+winreg = { version = "0.56.0", optional = true }
+
+# CoreML (macOS Apple Silicon GPU/ANE) is part of every macOS build alongside WebGPU.
+[target.'cfg(target_os = "macos")'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["coreml"] }
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon = { version = "0.28.0", default-features = false, optional = true }
 winit = { version = "0.30.13", default-features = false, optional = true }
-winreg = { version = "0.56.0", optional = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3.8", optional = true }

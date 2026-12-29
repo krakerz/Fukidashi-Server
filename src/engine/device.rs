@@ -20,6 +20,7 @@ use crate::config::Device;
 pub enum Provider {
     WebGpu,
     DirectMl,
+    CoreMl,
     Cuda,
     Cpu,
 }
@@ -34,6 +35,7 @@ impl Provider {
         match self {
             Self::WebGpu => "webgpu",
             Self::DirectMl => "directml",
+            Self::CoreMl => "coreml",
             Self::Cuda => "cuda",
             Self::Cpu => "cpu",
         }
@@ -57,11 +59,15 @@ fn candidates(device: Device) -> Vec<Provider> {
             if cfg!(windows) {
                 list.push(Provider::DirectMl);
             }
+            if cfg!(target_os = "macos") {
+                list.push(Provider::CoreMl);
+            }
             list.push(Provider::Cpu);
             list
         }
         Device::WebGpu => vec![Provider::WebGpu],
         Device::DirectMl => vec![Provider::DirectMl],
+        Device::CoreMl => vec![Provider::CoreMl],
         Device::Cuda => vec![Provider::Cuda],
         Device::Cpu => vec![Provider::Cpu],
     }
@@ -286,6 +292,10 @@ fn build_session(
         Provider::DirectMl => {
             builder.with_execution_providers([ep::DirectML::default().build().error_on_failure()])
         }
+        #[cfg(target_os = "macos")]
+        Provider::CoreMl => {
+            builder.with_execution_providers([ep::CoreML::default().build().error_on_failure()])
+        }
         #[cfg(feature = "cuda")]
         Provider::Cuda => {
             builder.with_execution_providers([ep::CUDA::default().build().error_on_failure()])
@@ -420,5 +430,12 @@ mod tests {
         let list = candidates(Device::Auto);
         assert!(!list.contains(&Provider::Cuda));
         assert_eq!(list.last(), Some(&Provider::Cpu));
+    }
+
+    #[test]
+    fn coreml_candidate_and_metadata() {
+        assert_eq!(candidates(Device::CoreMl), vec![Provider::CoreMl]);
+        assert_eq!(Provider::CoreMl.as_str(), "coreml");
+        assert!(Provider::CoreMl.is_gpu());
     }
 }

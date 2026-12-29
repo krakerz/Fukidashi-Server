@@ -1,7 +1,10 @@
 //! System tray: status, settings page, pause, autostart, quit.
 
-// Only the Linux and Windows backends use the shared pieces.
-#![cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
+// Only the Linux, Windows and macOS backends use the shared pieces.
+#![cfg_attr(
+    not(any(target_os = "linux", windows, target_os = "macos")),
+    allow(dead_code)
+)]
 
 use std::fmt;
 use std::path::PathBuf;
@@ -18,10 +21,12 @@ use crate::logging;
 use crate::settings::Settings;
 use crate::update::UpdateState;
 
+#[cfg(any(windows, target_os = "macos"))]
+mod desktop;
 #[cfg(target_os = "linux")]
 mod linux;
-#[cfg(windows)]
-mod windows;
+#[cfg(target_os = "macos")]
+pub use desktop::{TraySlot, run_main_thread};
 
 /// How often the tray re-reads the server state.
 const REFRESH: Duration = Duration::from_secs(2);
@@ -52,11 +57,11 @@ pub fn spawn(ctx: TrayContext) {
     #[cfg(target_os = "linux")]
     tokio::spawn(linux::run(ctx));
     #[cfg(windows)]
-    windows::spawn(ctx);
+    desktop::spawn(ctx);
     #[cfg(not(any(target_os = "linux", windows)))]
     {
         let _ = ctx;
-        warn!("the tray is not supported on this platform yet; running without it");
+        warn!("the tray is not supported via spawn on this platform; running without it");
     }
 }
 

@@ -1,4 +1,4 @@
-//! "Start with system": XDG autostart entry (Linux), HKCU Run key (Windows).
+//! "Start with system": XDG autostart entry (Linux), HKCU Run key (Windows), LaunchAgent plist (macOS).
 
 use std::path::Path;
 
@@ -26,7 +26,7 @@ pub fn disable() -> Result<()> {
 }
 
 /// What the autostart entry runs.
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 #[derive(Debug, PartialEq, Eq)]
 struct Launcher {
     program: std::path::PathBuf,
@@ -34,7 +34,7 @@ struct Launcher {
     tray_subcommand: bool,
 }
 
-#[cfg(any(target_os = "linux", windows))]
+#[cfg(any(target_os = "linux", windows, target_os = "macos"))]
 impl Launcher {
     /// The `fukidashi-tray` next to the running exe (no console window on Windows); else
     /// `fukidashi-server tray`, e.g. under `cargo run`. An AppImage is started as is.
@@ -71,7 +71,7 @@ impl Launcher {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", windows)))]
+#[cfg(all(test, any(target_os = "linux", windows, target_os = "macos")))]
 mod launcher_tests {
     use super::*;
 
@@ -310,7 +310,162 @@ mod imp {
     }
 }
 
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(any(target_os = "macos", test))]
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn render_plist(launcher: &Launcher, config: Option<&Path>) -> Result<String> {
+    let program = launcher
+        .program
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("the binary path is not valid UTF-8"))?;
+    let mut args = vec![xml_escape(program)];
+    if launcher.tray_subcommand {
+        args.push("tray".to_owned());
+    }
+    if let Some(config) = config {
+        let config = config
+            .to_str()
+            .ok_or_else(|| anyhow::anyhow!("the config path is not valid UTF-8"))?;
+        args.push("--config".to_owned());
+        args.push(xml_escape(config));
+    }
+    let items = args
+        .iter()
+        .map(|arg| format!("        <string>{arg}</string>"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
+         <plist version=\"1.0\">\n\
+         <dict>\n\
+         \x20   <key>Label</key>\n\
+         \x20   <string>rie_zel.fukidashi-server</string>\n\
+         \x20   <key>ProgramArguments</key>\n\
+         \x20   <array>\n\
+         {items}\n\
+         \x20   </array>\n\
+         \x20   <key>RunAtLoad</key>\n\
+         \x20   <true/>\n\
+         \x20   <key>ProcessType</key>\n\
+         \x20   <string>Interactive</string>\n\
+         </dict>\n\
+         </plist>\n"
+    ))
+}
+
+#[cfg(test)]
+mod macos_plist_tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    #[test]
+    fn renders_server_plist_with_escaped_config() {
+        let launcher = Launcher {
+            program: PathBuf::from("/Applications/Fukidashi Server/fukidashi-server"),
+            tray_subcommand: true,
+        };
+        let plist = render_plist(
+            &launcher,
+            Some(Path::new("/Users/me/Library/A & B/config.toml")),
+        )
+        .unwrap();
+        assert!(
+            plist.contains("<string>rie_zel.fukidashi-server</string>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains(
+                "<array>\n        <string>/Applications/Fukidashi Server/fukidashi-server</string>\n        <string>tray</string>\n        <string>--config</string>\n        <string>/Users/me/Library/A &amp; B/config.toml</string>\n    </array>"
+            ),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>RunAtLoad</key>\n    <true/>"),
+            "{plist}"
+        );
+        assert!(
+            plist.contains("<key>ProcessType</key>\n    <string>Interactive</string>"),
+            "{plist}"
+        );
+    }
+
+    #[test]
+    fn renders_tray_binary_plist_without_subcommand() {
+        let launcher = Launcher {
+            program: PathBuf::from("/usr/local/bin/fukidashi-tray"),
+            tray_subcommand: false,
+        };
+        let plist = render_plist(&launcher, None).unwrap();
+        assert!(
+            plist.contains(
+                "<array>\n        <string>/usr/local/bin/fukidashi-tray</string>\n    </array>"
+            ),
+            "{plist}"
+        );
+        assert!(!plist.contains("<string>tray</string>"), "{plist}");
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod imp {
+    use std::fs;
+    use std::io::ErrorKind;
+    use std::path::{Path, PathBuf};
+
+    use anyhow::{Context, Result, anyhow};
+    use directories::BaseDirs;
+
+    use super::{Launcher, render_plist};
+
+    fn plist_path() -> Result<PathBuf> {
+        let dirs = BaseDirs::new().ok_or_else(|| anyhow!("no home directory"))?;
+        Ok(dirs
+            .home_dir()
+            .join("Library/LaunchAgents/rie_zel.fukidashi-server.plist"))
+    }
+
+    pub(super) fn is_enabled() -> bool {
+        plist_path().is_ok_and(|p| p.is_file())
+    }
+
+    pub(super) fn enable(config: Option<&Path>) -> Result<()> {
+        let launcher = Launcher::locate()?;
+        let path = plist_path()?;
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        }
+        let content = render_plist(&launcher, config)?;
+        fs::write(&path, content).with_context(|| format!("writing {}", path.display()))
+    }
+
+    pub(super) fn disable() -> Result<()> {
+        let path = plist_path()?;
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                Err(e).with_context(|| format!("removing {}", path.display()))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
 mod imp {
     use std::path::Path;
 

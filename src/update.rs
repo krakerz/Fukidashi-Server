@@ -135,6 +135,8 @@ fn current_os() -> &'static str {
         "linux"
     } else if cfg!(windows) {
         "windows"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "macos"
     } else {
         "unsupported"
     }
@@ -145,6 +147,7 @@ fn expected_asset_name(version: &str, os: &str) -> Option<String> {
     match os {
         "linux" => Some(format!("fukidashi-server-v{ver}-linux-x86_64.tar.gz")),
         "windows" => Some(format!("fukidashi-server-v{ver}-windows-x86_64.zip")),
+        "macos" => Some(format!("fukidashi-server-v{ver}-macos-arm64.tar.gz")),
         _ => None,
     }
 }
@@ -792,7 +795,7 @@ fn verify_signature_with_key(bytes: &[u8], sig: &[u8], key_b64: &str) -> Result<
 fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
     fs::create_dir_all(dest).context("creating extraction directory")?;
     let mut cmd = Command::new("tar");
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     cmd.arg("--no-same-owner")
         .arg("--no-same-permissions")
         .arg("-xzf")
@@ -809,7 +812,7 @@ fn extract_archive(archive: &Path, dest: &Path) -> Result<()> {
             .arg(dest)
             .creation_flags(CREATE_NO_WINDOW);
     }
-    #[cfg(not(any(target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
     cmd.arg("-xf").arg(archive).arg("-C").arg(dest);
 
     let out = cmd.output().context("running tar to extract update")?;
@@ -978,7 +981,15 @@ mod tests {
             expected_asset_name("v0.3.1", "windows").as_deref(),
             Some("fukidashi-server-v0.3.1-windows-x86_64.zip")
         );
-        assert_eq!(expected_asset_name("0.3.1", "macos"), None);
+        assert_eq!(
+            expected_asset_name("v0.22.0", "macos").as_deref(),
+            Some("fukidashi-server-v0.22.0-macos-arm64.tar.gz")
+        );
+        assert_eq!(
+            expected_asset_name("0.22.0", "macos").as_deref(),
+            Some("fukidashi-server-v0.22.0-macos-arm64.tar.gz")
+        );
+        assert_eq!(expected_asset_name("0.3.1", "freebsd"), None);
     }
 
     #[test]
