@@ -1,6 +1,9 @@
 # Changelog
 
-## [0.21.1] — 2026-12-29
+## [0.22.0] — 2026-12-29
+
+### Added
+- KomaKit plugin (`komakit-fukidashi`) now forwards `partial` page translation status via `komakit-plugin-api` v0.5.0 (`OverlayResult.partial`) so partially failed pages are included when retrying failed pages in KomaKit.
 
 ### Fixed
 - Soft-glow speech bubbles with off-white background medians no longer collapse into narrow degenerate slivers or miss horizontal glow room over halftone shading, preventing tiny, vertically shifted translated text.

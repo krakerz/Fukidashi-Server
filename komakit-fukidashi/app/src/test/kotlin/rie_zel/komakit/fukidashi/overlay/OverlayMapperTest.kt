@@ -255,6 +255,13 @@ class OverlayMapperTest {
     }
 
     @Test
+    fun `propagates partial translation status to overlay result`() {
+        map(result(region(1))).partial shouldBe false
+        map(result(region(1)).copy(partial = true)).partial shouldBe true
+        map(ImageTranslateResult(w = 0, h = 0, partial = true)).partial shouldBe true
+    }
+
+    @Test
     fun `source text is in id order without blanks`() {
         OverlayMapper.sourceText(result(region(3, text = "c"), region(1, text = "a"), region(2, text = " "))) shouldBe "a\nc"
     }
