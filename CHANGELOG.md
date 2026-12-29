@@ -1,6 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## [0.21.1] — 2026-12-29
+
+### Fixed
+- Soft-glow speech bubbles with off-white background medians no longer collapse into narrow degenerate slivers or miss horizontal glow room over halftone shading, preventing tiny, vertically shifted translated text.
 
 ## [0.21.0] — 2026-12-27
 

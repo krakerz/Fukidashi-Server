@@ -36,7 +36,7 @@ use crate::models;
 
 /// Version of models plus pre/post-processing. Bump it whenever either changes:
 /// it keys the disk cache and the app's cached results.
-pub const OCR_VERSION: u32 = 13;
+pub const OCR_VERSION: u32 = 14;
 
 /// Beam width of manga-ocr decoding (the reference generation config).
 pub const BEAMS: usize = 4;
@@ -443,6 +443,15 @@ impl Pipeline {
             }
             let vertical = is_vertical(&block.bbox, &lines);
             let lobes = self.read_lobes(img, &trace, &lines, vertical)?;
+            if lobes.is_empty()
+                && trace
+                    .rect
+                    .is_some_and(|r| !bubble::rect_covers_box(r, bbox))
+            {
+                trace.rect = None;
+                trace.outline = None;
+                trace.contour.clear();
+            }
             regions.push(Region {
                 id: regions.len() + 1,
                 bbox,
