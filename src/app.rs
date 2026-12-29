@@ -122,23 +122,30 @@ pub fn run_cli(o: Options, command: Command) -> Result<()> {
         .enable_all()
         .build()
         .context("building tokio runtime")?;
-    #[cfg(all(target_os = "macos", feature = "tray"))]
-    if matches!(command, Command::Tray) {
-        let fallback_o = o.clone();
-        return crate::tray::run_main_thread(
-            &rt,
-            || rt.block_on(run_with_tray(fallback_o, Command::Serve, None)),
-            |slot| {
-                let shutdown_slot = slot.clone();
-                rt.spawn(async move {
-                    let res = run_with_tray(o, Command::Tray, Some(slot)).await;
-                    shutdown_slot.shutdown();
-                    res
-                })
-            },
-        );
-    }
-    rt.block_on(run(o, command))
+    let res = {
+        #[cfg(all(target_os = "macos", feature = "tray"))]
+        if matches!(command, Command::Tray) {
+            let fallback_o = o.clone();
+            crate::tray::run_main_thread(
+                &rt,
+                || rt.block_on(run_with_tray(fallback_o, Command::Serve, None)),
+                |slot| {
+                    let shutdown_slot = slot.clone();
+                    rt.spawn(async move {
+                        let res = run_with_tray(o, Command::Tray, Some(slot)).await;
+                        shutdown_slot.shutdown();
+                        res
+                    })
+                },
+            )
+        } else {
+            rt.block_on(run(o, command))
+        }
+        #[cfg(not(all(target_os = "macos", feature = "tray")))]
+        rt.block_on(run(o, command))
+    };
+    rt.shutdown_timeout(Duration::from_secs(2));
+    res
 }
 
 /// Runs `command` with the parsed `o`ptions; logging is already set up.
@@ -434,20 +441,44 @@ async fn serve(
         #[cfg(not(all(target_os = "macos", feature = "tray")))]
         start_tray(&jobs, &settings, &shutdown, config_arg)?;
     }
-    axum::serve(
-        listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
-    )
-    .with_graceful_shutdown(async move {
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {}
-            () = shutdown.notified() => {}
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let shutdown_signal = Arc::clone(&shutdown);
+    let mut serve_fut = std::pin::pin!(
+        axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    // Also wake the tray task so its icon unregisters immediately.
+                    shutdown_signal.notify_waiters();
+                }
+                () = shutdown_signal.notified() => {}
+            }
+            info!("shutting down");
+            let _ = shutdown_tx.send(());
+        })
+        .into_future()
+    );
+    tokio::select! {
+        res = &mut serve_fut => {
+            res?;
         }
-        info!("shutting down");
-    })
-    .await?;
+        () = async {
+            let _ = shutdown_rx.await;
+            tokio::time::sleep(SHUTDOWN_DRAIN_TIMEOUT).await;
+        } => {
+            warn!(
+                timeout_secs = SHUTDOWN_DRAIN_TIMEOUT.as_secs(),
+                "forcing shutdown after HTTP drain timeout"
+            );
+        }
+    }
     Ok(())
 }
+
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(3);
 
 const BIND_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 const BIND_MAX_ATTEMPTS: usize = 50; // ~10s for a restarting process to release the port

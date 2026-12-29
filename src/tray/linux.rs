@@ -111,6 +111,7 @@ impl Tray for FukidashiTray {
 pub(super) async fn run(ctx: TrayContext) {
     let jobs = ctx.jobs.clone();
     let settings = ctx.settings.clone();
+    let shutdown = ctx.shutdown.clone();
     let initial = Status::read_async(&jobs, &settings).await;
     let tray = FukidashiTray {
         status: initial.clone(),
@@ -127,13 +128,20 @@ pub(super) async fn run(ctx: TrayContext) {
     let mut ticker = tokio::time::interval(REFRESH);
     let mut last = initial;
     loop {
-        ticker.tick().await;
-        let status = Status::read_async(&jobs, &settings).await;
-        if status != last {
-            if handle.update(|t| t.status = status.clone()).await.is_none() {
+        tokio::select! {
+            _ = ticker.tick() => {
+                let status = Status::read_async(&jobs, &settings).await;
+                if status != last {
+                    if handle.update(|t| t.status = status.clone()).await.is_none() {
+                        break;
+                    }
+                    last = status;
+                }
+            }
+            () = shutdown.notified() => {
+                handle.shutdown().await;
                 break;
             }
-            last = status;
         }
     }
 }
