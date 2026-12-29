@@ -163,22 +163,100 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  macos:
+    if: ${{ !inputs.skip-if-cached }}
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos
+          save-if: ${{ inputs.save-cache }}
+      # fmt and clippy run on the Linux job. macOS builds both WebGPU (Metal via Dawn) and CoreML.
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+
+      - name: Assemble release bundle
+        id: bundle
+        if: inputs.upload
+        run: |
+          version=$(grep -m1 '^version' Cargo.toml | sed -E 's/version = "(.*)"/\1/')
+          bundle="fukidashi-server-v$version-macos-arm64"
+          mkdir fukidashi-server
+          cp target/release/fukidashi-server target/release/fukidashi-tray fukidashi-server/
+          # target/release/libwebgpu_dawn.dylib is a symlink into the build cache
+          cp -L target/release/libwebgpu_dawn.dylib fukidashi-server/ || { echo "libwebgpu_dawn.dylib is missing"; exit 1; }
+          test -s fukidashi-server/libwebgpu_dawn.dylib
+          chmod 755 fukidashi-server/fukidashi-server fukidashi-server/fukidashi-tray fukidashi-server/libwebgpu_dawn.dylib
+          codesign --force --sign - \
+            fukidashi-server/libwebgpu_dawn.dylib \
+            fukidashi-server/fukidashi-server \
+            fukidashi-server/fukidashi-tray
+          otool -D fukidashi-server/libwebgpu_dawn.dylib
+          otool -L fukidashi-server/fukidashi-server
+          ./fukidashi-server/fukidashi-server --version
+          ./fukidashi-server/fukidashi-tray --help >/dev/null
+          cp packaging/config.example.toml fukidashi-server/
+          cp packaging/INSTALL-macos.txt fukidashi-server/INSTALL.txt
+          cp packaging/install-macos.sh fukidashi-server/install.sh
+          cp packaging/uninstall-macos.sh fukidashi-server/uninstall.sh
+          chmod 755 fukidashi-server/install.sh fukidashi-server/uninstall.sh
+          cp LICENSE fukidashi-server/
+          mkdir -p fukidashi-server/licenses && cp assets/fonts/OFL-*.txt fukidashi-server/licenses/
+          mkdir -p fukidashi-server/assets/models && cp assets/models/region-classifier.onnx fukidashi-server/assets/models/
+          cp assets/icon.svg fukidashi-server/icon.svg
+          tar -czf "$bundle.tar.gz" fukidashi-server
+          echo "file=$bundle.tar.gz" >> "$GITHUB_OUTPUT"
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+
+      - if: inputs.upload
+        uses: actions/upload-artifact@v7
+        with:
+          name: build-macos-${{ steps.bundle.outputs.tree }}
+          path: ${{ steps.bundle.outputs.file }}
+          retention-days: 7
+          if-no-files-found: error
+
+  probe-android:
+    if: inputs.android && inputs.skip-if-cached
+    runs-on: ubuntu-24.04
+    outputs:
+      cache-hit: ${{ steps.gradle.outputs.cache-hit }}
+    steps:
+      - uses: actions/checkout@v7
+        with: { submodules: true }
+      - id: gradle
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          lookup-only: true
+          key: gradle-${{ runner.os }}-${{ hashFiles('komakit-fukidashi/**/*.gradle*', 'komakit-fukidashi/gradle/wrapper/gradle-wrapper.properties', 'komakit-fukidashi/gradle/*.toml', 'komakit-plugin-api/gradle/*.toml') }}
+
   # Unsigned: the release APK must carry the plugin key, which only build.yml's
   # android job sees, so nothing is uploaded here. This job is the PR check:
   # formatting, unit tests and a release APK that assembles.
   android:
-    if: inputs.android && !inputs.skip-if-cached
+    needs: probe-android
+    if: ${{ !cancelled() && inputs.android && needs.probe-android.outputs.cache-hit != 'true' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7
         with: { submodules: true }
       - uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: "25" }
-      - uses: gradle/actions/setup-gradle@v6
+      - id: gradle
+        name: Restore Gradle
+        uses: actions/cache/restore@v6
         with:
-          build-root-directory: komakit-fukidashi
-          # PRs only read main's cache; main saves it
-          cache-read-only: ${{ !inputs.save-cache }}
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('komakit-fukidashi/**/*.gradle*', 'komakit-fukidashi/gradle/wrapper/gradle-wrapper.properties', 'komakit-fukidashi/gradle/*.toml', 'komakit-plugin-api/gradle/*.toml') }}
+          restore-keys: gradle-${{ runner.os }}-
       - name: Install the Android SDK parts
         run: |
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null || true
@@ -186,3 +264,11 @@ jobs:
       - name: Test and assemble
         working-directory: komakit-fukidashi
         run: ./gradlew --no-daemon spotlessCheck :app:testDebugUnitTest :app:distApk
+      - name: Save Gradle
+        if: inputs.save-cache && steps.gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle.outputs.cache-primary-key }}

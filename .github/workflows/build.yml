@@ -31,7 +31,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TREE: ${{ steps.tree.outputs.tree }}
-          NEEDED: build-linux build-windows   # space-separated artifact prefixes the release needs
+          NEEDED: build-linux build-windows build-macos   # space-separated artifact prefixes the release needs
         run: |
           repo="repos/$GITHUB_REPOSITORY"
           first="${NEEDED%% *}"
@@ -100,9 +100,15 @@ jobs:
         uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: "25" }
       - if: steps.tag.outputs.exists == 'false'
-        uses: gradle/actions/setup-gradle@v6
+        id: gradle
+        name: Restore Gradle
+        uses: actions/cache/restore@v6
         with:
-          build-root-directory: komakit-fukidashi
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-${{ runner.os }}-${{ hashFiles('komakit-fukidashi/**/*.gradle*', 'komakit-fukidashi/gradle/wrapper/gradle-wrapper.properties', 'komakit-fukidashi/gradle/*.toml', 'komakit-plugin-api/gradle/*.toml') }}
+          restore-keys: gradle-${{ runner.os }}-
 
       - name: Install the Android SDK parts
         if: steps.tag.outputs.exists == 'false'
@@ -141,6 +147,15 @@ jobs:
           path: komakit-fukidashi/build/dist/fukidashi-komakit-plugin-v${{ steps.version.outputs.version }}-release.apk
           retention-days: 1
           if-no-files-found: error
+
+      - name: Save Gradle
+        if: steps.tag.outputs.exists == 'false' && steps.gradle.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: ${{ steps.gradle.outputs.cache-primary-key }}
 
   release:
     needs: [find-build, build, android]
@@ -188,6 +203,15 @@ jobs:
           run-id: ${{ needs.find-build.outputs.run-id }}
           github-token: ${{ github.token }}
 
+      - name: Download the PR build (macos)
+        if: steps.tag.outputs.exists == 'false' && needs.find-build.outputs.run-id != ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-macos-${{ needs.find-build.outputs.tree }}
+          path: dist
+          run-id: ${{ needs.find-build.outputs.run-id }}
+          github-token: ${{ github.token }}
+
       - name: Download this run's build (linux)
         if: steps.tag.outputs.exists == 'false' && needs.find-build.outputs.run-id == ''
         uses: actions/download-artifact@v8
@@ -200,6 +224,13 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           name: build-windows-${{ needs.find-build.outputs.tree }}
+          path: dist
+
+      - name: Download this run's build (macos)
+        if: steps.tag.outputs.exists == 'false' && needs.find-build.outputs.run-id == ''
+        uses: actions/download-artifact@v8
+        with:
+          name: build-macos-${{ needs.find-build.outputs.tree }}
           path: dist
 
       - name: Download the plugin APK
@@ -218,6 +249,7 @@ jobs:
         run: |
           test -f "dist/fukidashi-server-v${{ steps.version.outputs.version }}-linux-x86_64.tar.gz"
           test -f "dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip"
+          test -f "dist/fukidashi-server-v${{ steps.version.outputs.version }}-macos-arm64.tar.gz"
           test -f "dist/fukidashi-komakit-plugin-v${{ steps.version.outputs.version }}-release.apk"
 
       - name: Extract changelog section
@@ -246,6 +278,7 @@ jobs:
           for f in \
             "dist/fukidashi-server-v${{ steps.version.outputs.version }}-linux-x86_64.tar.gz" \
             "dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip" \
+            "dist/fukidashi-server-v${{ steps.version.outputs.version }}-macos-arm64.tar.gz" \
             "dist/fukidashi-komakit-plugin-v${{ steps.version.outputs.version }}-release.apk"; do
             openssl pkeyutl -sign -rawin -inkey signing.key -in "$f" -out "$f.sig"
             openssl pkeyutl -verify -rawin -pubin -inkey <(openssl pkey -in signing.key -pubout) -in "$f" -sigfile "$f.sig"
@@ -264,6 +297,8 @@ jobs:
             dist/fukidashi-server-v${{ steps.version.outputs.version }}-linux-x86_64.tar.gz.sig
             dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip
             dist/fukidashi-server-v${{ steps.version.outputs.version }}-windows-x86_64.zip.sig
+            dist/fukidashi-server-v${{ steps.version.outputs.version }}-macos-arm64.tar.gz
+            dist/fukidashi-server-v${{ steps.version.outputs.version }}-macos-arm64.tar.gz.sig
             dist/fukidashi-komakit-plugin-v${{ steps.version.outputs.version }}-release.apk
             dist/fukidashi-komakit-plugin-v${{ steps.version.outputs.version }}-release.apk.sig
 

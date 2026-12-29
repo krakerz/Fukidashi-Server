@@ -1,13 +1,19 @@
-//! Win32 tray (tray-icon) pumped by a winit event loop on a thread of its own.
+//! Desktop tray (tray-icon) pumped by a winit event loop (dedicated thread on Windows,
+//! main thread on macOS).
 
 use std::sync::{Arc, Mutex};
 
 use tracing::warn;
 use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
+#[cfg(windows)]
+use tray_icon::{MouseButton, MouseButtonState, TrayIconEvent};
 use winit::application::ApplicationHandler;
 use winit::event::{StartCause, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+#[cfg(target_os = "macos")]
+use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+#[cfg(windows)]
 use winit::platform::windows::EventLoopBuilderExtWindows;
 use winit::window::WindowId;
 
@@ -15,12 +21,49 @@ use super::{Action, IconSize, REFRESH, Status, TrayContext, perform};
 
 #[derive(Debug)]
 enum UserEvent {
+    #[cfg(target_os = "macos")]
+    Ready(TrayContext),
     Menu(MenuEvent),
+    #[cfg(windows)]
     Click,
     Status(Status),
     Shutdown,
 }
 
+/// Handle given to the server task on macOS so it can hand off [`TrayContext`] to the
+/// main-thread event loop once listening, and stop the loop on shutdown or early failure.
+#[cfg(target_os = "macos")]
+#[derive(Clone)]
+pub struct TraySlot(EventLoopProxy<UserEvent>);
+
+#[cfg(target_os = "macos")]
+impl TraySlot {
+    /// Delivers the running server's context to the main-thread tray and starts status polling.
+    pub fn ready(&self, ctx: TrayContext) {
+        let jobs = Arc::clone(&ctx.jobs);
+        let settings = Arc::clone(&ctx.settings);
+        let shutdown = Arc::clone(&ctx.shutdown);
+        let proxy = self.0.clone();
+        if proxy.send_event(UserEvent::Ready(ctx)).is_err() {
+            return;
+        }
+        tokio::spawn(async move {
+            tokio::select! {
+                () = refresh(jobs, settings, proxy.clone()) => {}
+                () = shutdown.notified() => {
+                    let _ = proxy.send_event(UserEvent::Shutdown);
+                }
+            }
+        });
+    }
+
+    /// Asks the main-thread event loop to exit.
+    pub fn shutdown(&self) {
+        let _ = self.0.send_event(UserEvent::Shutdown);
+    }
+}
+
+#[cfg(windows)]
 pub(super) fn spawn(ctx: TrayContext) {
     let jobs = Arc::clone(&ctx.jobs);
     let settings = Arc::clone(&ctx.settings);
@@ -63,7 +106,7 @@ pub(super) fn spawn(ctx: TrayContext) {
                     let _ = proxy.send_event(UserEvent::Click);
                 }
             }));
-            let mut app = App::new(ctx);
+            let mut app = App::new(Some(ctx));
             if let Err(e) = event_loop.run_app(&mut app) {
                 warn!(error = %e, "tray event loop failed");
             }
@@ -85,7 +128,46 @@ pub(super) fn spawn(ctx: TrayContext) {
     });
 }
 
-/// Feeds the tray thread the server state until its event loop is gone.
+/// Runs the macOS `NSStatusItem` tray on the main thread while `start_server` runs on `rt`.
+/// Falls back to `fallback_serve` when no WindowServer/event loop is available.
+///
+/// # Errors
+/// Returns the server task's error (or join failure).
+#[cfg(target_os = "macos")]
+pub fn run_main_thread(
+    rt: &tokio::runtime::Runtime,
+    fallback_serve: impl FnOnce() -> anyhow::Result<()>,
+    start_server: impl FnOnce(TraySlot) -> tokio::task::JoinHandle<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    let event_loop = match EventLoop::<UserEvent>::with_user_event()
+        .with_activation_policy(ActivationPolicy::Accessory)
+        .with_default_menu(false)
+        .with_activate_ignoring_other_apps(false)
+        .build()
+    {
+        Ok(event_loop) => event_loop,
+        Err(e) => {
+            warn!(error = %e, "tray unavailable; running without it");
+            return fallback_serve();
+        }
+    };
+    let proxy = event_loop.create_proxy();
+    // The proxy is `Send` but not `Sync`; the handler must be both.
+    let menu_proxy = Mutex::new(proxy.clone());
+    MenuEvent::set_event_handler(Some(Arc::new(move |e| {
+        if let Ok(proxy) = menu_proxy.lock() {
+            let _ = proxy.send_event(UserEvent::Menu(e));
+        }
+    })));
+    let server_handle = start_server(TraySlot(proxy));
+    let mut app = App::new(None);
+    if let Err(e) = event_loop.run_app(&mut app) {
+        warn!(error = %e, "tray event loop failed");
+    }
+    rt.block_on(server_handle)?
+}
+
+/// Feeds the tray event loop the server state until it exits.
 async fn refresh(
     jobs: Arc<crate::jobs::Jobs>,
     settings: Arc<crate::settings::Settings>,
@@ -145,17 +227,36 @@ impl Ids {
 }
 
 struct App {
-    ctx: TrayContext,
+    ctx: Option<TrayContext>,
     ui: Option<Ui>,
     shown: Option<Status>,
+    event_loop_ready: bool,
 }
 
 impl App {
-    fn new(ctx: TrayContext) -> Self {
+    fn new(ctx: Option<TrayContext>) -> Self {
         Self {
             ctx,
             ui: None,
             shown: None,
+            event_loop_ready: false,
+        }
+    }
+
+    fn try_build_ui(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(ctx) = self.ctx.as_ref() else {
+            return;
+        };
+        let status = Status::read(&ctx.jobs, &ctx.settings);
+        match Self::build(&status) {
+            Ok(ui) => {
+                self.ui = Some(ui);
+                self.shown = Some(status);
+            }
+            Err(e) => {
+                warn!(error = %e, "tray unavailable; running without it");
+                event_loop.exit();
+            }
         }
     }
 
@@ -190,7 +291,7 @@ impl App {
         ])?;
         let icon = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_menu_on_left_click(false)
+            .with_menu_on_left_click(cfg!(target_os = "macos"))
             .with_tooltip(status.tooltip())
             .with_icon(icon_of(status)?)
             .build()?;
@@ -264,36 +365,49 @@ impl ApplicationHandler<UserEvent> for App {
             return;
         }
         event_loop.set_control_flow(ControlFlow::Wait);
-        let status = Status::read(&self.ctx.jobs, &self.ctx.settings);
-        match Self::build(&status) {
-            Ok(ui) => {
-                self.ui = Some(ui);
-                self.shown = Some(status);
-            }
-            Err(e) => {
-                warn!(error = %e, "tray unavailable; running without it");
-                event_loop.exit();
-            }
+        self.event_loop_ready = true;
+        if self.ctx.is_some() && self.ui.is_none() {
+            self.try_build_ui(event_loop);
         }
     }
 
-    fn resumed(&mut self, _event_loop: &ActiveEventLoop) {}
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.event_loop_ready = true;
+        if self.ctx.is_some() && self.ui.is_none() {
+            self.try_build_ui(event_loop);
+        }
+    }
 
     fn window_event(&mut self, _: &ActiveEventLoop, _: WindowId, _: WindowEvent) {}
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
+            #[cfg(target_os = "macos")]
+            UserEvent::Ready(ctx) => {
+                self.ctx = Some(ctx);
+                if self.event_loop_ready && self.ui.is_none() {
+                    self.try_build_ui(event_loop);
+                }
+            }
             UserEvent::Menu(e) => {
                 let action = self
                     .ui
                     .as_ref()
                     .and_then(|ui| ui.ids.action(&e.id, self.shown.as_ref()));
-                if let Some(action) = action {
-                    perform(&self.ctx, action);
-                    self.show(Status::read(&self.ctx.jobs, &self.ctx.settings));
+                if let Some(action) = action
+                    && let Some(ctx) = self.ctx.as_ref()
+                {
+                    perform(ctx, action);
+                    let status = Status::read(&ctx.jobs, &ctx.settings);
+                    self.show(status);
                 }
             }
-            UserEvent::Click => perform(&self.ctx, Action::OpenSettings),
+            #[cfg(windows)]
+            UserEvent::Click => {
+                if let Some(ctx) = self.ctx.as_ref() {
+                    perform(ctx, Action::OpenSettings);
+                }
+            }
             UserEvent::Status(status) => self.show(status),
             UserEvent::Shutdown => {
                 self.ui = None;

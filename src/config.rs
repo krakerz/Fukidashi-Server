@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 use anyhow::{Context, Result, anyhow, bail};
 use directories::ProjectDirs;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::engine::classify::{RegionRole, RegionStyle};
 use crate::engine::device::{OrtOptLevel, OrtTuning, WebGpuValidation};
@@ -51,14 +51,15 @@ pub struct TranslateFallback {
 }
 
 /// Which execution provider runs the models.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Device {
-    /// WebGPU, then DirectML (Windows), then CPU.
+    /// WebGPU, then DirectML (Windows) / CoreML (macOS), then CPU.
     #[default]
     Auto,
     WebGpu,
     DirectMl,
+    CoreMl,
     Cpu,
     /// NVIDIA only; needs the `cuda` Cargo feature and is never chosen by `Auto`.
     Cuda,
@@ -70,6 +71,7 @@ impl Device {
             Self::Auto => "auto",
             Self::WebGpu => "webgpu",
             Self::DirectMl => "directml",
+            Self::CoreMl => "coreml",
             Self::Cpu => "cpu",
             Self::Cuda => "cuda",
         }
@@ -90,10 +92,11 @@ impl FromStr for Device {
             "auto" => Ok(Self::Auto),
             "webgpu" => Ok(Self::WebGpu),
             "directml" => Ok(Self::DirectMl),
+            "coreml" => Ok(Self::CoreMl),
             "cpu" => Ok(Self::Cpu),
             "cuda" => Ok(Self::Cuda),
             other => Err(anyhow!(
-                "unknown device `{other}` (auto, webgpu, directml, cpu, cuda)"
+                "unknown device `{other}` (auto, webgpu, directml, coreml, cpu, cuda)"
             )),
         }
     }
@@ -701,7 +704,18 @@ mod tests {
     #[test]
     fn device_parses() {
         assert_eq!("WebGPU".parse::<Device>().unwrap(), Device::WebGpu);
+        assert_eq!("CoreML".parse::<Device>().unwrap(), Device::CoreMl);
+        assert_eq!(Device::CoreMl.as_str(), "coreml");
+        assert_eq!(Device::CoreMl.to_string(), "coreml");
         assert!("tpu".parse::<Device>().is_err());
+    }
+
+    #[test]
+    fn device_coreml_serde_round_trip() {
+        let json = serde_json::to_string(&Device::CoreMl).unwrap();
+        assert_eq!(json, "\"coreml\"");
+        let parsed: Device = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed, Device::CoreMl);
     }
 
     #[test]

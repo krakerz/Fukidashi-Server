@@ -1,0 +1,48 @@
+Fukidashi Server - macOS (Apple Silicon)
+========================================
+
+Requires Apple Silicon (arm64) and macOS 14 or newer.
+
+1. Unpack the archive:
+     tar xzf fukidashi-server-v*-macos-arm64.tar.gz
+     cd fukidashi-server
+
+   If downloaded in a browser, remove the Gatekeeper quarantine attribute
+   from the unpacked folder first:
+     xattr -dr com.apple.quarantine .
+
+2. Install (optional, puts binaries and libwebgpu_dawn.dylib in
+   ~/Library/Application Support/fukidashi-server/app and symlinks in
+   ~/.local/bin):
+     ./install.sh
+   Or run directly from this folder:
+     ./fukidashi-server
+   Keep libwebgpu_dawn.dylib in the same folder as the binary; it is found
+   there automatically. GPU runs through WebGPU (Metal) or built-in CoreML;
+   without a working GPU, use --device cpu.
+
+   By default fukidashi-server starts with a menu-bar tray icon (pass
+   --headless or `serve` to run without it). Enable "Start with system"
+   from the tray menu to register a LaunchAgent. Open settings at:
+     http://127.0.0.1:8790/settings
+
+   The first start downloads the models (about 555 MB) and checks them.
+   After that it listens on port 8790.
+
+3. Reach it from other machines on your network:
+   allow incoming connections for fukidashi-server / TCP port 8790 in
+   System Settings -> Network -> Firewall if enabled. The server refuses
+   clients outside private network ranges unless started with --allow-public.
+   Do not expose it to the internet.
+
+Settings (optional)
+-------------------
+Copy config.example.toml to
+  ~/Library/Application Support/fukidashi-server/config.toml
+uncomment what you want to change, or point at a file with --config PATH.
+Command-line flags override the file; see ./fukidashi-server --help.
+
+Models are stored in ~/Library/Application Support/fukidashi-server/models
+and the result cache in ~/Library/Caches/fukidashi-server.
+
+Project page: https://github.com/krakerz/Fukidashi-Server

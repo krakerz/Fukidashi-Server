@@ -5,9 +5,9 @@
 # Address and port to listen on.
 # listen = "0.0.0.0:8790"
 
-# Execution provider: "auto", "webgpu", "directml", "cpu" or "cuda".
-# "auto" tries WebGPU, then DirectML (Windows), then CPU. "cuda" is never
-# picked by "auto" and needs a build with the cuda feature.
+# Execution provider: "auto", "webgpu", "directml", "coreml", "cpu" or "cuda".
+# "auto" tries WebGPU, then DirectML (Windows) or CoreML (macOS), then CPU.
+# "cuda" is never picked by "auto" and needs a build with the cuda feature.
 # device = "auto"
 
 # Where the ONNX models are stored (downloaded on first run, ~555 MB).

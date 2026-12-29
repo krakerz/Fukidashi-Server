@@ -47,9 +47,9 @@ pub struct TrayCli {
 }
 
 /// Options shared by every command.
-#[derive(Debug, Args)]
+#[derive(Debug, Clone, Args)]
 pub struct Options {
-    /// Execution provider: auto, webgpu, directml, cpu or cuda.
+    /// Execution provider: auto, webgpu, directml, coreml, cpu or cuda.
     #[arg(long, global = true)]
     device: Option<Device>,
     /// Address to listen on (default 0.0.0.0:8790).
@@ -112,11 +112,49 @@ pub enum ModelsAction {
     Fetch,
 }
 
+/// Builds the Tokio runtime and runs `command`, keeping the macOS tray event loop on the main
+/// thread when applicable.
+///
+/// # Errors
+/// Runtime, config, model or startup failures.
+pub fn run_cli(o: Options, command: Command) -> Result<()> {
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .context("building tokio runtime")?;
+    #[cfg(all(target_os = "macos", feature = "tray"))]
+    if matches!(command, Command::Tray) {
+        let fallback_o = o.clone();
+        return crate::tray::run_main_thread(
+            &rt,
+            || rt.block_on(run_with_tray(fallback_o, Command::Serve, None)),
+            |slot| {
+                let shutdown_slot = slot.clone();
+                rt.spawn(async move {
+                    let res = run_with_tray(o, Command::Tray, Some(slot)).await;
+                    shutdown_slot.shutdown();
+                    res
+                })
+            },
+        );
+    }
+    rt.block_on(run(o, command))
+}
+
 /// Runs `command` with the parsed `o`ptions; logging is already set up.
 ///
 /// # Errors
 /// Config, model or startup failures.
 pub async fn run(o: Options, command: Command) -> Result<()> {
+    run_with_tray(o, command, None).await
+}
+
+async fn run_with_tray(
+    o: Options,
+    command: Command,
+    #[cfg(all(target_os = "macos", feature = "tray"))] tray_slot: Option<crate::tray::TraySlot>,
+    #[cfg(not(all(target_os = "macos", feature = "tray")))] _tray_slot: Option<()>,
+) -> Result<()> {
     let config_path = o.config.clone().or_else(Config::default_file);
     let overrides = Overrides {
         listen: o.listen,
@@ -153,6 +191,8 @@ pub async fn run(o: Options, command: Command) -> Result<()> {
             }
             let ui = Ui::Tray {
                 config_arg: o.config,
+                #[cfg(all(target_os = "macos", feature = "tray"))]
+                slot: tray_slot,
             };
             serve(config, fetch, config_path, overrides, ui).await
         }
@@ -244,6 +284,8 @@ enum Ui {
     /// `config_arg`: `--config` as given, for the autostart entry.
     Tray {
         config_arg: Option<PathBuf>,
+        #[cfg(all(target_os = "macos", feature = "tray"))]
+        slot: Option<crate::tray::TraySlot>,
     },
 }
 
@@ -372,7 +414,24 @@ async fn serve(
     }
     info!(listen = %config.listen, public = config.allow_public, "fukidashi-server {} listening", env!("CARGO_PKG_VERSION"));
     info!(url = %settings.page_url(), "settings page");
-    if let Ui::Tray { config_arg } = ui {
+    if let Ui::Tray {
+        config_arg,
+        #[cfg(all(target_os = "macos", feature = "tray"))]
+        slot,
+    } = ui
+    {
+        #[cfg(all(target_os = "macos", feature = "tray"))]
+        if let Some(slot) = slot {
+            slot.ready(crate::tray::TrayContext {
+                jobs: Arc::clone(&jobs),
+                settings: Arc::clone(&settings),
+                shutdown: Arc::clone(&shutdown),
+                config_arg,
+            });
+        } else {
+            start_tray(&jobs, &settings, &shutdown, config_arg)?;
+        }
+        #[cfg(not(all(target_os = "macos", feature = "tray")))]
         start_tray(&jobs, &settings, &shutdown, config_arg)?;
     }
     axum::serve(
