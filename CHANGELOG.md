@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.23.1] — 2026-12-29
+
+### Fixed
+- Linux system tray icon and old server instance no longer linger and overlap menus after restarting or updating from the tray: `ksni` now unregisters immediately on shutdown, HTTP graceful drain is capped at 3 seconds so idle keep-alive connections cannot keep the old process alive, and the Tokio runtime shuts down with a bounded timeout.
+
 ## [0.23.0] — 2026-12-29
 
 ### Added
