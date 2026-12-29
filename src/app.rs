@@ -124,9 +124,10 @@ pub fn run_cli(o: Options, command: Command) -> Result<()> {
         .context("building tokio runtime")?;
     #[cfg(all(target_os = "macos", feature = "tray"))]
     if matches!(command, Command::Tray) {
+        let fallback_o = o.clone();
         return crate::tray::run_main_thread(
             &rt,
-            || rt.block_on(run_with_tray(o.clone(), Command::Serve, None)),
+            || rt.block_on(run_with_tray(fallback_o, Command::Serve, None)),
             |slot| {
                 let shutdown_slot = slot.clone();
                 rt.spawn(async move {

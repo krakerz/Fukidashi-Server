@@ -193,6 +193,10 @@ jobs:
             fukidashi-server/libwebgpu_dawn.dylib \
             fukidashi-server/fukidashi-server \
             fukidashi-server/fukidashi-tray
+          otool -D fukidashi-server/libwebgpu_dawn.dylib
+          otool -L fukidashi-server/fukidashi-server
+          ./fukidashi-server/fukidashi-server --version
+          ./fukidashi-server/fukidashi-tray --help >/dev/null
           cp packaging/config.example.toml fukidashi-server/
           cp packaging/INSTALL-macos.txt fukidashi-server/INSTALL.txt
           cp packaging/install-macos.sh fukidashi-server/install.sh
