@@ -72,8 +72,13 @@ pub struct TextItem {
     pub raw_font_px: Option<f32>,
 }
 
+fn effective_bubble(item: &TextItem) -> Option<[i32; 4]> {
+    item.bubble
+        .filter(|&b| crate::engine::bubble::rect_covers_box(b, item.bbox))
+}
+
 fn is_art(item: &TextItem) -> bool {
-    item.bubble.is_none()
+    effective_bubble(item).is_none()
 }
 
 fn should_fill_bubble(item: &TextItem, tune: &TypesetTuning) -> bool {
@@ -81,7 +86,7 @@ fn should_fill_bubble(item: &TextItem, tune: &TypesetTuning) -> bool {
 }
 
 fn has_leaked_sfx_bubble(item: &TextItem) -> bool {
-    let Some(b) = item.bubble else {
+    let Some(b) = effective_bubble(item) else {
         return false;
     };
     if item.role != Some(RegionRole::Sfx) {
@@ -217,7 +222,7 @@ impl LayoutTypesetter {
 
 impl Typesetter for LayoutTypesetter {
     fn version(&self) -> u32 {
-        10
+        11
     }
 
     fn tuning_key(&self) -> String {
@@ -292,7 +297,7 @@ impl Typesetter for LayoutTypesetter {
             if item.style == Some(RegionStyle::Shout) {
                 max_px *= SHOUT_MAX_SCALE;
             }
-            let fit_min = if item.bubble.is_some() && item.outline.is_some() {
+            let fit_min = if effective_bubble(item).is_some() && item.outline.is_some() {
                 MIN_PX_FLOOR.min(min_px)
             } else {
                 min_px
@@ -414,7 +419,7 @@ fn overflow_clip(
         b: geo.clip.b.max(text.b),
     }
     .clamped(pw, ph);
-    if item.bubble.is_some()
+    if effective_bubble(item).is_some()
         && let Some(o) = item.outline
     {
         let o = Rect::from_i32(o).clamped(pw, ph);
@@ -590,7 +595,7 @@ fn contour_for<'a>(
     tune: &TypesetTuning,
 ) -> Option<Contour<'a>> {
     let item = items[idx];
-    if item.bubble.is_none() || item.contour.is_empty() || has_leaked_sfx_bubble(item) {
+    if effective_bubble(item).is_none() || item.contour.is_empty() || has_leaked_sfx_bubble(item) {
         return None;
     }
     // Shared bubbles (split by `deoverlap_floating` or containing multiple regions)
@@ -621,7 +626,7 @@ fn contour_for<'a>(
         if other.outline == Some(outline_i32) {
             return true;
         }
-        let ob = other.bubble.unwrap_or(other.bbox);
+        let ob = effective_bubble(other).unwrap_or(other.bbox);
         let ix0 = outline_i32[0].max(ob[0]);
         let iy0 = outline_i32[1].max(ob[1]);
         let ix1 = outline_i32[2].min(ob[2]);
@@ -752,9 +757,10 @@ struct Geometry {
 
 fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geometry {
     let bbox = Rect::from_i32(item.bbox);
+    let bubble = effective_bubble(item);
     let outline = item.outline.map(Rect::from_i32);
     let room = item.room.map(Rect::from_i32);
-    let mut outer = match (item.bubble, room) {
+    let mut outer = match (bubble, room) {
         (Some(b), _) => {
             let b_rect = Rect::from_i32(b);
             if has_leaked_sfx_bubble(item) {
@@ -785,10 +791,10 @@ fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geomet
         }
     };
     // How far widening may reach: only light-background room for unbubbled text.
-    // Bubbled text (`item.bubble.is_some()`) already uses an inscribed rectangle
+    // Bubbled text (`bubble.is_some()`) already uses an inscribed rectangle
     // computed from the traced fill, so widening toward the axis-aligned `outline`
     // would push text past curved oval walls or notched panel edges.
-    let limit = match (item.bubble, room) {
+    let limit = match (bubble, room) {
         (None, Some(room)) => Some(room),
         _ => None,
     };
@@ -808,13 +814,13 @@ fn target_box(item: &TextItem, pw: u32, ph: u32, tune: &TypesetTuning) -> Geomet
         outer = Rect::with_size(cx, cy, w, outer.height());
     }
     let outer = outer.clamped(pw, ph);
-    let min_pad = if item.bubble.is_some() && outline.is_some() {
+    let min_pad = if bubble.is_some() && outline.is_some() {
         MIN_BUBBLE_PAD
     } else {
         0.0
     };
     let pad = (outer.width().min(outer.height()) * tune.padding).max(min_pad);
-    let clip = match (item.bubble, outline, room) {
+    let clip = match (bubble, outline, room) {
         (Some(_), Some(o), _) => o,
         (None, _, Some(room)) => room,
         _ => outer,
@@ -842,19 +848,18 @@ fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &Typeset
     for i in 0..n {
         let bi = Rect::from_i32(items[i].bbox);
         let mut oi = geos[i].outer;
-        let i_has_bubble = items[i].bubble.is_some();
+        let i_has_bubble = effective_bubble(items[i]).is_some();
         for j in 0..n {
             if i == j {
                 continue;
             }
-            if i_has_bubble && items[j].bubble.is_some() {
+            let j_bubble = effective_bubble(items[j]);
+            if i_has_bubble && j_bubble.is_some() {
                 continue;
             }
             let sb = if i_has_bubble {
-                items[j]
-                    .bubble
-                    .map_or_else(|| Rect::from_i32(items[j].bbox), Rect::from_i32)
-            } else if items[j].bubble.is_some() {
+                j_bubble.map_or_else(|| Rect::from_i32(items[j].bbox), Rect::from_i32)
+            } else if j_bubble.is_some() {
                 geos[j].outer
             } else {
                 Rect::from_i32(items[j].bbox)
@@ -886,7 +891,8 @@ fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &Typeset
     for i in 0..n {
         for j in (i + 1)..n {
             let (mut oi, mut oj) = (geos[i].outer, geos[j].outer);
-            let both_bubbled = items[i].bubble.is_some() && items[j].bubble.is_some();
+            let both_bubbled =
+                effective_bubble(items[i]).is_some() && effective_bubble(items[j]).is_some();
             let gap = if both_bubbled { 0.0 } else { SIBLING_GAP };
             let half_gap = gap / 2.0;
             let overlap =
@@ -921,7 +927,7 @@ fn deoverlap_floating(items: &[&TextItem], geos: &mut [Geometry], tune: &Typeset
 
     for i in 0..n {
         let outer = geos[i].outer;
-        if items[i].bubble.is_none() {
+        if effective_bubble(items[i]).is_none() {
             let pad = outer.width().min(outer.height()) * tune.padding;
             geos[i].inner = outer.inset(pad);
             geos[i].clip = outer;
@@ -3316,6 +3322,47 @@ mod tests {
             (geos[0].outer.b - 1420.0).abs() < 1.0,
             "vertical split should clamp to overlap edge (1420), not leave a gap above #2, got {:?}",
             geos[0].outer
+        );
+    }
+
+    #[test]
+    fn degenerate_shrunk_bubble_falls_back_to_bbox_centering_and_min_size() {
+        let page = RgbImage::from_pixel(1169, 1600, Rgb([255, 255, 255]));
+        let item = TextItem {
+            id: 1,
+            text: "WAIT FOR ME, LIEUTENANT.".into(),
+            bbox: [856, 601, 921, 963],
+            bubble: Some([878, 715, 897, 958]),
+            outline: Some([758, 603, 962, 964]),
+            contour: Vec::new(),
+            room: None,
+            vertical: true,
+            ink: None,
+            role: Some(RegionRole::Dialogue),
+            style: None,
+            raw_font_px: None,
+        };
+        let style = RenderStyle::default();
+        let mut out = page.clone();
+        let ts = LayoutTypesetter::new();
+        let input = TypesetInput {
+            original: &page,
+            items: &[item],
+            style: &style,
+            lang: "en",
+        };
+        let drawn = ts.typeset(&input, &mut out).expect("typeset succeeds");
+        assert_eq!(drawn.len(), 1, "expected 1 drawn item");
+        let r = drawn[0].rect;
+        let cy = (r[1] + r[3]) as f32 / 2.0;
+        let width = r[2] - r[0];
+        assert!(
+            (cy - 782.0).abs() < 38.0,
+            "expected vertical center near bbox center (~782), got {cy} for rect {r:?}"
+        );
+        assert!(
+            width > 19,
+            "expected drawn width > 19px (not squeezed into sliver), got {width} for rect {r:?}"
         );
     }
 }

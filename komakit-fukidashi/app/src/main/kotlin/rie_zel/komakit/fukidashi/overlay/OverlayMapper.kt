@@ -20,7 +20,7 @@ object OverlayMapper {
 
     fun map(pageKey: String, result: ImageTranslateResult, cfg: FukidashiConfig, masks: MaskEncoder): OverlayResult {
         result.error?.let { throw FukidashiException(it) }
-        if (result.w <= 0 || result.h <= 0) return OverlayResult()
+        if (result.w <= 0 || result.h <= 0) return OverlayResult(partial = result.partial)
 
         val rendered = result.rendered.associateBy { it.id }
         val patches = result.patches.associateBy { it.id }
@@ -123,7 +123,7 @@ object OverlayMapper {
         }
 
         val bytes = payload.toByteArray()
-        return OverlayResult(boxes = boxes, payload = bytes.takeIf { it.isNotEmpty() })
+        return OverlayResult(boxes = boxes, payload = bytes.takeIf { it.isNotEmpty() }, partial = result.partial)
     }
 
     /** OCR-only answer: boxes with the original text and no translation. */

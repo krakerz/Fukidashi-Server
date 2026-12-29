@@ -178,13 +178,14 @@ pub fn trace_bubble_clamped(
         return BubbleTrace::default();
     }
     let gray = mask.and_then(|m| m.to_gray().ok());
-    if let Some(median) = sample_bubble_bg(img, [l, top, r, b], gray.as_ref(), t.color_tol)
+    let median = sample_bubble_bg(img, [l, top, r, b], gray.as_ref(), t.color_tol);
+    if let Some(m) = median
         && let Some(fill) = trace_fill_with_clamp(
             img,
             [l, top, r, b],
             gray.as_ref(),
             lines,
-            median,
+            m,
             t,
             Some([cl, ct, cr, cb]),
         )
@@ -210,7 +211,8 @@ pub fn trace_bubble_clamped(
 
     // Fallback when a glyph crosses the bubble border: anchor the rect to `bbox`
     // within `clamp` (inset by 8% per side), allowing up to 16 px horizontal room
-    // without stretching vertically into interior chibis.
+    // (or wider clean light background verified by `free_room`) without stretching
+    // vertically into interior chibis.
     let cw = (clamp[2] - clamp[0]).max(1);
     let ch = (clamp[3] - clamp[1]).max(1);
     let pad_x = (cw as f32 * 0.08).round() as i32;
@@ -219,12 +221,19 @@ pub fn trace_bubble_clamped(
     let it = clamp[1] + pad_y;
     let ir = clamp[2] - pad_x;
     let ib = clamp[3] - pad_y;
-    let inset = [
+    let mut inset = [
         (bbox[0] - 16).max(il).min(bbox[0].max(clamp[0])),
         bbox[1].max(it).min(bbox[1].max(clamp[1])),
         (bbox[2] + 16).min(ir).max(bbox[2].min(clamp[2])),
         bbox[3].min(ib).max(bbox[3].min(clamp[3])),
     ];
+    if let Some(m) = median
+        && luma(m) >= u32::from(LIGHT_LUMA_MIN)
+        && let Some(room) = free_room(img, [l, top, r, b], m, t)
+    {
+        inset[0] = inset[0].min(room[0].max(il));
+        inset[2] = inset[2].max(room[2].min(ir));
+    }
     let rect = (inset[2] > inset[0] && inset[3] > inset[1]).then_some(inset);
     BubbleTrace {
         rect,
@@ -298,7 +307,7 @@ fn trace_fill_with_clamp(
                 && dilated_mask
                     .as_ref()
                     .is_some_and(|m| m[((iy - t) * bw + (ix - l)) as usize]);
-            in_mask || within_tol(*img.get_pixel(ix, iy), median, tune.color_tol)
+            in_mask || passable_bg(*img.get_pixel(ix, iy), median, tune.color_tol)
         })
         .collect();
     // Dilate the walls once so 1-px gaps in a balloon outline stay sealed.
@@ -495,7 +504,10 @@ fn trace_fill_with_clamp(
         outline: offset(lobe.outline, wl, wt),
     })
     .collect();
-    if lobes.len() < 2 && count < (1.0 + tune.outside_min) * box_area {
+    if lobes.len() < 2
+        && (!rect_covers_box(rect, [l as i32, t as i32, r as i32, b as i32])
+            || count < (1.0 + tune.outside_min) * box_area)
+    {
         return None;
     }
     let contour = sample_contour(&runs, y0, y1, wl, tune.border_inset, rect);
@@ -968,6 +980,26 @@ fn luma(c: Rgb<u8>) -> u32 {
     (u32::from(c[0]) * 299 + u32::from(c[1]) * 587 + u32::from(c[2]) * 114) / 1000
 }
 
+/// Minimum `bbox` height (px) before `free_room` trims tapered top/bottom oval tips
+/// when probing translucent soft-glow columns.
+const SOFT_GLOW_MIN_HEIGHT: u32 = 96;
+/// Share (`1 / SOFT_GLOW_TIP_DIV` = `12.5%`) trimmed off each vertical end for the
+/// soft-glow core band check.
+const SOFT_GLOW_TIP_DIV: u32 = 8;
+/// Luminance threshold below which a pixel counts as dark line art or a panel border;
+/// any such pixel anywhere along `t..b` stops soft-glow `room` growth immediately.
+const SOFT_GLOW_DARK_LUMA: u32 = 96;
+/// Extra RGB tolerance over `color_tol` allowed for halftone dots attenuated by a
+/// translucent white airbrushed glow, capped at [`SOFT_GLOW_TOL_MAX`].
+const SOFT_GLOW_TOL_EXTRA: u8 = 20;
+/// Upper cap on the widened RGB tolerance for soft-glow halftone columns.
+const SOFT_GLOW_TOL_MAX: u8 = 52;
+/// Allowed drop from `room_clean` for soft-tolerance coverage in the glow core band.
+const SOFT_GLOW_CLEAN_SLACK: f32 = 0.07;
+/// Allowed drop from `room_clean` for strict-tolerance coverage in the glow core band
+/// so expansion stops once the bright glow fades into surrounding screentone.
+const SOFT_GLOW_STRICT_SLACK: f32 = 0.25;
+
 /// Grows `bbox` left and right (never vertically) over plain background, up to
 /// `room_max_aspect` of its height, and keeps a margin on the grown sides.
 fn free_room(
@@ -978,12 +1010,50 @@ fn free_room(
 ) -> Option<[i32; 4]> {
     let iw = img.width();
     let [l, t, r, b] = bbox;
-    let max_total = ((b - t) as f32 * tune.room_max_aspect) as u32;
+    let bh = b - t;
+    let max_total = (bh as f32 * tune.room_max_aspect) as u32;
+    let trim = if bh >= SOFT_GLOW_MIN_HEIGHT {
+        bh / SOFT_GLOW_TIP_DIV
+    } else {
+        0
+    };
+    let (yt, yb) = (t + trim, b - trim);
+    let core_h = (yb - yt).max(1) as f32;
+    let soft_tol = tune
+        .color_tol
+        .saturating_add(SOFT_GLOW_TOL_EXTRA)
+        .min(SOFT_GLOW_TOL_MAX);
+    let soft_min = (tune.room_clean - SOFT_GLOW_CLEAN_SLACK).clamp(0.80, 0.98) * core_h;
+    let strict_min = (tune.room_clean - SOFT_GLOW_STRICT_SLACK).clamp(0.68, 0.95) * core_h;
+
     let clean = |x: u32| {
-        let ok = (t..b)
-            .filter(|&y| within_tol(*img.get_pixel(x, y), median, tune.color_tol))
-            .count();
-        (ok as f32) >= tune.room_clean * ((b - t) as f32)
+        let mut full_ok = 0u32;
+        let mut has_dark = false;
+        let mut core_strict = 0u32;
+        let mut core_soft = 0u32;
+        for y in t..b {
+            let px = *img.get_pixel(x, y);
+            let strict = passable_bg(px, median, tune.color_tol);
+            if strict {
+                full_ok += 1;
+            }
+            if luma(px) < SOFT_GLOW_DARK_LUMA {
+                has_dark = true;
+            }
+            if y >= yt && y < yb {
+                if strict {
+                    core_strict += 1;
+                    core_soft += 1;
+                } else if passable_bg(px, median, soft_tol) {
+                    core_soft += 1;
+                }
+            }
+        }
+        (full_ok as f32) >= tune.room_clean * (bh as f32)
+            || (!has_dark
+                && trim > 0
+                && (core_soft as f32) >= soft_min
+                && (core_strict as f32) >= strict_min)
     };
     let (mut gl, mut gr) = (0u32, 0u32);
     let (mut left_open, mut right_open) = (true, true);
@@ -1133,6 +1203,39 @@ fn within_tol(px: Rgb<u8>, median: Rgb<u8>, tol: u8) -> bool {
         && px[2].abs_diff(median[2]) <= tol
 }
 
+fn passable_bg(px: Rgb<u8>, median: Rgb<u8>, tol: u8) -> bool {
+    if within_tol(px, median, tol) {
+        return true;
+    }
+    if luma(median) >= u32::from(LIGHT_LUMA_MIN) {
+        let max_c = px[0].max(px[1]).max(px[2]);
+        let min_c = px[0].min(px[1]).min(px[2]);
+        return max_c - min_c <= MAX_CHROMA
+            && px[0] >= median[0].saturating_sub(tol)
+            && px[1] >= median[1].saturating_sub(tol)
+            && px[2] >= median[2].saturating_sub(tol);
+    }
+    false
+}
+
+/// Returns whether a traced bubble `rect` reasonably covers `bbox` (rejecting
+/// tiny or shifted Pass-2 slivers).
+pub(crate) fn rect_covers_box(rect: [i32; 4], bbox: [i32; 4]) -> bool {
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return false;
+    }
+    if bbox[2] <= bbox[0] || bbox[3] <= bbox[1] {
+        return true;
+    }
+    let bw = (bbox[2] - bbox[0]) as f64;
+    let bh = (bbox[3] - bbox[1]) as f64;
+    let rw = (rect[2] - rect[0]) as f64;
+    let rh = (rect[3] - rect[1]) as f64;
+    let iw = (rect[2].min(bbox[2]) - rect[0].max(bbox[0])).max(0) as f64;
+    let ih = (rect[3].min(bbox[3]) - rect[1].max(bbox[1])).max(0) as f64;
+    rw >= bw * 0.65 && rh >= bh * 0.65 && (iw * ih) >= (bw * bh) * 0.50
+}
+
 fn sample_bubble_bg(
     img: &RgbImage,
     bbox: [u32; 4],
@@ -1179,7 +1282,7 @@ fn sample_bubble_bg(
         .iter()
         .zip(gs.iter())
         .zip(bs.iter())
-        .filter(|&((&r, &g), &b)| within_tol(Rgb([r, g, b]), median, tol))
+        .filter(|&((&r, &g), &b)| passable_bg(Rgb([r, g, b]), median, tol))
         .count();
     if (matching as f32) < (rs.len() as f32) * UNIFORM_MIN {
         return None;
@@ -2318,6 +2421,159 @@ mod tests {
             tr.lobes.len(),
             2,
             "expected 2 lobes via line-gap split: {tr:?}"
+        );
+    }
+
+    #[test]
+    fn light_glow_with_off_white_median_treats_pure_white_as_passable() {
+        use base64::Engine;
+        // Dark background around a vertical oval bubble whose interior is mostly
+        // off-white glow (~223) with pure-white (255) bands that must stay passable.
+        let mut img = RgbImage::from_pixel(300, 460, Rgb([40, 40, 40]));
+        let (cx, cy, rx, ry) = (150.0f32, 230.0f32, 95.0f32, 195.0f32);
+        for y in 0..460u32 {
+            for x in 0..300u32 {
+                let dx = (x as f32 - cx) / rx;
+                let dy = (y as f32 - cy) / ry;
+                if dx * dx + dy * dy <= 1.0 {
+                    // Majority off-white 223 so median is 223, with pure-white bands
+                    // in the center (which exceed 223 + 26 = 249).
+                    let v = if (135..165).contains(&x) || (160..220).contains(&y) {
+                        255
+                    } else {
+                        223
+                    };
+                    img.put_pixel(x, y, Rgb([v, v, v]));
+                }
+            }
+        }
+        let bbox = [118, 50, 183, 412];
+        let bw = (bbox[2] - bbox[0]) as u32;
+        let bh = (bbox[3] - bbox[1]) as u32;
+        let mut mask_img = GrayImage::new(bw, bh);
+        // Mark a thin central strip so pure-white pixels dominate the interior
+        // while the unmasked bbox samples stay mostly 223.
+        for y in 20..(bh - 20) {
+            for x in (bw / 2 - 6)..(bw / 2 + 6) {
+                mask_img.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        let mut png_bytes = Vec::new();
+        mask_img
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode mask png");
+        let mask = Mask {
+            w: bw,
+            h: bh,
+            png: base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+        };
+        let tr = trace_bubble_with_lines(&img, bbox, Some(&mask), &[bbox], &TraceTuning::default());
+        let rect = tr.rect.expect("expected traced rect for soft-glow bubble");
+        assert!(
+            rect_covers_box(rect, bbox),
+            "expected rect {rect:?} to cover bbox {bbox:?}"
+        );
+    }
+
+    #[test]
+    fn degenerate_shrunk_pass2_sliver_is_rejected() {
+        use base64::Engine;
+        // Only a narrow 19px strip in the lower half of a 65x360 bbox is passable
+        // while the surrounding area is dark, with a side pocket so filled area
+        // exceeds `outside_min`. Pass 2 would produce a tiny shifted sliver without
+        // `rect_covers_box`.
+        let mut img = RgbImage::from_pixel(300, 460, Rgb([30, 30, 30]));
+        let bbox = [118, 50, 183, 410];
+        let bw = (bbox[2] - bbox[0]) as u32;
+        let bh = (bbox[3] - bbox[1]) as u32;
+        for y in 164..407u32 {
+            for x in 140..159u32 {
+                img.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        // Small upper/side pocket connected to the sliver so fill count > 1.3 * box_area
+        // while still preventing a bbox-covering inscribed rect.
+        for y in 300..420u32 {
+            for x in 40..240u32 {
+                img.put_pixel(x, y, Rgb([250, 250, 250]));
+            }
+        }
+        let mut mask_img = GrayImage::new(bw, bh);
+        for y in 114..357u32 {
+            for x in 22..41u32 {
+                mask_img.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        let mut png_bytes = Vec::new();
+        mask_img
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode mask png");
+        let mask = Mask {
+            w: bw,
+            h: bh,
+            png: base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+        };
+        let tr = trace_bubble_with_lines(&img, bbox, Some(&mask), &[bbox], &TraceTuning::default());
+        assert!(
+            tr.rect.is_none(),
+            "expected degenerate sliver to be rejected, got {:?}",
+            tr.rect
+        );
+    }
+
+    #[test]
+    fn soft_glow_over_halftone_gets_horizontal_room() {
+        use base64::Engine;
+        // Tall vertical column inside an unenclosed soft white glow (median ~224) over
+        // 4px halftone dots (`186..226`) and tapered foliage tips, with a white sky
+        // corridor escaping past the right search boundary (as in real CTD-masked OCR)
+        // while flanked by darker foliage (`150`) across most of its height.
+        let mut img = RgbImage::from_pixel(600, 720, Rgb([150, 150, 150]));
+        fill_rect(&mut img, [300, 300, 600, 360], 252);
+        for y in 140..500u32 {
+            let dy = (y as f32 - 320.0) / 180.0;
+            let half_w = (76.0 * (1.0 - 0.25 * dy * dy)).max(0.0);
+            for x in 180..420u32 {
+                if (x as f32 - 300.0).abs() <= half_w {
+                    let is_dot = (y % 2 == 0) && ((x + (y / 2) * 2) % 4 < 1);
+                    let v = if is_dot { 186 } else { 226 };
+                    img.put_pixel(x, y, Rgb([v, v, v]));
+                }
+            }
+        }
+        let bbox = [268, 140, 332, 500];
+        let (bw, bh) = (64u32, 360u32);
+        let mut mask_img = GrayImage::new(bw, bh);
+        for y in 20..340u32 {
+            for x in 20..44u32 {
+                mask_img.put_pixel(x, y, image::Luma([255]));
+            }
+        }
+        let mut png_bytes = Vec::new();
+        mask_img
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode mask png");
+        let mask = Mask {
+            w: bw,
+            h: bh,
+            png: base64::engine::general_purpose::STANDARD.encode(&png_bytes),
+        };
+        let tr = trace_bubble(&img, bbox, Some(&mask), &TraceTuning::default());
+        assert_eq!(tr.rect, None, "leaked glow should fall back to room");
+        let room = tr.room.expect("expected horizontal room across soft glow");
+        assert!(contains(room, bbox), "room {room:?} must contain {bbox:?}");
+        assert!(
+            room[2] - room[0] >= 120 && room[2] - room[0] <= 155,
+            "expected room width across glow (~120..155px), got {room:?}"
         );
     }
 }
